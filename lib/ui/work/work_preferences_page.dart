@@ -10,14 +10,13 @@ import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
-import '../widgets/motion.dart';
 import 'work_install_guide_card.dart';
 
-/// Global Remote Work preferences: top-bar `>_` quick switch, Codex defaults
-/// (approval policy including Full Bypass, reasoning effort, execution tier),
-/// background Webhook alert templates (secrets stored via
+/// Global Remote Work preferences: top-bar `>_` quick switch, built-in agent
+/// defaults (approval policy including Full Bypass, reasoning effort, execution
+/// tier), background Webhook alert templates (secrets stored via
 /// `SettingsStore.saveWorkWebhookToken`), default download mirror, and a
-/// collapsible server installer card.
+/// shortcut to the standalone Server Deployment Center (`/work/deploy`).
 class WorkPreferencesPage extends StatefulWidget {
   const WorkPreferencesPage({super.key});
 
@@ -34,7 +33,6 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
   bool _hydrated = false;
   bool _obscureToken = true;
   bool _testingWebhook = false;
-  bool _showInstallCard = false;
   bool _useCustomMirror = false;
 
   @override
@@ -128,7 +126,6 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final reduceMotion = MewMotion.reduceMotion(context);
 
     final activePolicy = WorkApprovalPolicy.fromWire(workPrefs.defaultApprovalPolicy);
     final activeEffort = WorkReasoningEffort.effective(
@@ -145,14 +142,14 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
         : 'bark';
 
     return Scaffold(
-      appBar: AppBar(title: Text(t('Codex 策略与工作偏好', 'Codex Policy & Preferences'))),
+      appBar: AppBar(title: Text(t('Agent 策略与工作偏好', 'Agent Policy & Preferences'))),
       body: ListView(
         padding: const EdgeInsets.only(bottom: 44),
         children: [
           // Section 1: Entry, Policy, Unified Effort & Coding Engine
           SettingsGroup(
             index: 0,
-            title: t('Codex 内置策略与档位', 'Codex policy & execution defaults'),
+            title: t('Codex CLI / Claude Code 默认策略与档位', 'Codex CLI / Claude Code policy & defaults'),
             children: [
               ListTile(
                 leading: IconBadge(
@@ -493,42 +490,18 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                 onTap: () => Navigator.of(context).pushNamed('/work/github'),
               ),
               ListTile(
-                key: const ValueKey('work-pref-install-toggle'),
-                leading: const IconBadge(Icons.terminal_rounded),
-                title: Text(t('SSH 自动部署与安装脚本', 'SSH Auto-Deploy & Installer')),
+                key: const ValueKey('work-pref-deploy-center-tile'),
+                leading: const IconBadge(Icons.rocket_launch_rounded),
+                title: Text(t('服务器部署中心', 'Server Deploy Center')),
                 subtitle: Text(
-                  _showInstallCard
-                      ? t('点击收起部署卡片', 'Tap to collapse deploy card')
-                      : t('展开使用 SSH 一键部署或复制 CLI 安装命令', 'Expand for SSH deploy or CLI fallback'),
+                  t(
+                    'SSH 自动部署或手动脚本 · Codex CLI (:8443) / Claude Code (:8445)',
+                    'SSH auto-deploy or manual script · Codex CLI (:8443) / Claude Code (:8445)',
+                  ),
                 ),
-                trailing: Icon(_showInstallCard ? Icons.expand_less_rounded : Icons.expand_more_rounded),
-                onTap: () => setState(() => _showInstallCard = !_showInstallCard),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => Navigator.of(context).pushNamed('/work/deploy'),
               ),
-              if (reduceMotion)
-                _showInstallCard
-                    ? Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                        child: WorkInstallGuideCard(
-                          compact: true,
-                          initialMirrorPrefix: workPrefs.preferredMirrorPrefix,
-                        ),
-                      )
-                    : const SizedBox.shrink()
-              else
-                AnimatedSize(
-                  duration: MewMotion.fast,
-                  curve: MewMotion.decelerate,
-                  alignment: Alignment.topCenter,
-                  child: _showInstallCard
-                      ? Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
-                          child: WorkInstallGuideCard(
-                            compact: true,
-                            initialMirrorPrefix: workPrefs.preferredMirrorPrefix,
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
             ],
           ),
         ],

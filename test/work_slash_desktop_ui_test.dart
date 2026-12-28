@@ -200,8 +200,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('work-composer-slash')));
       await _frames(tester, 6);
       expect(find.byKey(const ValueKey('work-slash-palette')), findsOneWidget);
-      expect(find.text('Actions'), findsOneWidget);
-      expect(find.text('Codex'), findsOneWidget);
+      expect(find.text('Codex CLI 快捷指令'), findsOneWidget);
 
       // Visual controls must be omitted from the palette.
       for (final hidden in ['model', 'effort', 'approvals', 'skills', 'agents', 'diff']) {
@@ -274,7 +273,7 @@ void main() {
       await _frames(tester, 4);
 
       expect(find.text('Prod Seoul'), findsOneWidget);
-      expect(find.text('Codex'), findsOneWidget);
+      expect(find.text('Codex CLI'), findsOneWidget);
       expect(find.text('gpt-5-codex'), findsOneWidget);
       expect(find.text('Ultra'), findsOneWidget);
       expect(find.text('✦ Ultra'), findsNothing);
@@ -355,9 +354,10 @@ void main() {
 
       expect(find.byKey(const ValueKey('work-node-popover-engine-codex-appserver')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-node-popover-engine-claude-code')), findsOneWidget);
-      expect(find.text('Codex'), findsWidgets);
+      expect(find.text('Codex CLI'), findsWidgets);
       expect(find.text('Claude Code'), findsOneWidget);
-      expect(find.text('即将支持'), findsOneWidget);
+      expect(find.text('即将支持'), findsNothing);
+      expect(find.text('Soon'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });
@@ -460,7 +460,7 @@ void main() {
       expect(find.byKey(const ValueKey('work-header-metrics')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-header-storage')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-inspector-pane')), findsOneWidget);
-      expect(find.textContaining('Workstation · Codex'), findsOneWidget);
+      expect(find.textContaining('Workstation · Codex CLI'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // Toggle right inspector closed, then open.

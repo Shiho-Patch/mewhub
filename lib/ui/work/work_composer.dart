@@ -70,7 +70,8 @@ class WorkComposer extends StatefulWidget {
     required this.onSteer,
     required this.onKillSwitch,
     required this.onPickModel,
-    this.engineLabel = 'Codex',
+    this.engineLabel = 'Codex CLI',
+    this.engineId = 'codex-appserver',
     this.pendingOutbox = const [],
     this.onFlushOutbox,
     this.onCancelOutbox,
@@ -92,6 +93,7 @@ class WorkComposer extends StatefulWidget {
   final WorkApprovalPolicy approvalPolicy;
   final String modelLabel;
   final String engineLabel;
+  final String engineId;
   final Future<void> Function(String text) onSend;
   final Future<void> Function(String instruction) onSteer;
   final VoidCallback onKillSwitch;
@@ -181,6 +183,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     }
     if (oldWidget.onRequestWorkspaceFiles != widget.onRequestWorkspaceFiles && widget.workspaceFiles.isEmpty) {
       _workspaceFilesRequested = false;
+    }
+    if (oldWidget.engineId != widget.engineId) {
+      _activeSlashIndex = 0;
     }
   }
 
@@ -326,7 +331,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   List<WorkSlashCommand> get _slashCommands {
     final query = _activeSlashQuery;
     if (query == null) return const [];
-    return filterWorkSlashCommands(query);
+    return filterWorkSlashCommands(query, engineId: widget.engineId);
   }
 
   _ActiveToken? _tokenBeforeCursor(String trigger) {
@@ -515,7 +520,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     }
 
     final key = event.logicalKey;
-    final cmds = _slashCommands;
+    final cmds = _isCodexOnlyPsQuery ? const <WorkSlashCommand>[] : _slashCommands;
     if (cmds.isNotEmpty) {
       if (key == LogicalKeyboardKey.arrowDown) {
         setState(() => _activeSlashIndex = (_activeSlashIndex + 1) % cmds.length);
@@ -650,9 +655,22 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
       ),
   ];
 
+  bool get _isCodexOnlyPsQuery {
+    final query = _activeSlashQuery;
+    if (query == null) return false;
+    final normalizedEngine = widget.engineId.trim().toLowerCase();
+    final isClaude =
+        normalizedEngine == WorkCodingEngine.claudeCode.id ||
+        normalizedEngine == 'claude' ||
+        normalizedEngine == 'claude_code';
+    if (!isClaude) return false;
+    return const {'ps', 'terminals', 'bg'}.contains(query.trim().toLowerCase());
+  }
+
   Widget? _buildActivePalette({
     required bool paletteOpen,
     required List<WorkSlashCommand> slashCommands,
+    required bool showCodexOnlyPsHint,
     required _ActiveToken? mentionToken,
     required List<String> mentionMatches,
     required _ActiveToken? skillToken,
@@ -671,6 +689,41 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
           if (_activeSlashIndex != idx) setState(() => _activeSlashIndex = idx);
         },
         onSelect: (cmd) => _acceptSlashCommand(cmd, allowImmediateExecute: true),
+      );
+    }
+    if (showCodexOnlyPsHint) {
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      final mew = MewThemeColors.of(context);
+      final dark = theme.brightness == Brightness.dark;
+      final hintCard = Container(
+        key: const ValueKey('work-slash-codex-only-hint'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
+          borderRadius: const BorderRadius.all(Radius.circular(16)),
+          border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+          boxShadow: MewShadows.popover(context),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.info_outline_rounded, size: 16, color: scheme.onSurfaceVariant),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                t('/ps 后台终端仅适用于 Codex CLI 节点', '/ps background terminals are specific to Codex CLI nodes'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, fontWeight: FontWeight.w500),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (bottomMargin <= 0) return hintCard;
+      return Padding(
+        padding: EdgeInsets.only(bottom: bottomMargin),
+        child: hintCard,
       );
     }
     if (mentionToken != null && mentionMatches.isNotEmpty) {
@@ -725,14 +778,17 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     final effectiveEffort = WorkReasoningEffort.effective(widget.reasoningEffort, widget.executionTier);
     final isUltra = effectiveEffort.isUltra;
     final slashCommands = _slashCommands;
-    final paletteOpen = slashCommands.isNotEmpty;
-    final mentionToken = (!paletteOpen && !_mentionDismissed) ? _tokenBeforeCursor('@') : null;
+    final showCodexOnlyPsHint = _isCodexOnlyPsQuery;
+    final paletteOpen = !showCodexOnlyPsHint && slashCommands.isNotEmpty;
+    final mentionToken = (!paletteOpen && !showCodexOnlyPsHint && !_mentionDismissed) ? _tokenBeforeCursor('@') : null;
     final mentionMatches = mentionToken == null ? const <String>[] : _filterWorkspaceFiles(mentionToken.query);
     final showMention = mentionToken != null && mentionMatches.isNotEmpty;
-    final skillToken = (!paletteOpen && mentionToken == null && !_skillDismissed) ? _tokenBeforeCursor(r'$') : null;
+    final skillToken = (!paletteOpen && !showCodexOnlyPsHint && mentionToken == null && !_skillDismissed)
+        ? _tokenBeforeCursor(r'$')
+        : null;
     final skillMatches = skillToken == null ? const <WorkSkillInfo>[] : _filterSkills(skillToken.query);
     final showSkill = skillToken != null && skillMatches.isNotEmpty;
-    final anyPaletteOpen = paletteOpen || showMention || showSkill;
+    final anyPaletteOpen = paletteOpen || showCodexOnlyPsHint || showMention || showSkill;
     final canSend = _canSend;
 
     _syncPaletteTransition(anyPaletteOpen, reduceMotion);
@@ -939,6 +995,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
               final palette = _buildActivePalette(
                 paletteOpen: paletteOpen,
                 slashCommands: slashCommands,
+                showCodexOnlyPsHint: showCodexOnlyPsHint,
                 mentionToken: showMention ? mentionToken : null,
                 mentionMatches: mentionMatches,
                 skillToken: showSkill ? skillToken : null,
@@ -978,6 +1035,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
         ? _buildActivePalette(
             paletteOpen: paletteOpen,
             slashCommands: slashCommands,
+            showCodexOnlyPsHint: showCodexOnlyPsHint,
             mentionToken: showMention ? mentionToken : null,
             mentionMatches: mentionMatches,
             skillToken: showSkill ? skillToken : null,

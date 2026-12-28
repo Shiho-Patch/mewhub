@@ -24,14 +24,14 @@ import (
 
 const (
 	defaultWebMCPProtocolVersion = "2025-03-26"
-	builtinWebMCPVersion         = "2.3.2"
+	builtinWebMCPVersion         = "2.4.0"
 	defaultWebSearchResults      = 5
 	maxWebSearchResults          = 10
 	defaultWebFetchMaxChars      = 12000
 	maxWebFetchMaxChars          = 40000
 	minWebFetchMaxChars          = 200
 	maxWebFetchBodyBytes         = 4 << 20
-	webMCPUserAgent              = "Mozilla/5.0 (compatible; MewHubWebMCP/2.3.2)"
+	webMCPUserAgent              = "Mozilla/5.0 (compatible; MewHubWebMCP/2.4.0)"
 
 	defaultDuckDuckGoEndpoint = "https://html.duckduckgo.com/html/"
 	defaultTavilyEndpoint     = "https://api.tavily.com/search"

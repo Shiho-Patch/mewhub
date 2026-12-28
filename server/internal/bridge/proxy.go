@@ -90,6 +90,8 @@ func NewProxy(
 	mux.HandleFunc("POST /p/{provider_id}/v1/responses/compact", p.handleCompact)
 	mux.HandleFunc("POST /p/{provider_id}/v1/chat/completions", p.handleChatCompletions)
 	mux.HandleFunc("POST /p/{provider_id}/v1/messages", p.handleAnthropicMessages)
+	mux.HandleFunc("POST /p/{provider_id}/v1/messages/count_tokens", p.handleAnthropicCountTokens)
+	mux.HandleFunc("POST /p/{provider_id}/api/event_logging/batch", p.handleEventLoggingBatch)
 	mux.HandleFunc("POST /p/{provider_id}/v1beta/models/{model_action}", p.handleGeminiGenerateContent)
 	mux.HandleFunc("/mcp/mewhub_web", p.handleBuiltinWebMCP)
 	mux.HandleFunc("/mcp/{mcp_id}", p.handleMCP)
@@ -109,8 +111,52 @@ func (p *Proxy) SetDefaultUpstreamProxy(proxyURL string) {
 }
 
 // Handler returns the HTTP handler for direct use in unit tests.
+// It normalizes duplicate and trailing slashes on /p/ provider routes so clients
+// configured with a trailing-slash base URL do not receive 301 redirects or 404s
+// on POST requests.
 func (p *Proxy) Handler() http.Handler {
-	return p.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL != nil && strings.HasPrefix(r.URL.Path, "/p/") {
+			cleaned := normalizeProviderPath(r.URL.Path)
+			if cleaned != r.URL.Path {
+				u := *r.URL
+				u.Path = cleaned
+				u.RawPath = ""
+				r2 := new(http.Request)
+				*r2 = *r
+				r2.URL = &u
+				p.mux.ServeHTTP(w, r2)
+				return
+			}
+		}
+		p.mux.ServeHTTP(w, r)
+	})
+}
+
+func normalizeProviderPath(p string) string {
+	if !strings.Contains(p, "//") && !strings.HasSuffix(p, "/") {
+		return p
+	}
+	var b strings.Builder
+	b.Grow(len(p))
+	prevSlash := false
+	for i := 0; i < len(p); i++ {
+		ch := p[i]
+		if ch == '/' {
+			if prevSlash {
+				continue
+			}
+			prevSlash = true
+		} else {
+			prevSlash = false
+		}
+		b.WriteByte(ch)
+	}
+	s := b.String()
+	if len(s) > 1 {
+		s = strings.TrimRight(s, "/")
+	}
+	return s
 }
 
 // Start binds an ephemeral loopback listener (127.0.0.1:0) and serves until ctx
@@ -121,7 +167,7 @@ func (p *Proxy) Start(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("bridge: listen loopback: %w", err)
 	}
 	srv := &http.Server{
-		Handler:           p.mux,
+		Handler:           p.Handler(),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	go func() {
@@ -144,25 +190,43 @@ func (p *Proxy) authenticateRequest(r *http.Request) (vault.TokenScope, bool) {
 	if p.tokens == nil {
 		return vault.TokenScope{}, false
 	}
-	tok := extractBearerToken(r)
-	if tok == "" {
-		return vault.TokenScope{}, false
+	for _, tok := range extractAuthCandidates(r) {
+		if scope, ok := p.tokens.Validate(tok); ok {
+			return scope, true
+		}
 	}
-	return p.tokens.Validate(tok)
+	return vault.TokenScope{}, false
+}
+
+func extractAuthCandidates(r *http.Request) []string {
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, existing := range out {
+			if existing == v {
+				return
+			}
+		}
+		out = append(out, v)
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		add(auth[7:])
+	}
+	add(r.Header.Get("x-api-key"))
+	add(r.Header.Get("x-goog-api-key"))
+	return out
 }
 
 func extractBearerToken(r *http.Request) string {
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-		return strings.TrimSpace(auth[7:])
+	cands := extractAuthCandidates(r)
+	if len(cands) == 0 {
+		return ""
 	}
-	if key := strings.TrimSpace(r.Header.Get("x-api-key")); key != "" {
-		return key
-	}
-	if key := strings.TrimSpace(r.Header.Get("x-goog-api-key")); key != "" {
-		return key
-	}
-	return ""
+	return cands[0]
 }
 
 func (p *Proxy) newScrubber() *vault.Scrubber {
@@ -261,6 +325,9 @@ func (p *Proxy) buildUpstreamRequest(
 		targetURL = joinBaseAndPath(provider.BaseURL, path)
 		payload = shallowCloneMap(req)
 		payload["store"] = false
+		if sanitized := sanitizeResponsesInputForUpstream(payload["input"]); sanitized != nil {
+			payload["input"] = sanitized
+		}
 		if reasoning, ok := payload["reasoning"].(map[string]any); ok {
 			effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
 			if effort == "none" {
@@ -951,6 +1018,42 @@ func normalizeInputItems(raw any) []map[string]any {
 	default:
 		return nil
 	}
+}
+
+// sanitizeResponsesInputForUpstream drops reasoning items carrying foreign
+// MewHub signature envelopes (Anthropic/Gemini) or lacking both id and
+// encrypted_content, which OpenAI Responses rejects with 400 when store=false.
+func sanitizeResponsesInputForUpstream(raw any) any {
+	items, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+	var out []any
+	for i, elem := range items {
+		m, isMap := elem.(map[string]any)
+		drop := false
+		if isMap && asString(m["type"]) == "reasoning" {
+			enc := asString(m["encrypted_content"])
+			id := asString(m["id"])
+			if strings.HasPrefix(enc, sigEnvelopePrefix) || (enc == "" && id == "") {
+				drop = true
+			}
+		}
+		if drop {
+			if out == nil {
+				out = make([]any, 0, len(items)-1)
+				out = append(out, items[:i]...)
+			}
+			continue
+		}
+		if out != nil {
+			out = append(out, elem)
+		}
+	}
+	if out == nil {
+		return nil
+	}
+	return out
 }
 
 func extractReasoningText(item map[string]any) string {

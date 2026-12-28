@@ -197,9 +197,39 @@ class _WorkNodeMetricsCardState extends State<WorkNodeMetricsCard> {
     if (work == null || _upgrading) return;
     setState(() => _upgrading = true);
     try {
-      await work.triggerNodeUpgrade(widget.nodeId, force: true);
+      await work.triggerNodeUpgrade(widget.nodeId, force: false);
       if (!mounted) return;
-      toast(context, t('已下发远端热更任务，完成后将自动刷新监控', 'Remote upgrade started'));
+      final outcome = work.lastUpgradeOutcomeFor(widget.nodeId);
+      if (outcome?.status == WorkUpgradeOutcomeStatus.alreadyUpToDate) {
+        final cleanVer = formatCleanWorkVersion(outcome?.version ?? '');
+        toast(
+          context,
+          cleanVer.isNotEmpty
+              ? t('当前服务端已是最新版本 ($cleanVer)', 'Server is already up to date ($cleanVer)')
+              : t('当前服务端已是最新版本', 'Server is already up to date'),
+        );
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.skippedRestart) {
+        toast(context, outcome!.message.isNotEmpty ? outcome.message : t('当前无需重启切换', 'No restart needed'));
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.failed) {
+        toast(
+          context,
+          t(
+            '触发热更失败：${outcome!.error.isNotEmpty ? outcome.error : outcome.message}',
+            'Remote upgrade failed: ${outcome.error.isNotEmpty ? outcome.error : outcome.message}',
+          ),
+          error: true,
+        );
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.upgraded) {
+        final cleanVer = formatCleanWorkVersion(outcome?.version ?? '');
+        toast(
+          context,
+          cleanVer.isNotEmpty
+              ? t('服务器已更新至 $cleanVer，正在刷新监控', 'Server updated to $cleanVer — refreshing telemetry')
+              : t('服务器已完成更新，正在刷新监控', 'Server update completed — refreshing telemetry'),
+        );
+      } else {
+        toast(context, t('已下发远端热更任务，完成后将自动刷新监控', 'Remote upgrade started'));
+      }
       await _refresh(force: true);
     } catch (e) {
       if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);

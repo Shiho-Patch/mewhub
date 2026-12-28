@@ -10,6 +10,7 @@ import '../chat/compact_popover.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import 'work_ssh_deploy_sheet.dart';
 
 /// Shared connection status dot color for a remote Work cloud computer.
 Color workNodeStatusColor(BuildContext context, WorkConnectionState state) {
@@ -50,6 +51,10 @@ final class _NodeSelected extends _NodePopoverResult {
   final String nodeId;
 }
 
+final class _DeployNodeRequested extends _NodePopoverResult {
+  const _DeployNodeRequested();
+}
+
 final class _AddNodeRequested extends _NodePopoverResult {
   const _AddNodeRequested();
 }
@@ -59,7 +64,7 @@ final class _ManageNodesRequested extends _NodePopoverResult {
 }
 
 /// Shows an anchored floating popover for 1-tap switching across paired cloud
-/// computers, plus quick actions for SSH deployment and node management.
+/// computers, plus quick actions for server deployment, pairing, and node management.
 ///
 /// Mirrors [assistant_popover.dart]'s elevated surface styling, auto-flips
 /// upward or downward depending on available space, tracks anchor movement as
@@ -98,8 +103,8 @@ Future<void> _showWorkNodeSwitcherPopoverImpl(
 
   final spaceAbove = math.max(0.0, anchorRect.top - safeInsets.top - gap);
   final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - anchorRect.bottom - gap);
-  final estimatedHeight = 46.0 + math.max(1, work.nodes.length) * 60.0 + 104.0;
-  final openUpward = spaceBelow < math.min(380.0, estimatedHeight) && spaceAbove > spaceBelow;
+  final estimatedHeight = 46.0 + math.max(1, work.nodes.length) * 62.0 + 154.0;
+  final openUpward = spaceBelow < math.min(430.0, estimatedHeight) && spaceAbove > spaceBelow;
 
   final result = await showGeneralDialog<_NodePopoverResult>(
     context: context,
@@ -138,6 +143,9 @@ Future<void> _showWorkNodeSwitcherPopoverImpl(
       if (switchToWorkModeOnSelect) {
         work.setMode(AppWorkspaceMode.work);
       }
+    case _DeployNodeRequested():
+      onBeforeNavigate?.call();
+      unawaited(Navigator.of(context).pushNamed('/work/deploy'));
     case _AddNodeRequested():
       onBeforeNavigate?.call();
       unawaited(Navigator.of(context).pushNamed('/work/pair'));
@@ -267,15 +275,15 @@ class _WorkNodePopoverScaffoldState extends State<_WorkNodePopoverScaffold> with
     const gap = 8.0;
     final spaceAbove = math.max(0.0, effectiveAnchor.top - safeInsets.top - gap);
     final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - effectiveAnchor.bottom - gap);
-    final estimatedHeight = 46.0 + math.max(1, widget.work.nodes.length) * 60.0 + 104.0;
-    final openUpward = spaceBelow < math.min(380.0, estimatedHeight) && spaceAbove > spaceBelow;
+    final estimatedHeight = 46.0 + math.max(1, widget.work.nodes.length) * 62.0 + 154.0;
+    final openUpward = spaceBelow < math.min(430.0, estimatedHeight) && spaceAbove > spaceBelow;
     final availableVerticalSpace = openUpward ? spaceAbove : spaceBelow;
 
     final safeWidth = math.max(0.0, media.size.width - safeInsets.horizontal);
     final minWidth = math.min(264.0, safeWidth);
     final maxWidth = math.min(320.0, safeWidth);
     final width = effectiveAnchor.width.clamp(minWidth, maxWidth);
-    final maxHeight = math.max(0.0, math.min(400.0, availableVerticalSpace));
+    final maxHeight = math.max(0.0, math.min(440.0, availableVerticalSpace));
 
     return Material(
       type: MaterialType.transparency,
@@ -450,55 +458,39 @@ class _WorkNodePopoverCard extends StatelessWidget {
                           ),
                         ),
                         for (final engine in kWorkBuiltInCodingEngines)
-                          Container(
-                            key: ValueKey('work-node-popover-engine-${engine.id}'),
-                            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: engine.available
-                                  ? scheme.primary.withValues(alpha: dark ? 0.20 : 0.11)
-                                  : scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.65 : 0.85),
-                              borderRadius: MewRadius.rPill,
-                              border: Border.all(
-                                color: engine.available
-                                    ? scheme.primary.withValues(alpha: dark ? 0.42 : 0.28)
-                                    : mew.subtleBorder,
-                                width: 0.7,
-                              ),
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                if (engine.available) ...[
-                                  Container(
-                                    width: 5.5,
-                                    height: 5.5,
-                                    decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
-                                  ),
-                                  const SizedBox(width: 4),
-                                ],
-                                Text(
-                                  engine.shortName,
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    fontSize: 10.2,
-                                    fontWeight: FontWeight.w700,
-                                    color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
-                                    height: 1.2,
-                                  ),
+                          Builder(
+                            builder: (context) {
+                              final accent = workDeployAgentColor(context, WorkDeployAgent.fromEngineId(engine.id));
+                              return Container(
+                                key: ValueKey('work-node-popover-engine-${engine.id}'),
+                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                decoration: BoxDecoration(
+                                  color: accent.withValues(alpha: dark ? 0.22 : 0.11),
+                                  borderRadius: MewRadius.rPill,
+                                  border: Border.all(color: accent.withValues(alpha: dark ? 0.44 : 0.30), width: 0.7),
                                 ),
-                                if (engine.comingSoon) ...[
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    t('即将支持', 'Soon'),
-                                    style: theme.textTheme.labelSmall?.copyWith(
-                                      fontSize: 9.2,
-                                      fontWeight: FontWeight.w600,
-                                      color: scheme.onSurfaceVariant.withValues(alpha: 0.76),
-                                      height: 1.2,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Container(
+                                      width: 5.5,
+                                      height: 5.5,
+                                      decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
                                     ),
-                                  ),
-                                ],
-                              ],
-                            ),
+                                    const SizedBox(width: 4),
+                                    Text(
+                                      engine.shortName,
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        fontSize: 10.2,
+                                        fontWeight: FontWeight.w700,
+                                        color: accent,
+                                        height: 1.2,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
                           ),
                       ],
                     ),
@@ -511,10 +503,20 @@ class _WorkNodePopoverCard extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
                         _PopoverFooterAction(
+                          key: const ValueKey('work-node-popover-deploy'),
+                          icon: Icons.rocket_launch_outlined,
+                          label: t('部署新服务器', 'Deploy new server'),
+                          highlighted: true,
+                          onTap: () {
+                            unawaited(HapticFeedback.selectionClick());
+                            Navigator.of(context).pop(const _DeployNodeRequested());
+                          },
+                        ),
+                        const SizedBox(height: 2),
+                        _PopoverFooterAction(
                           key: const ValueKey('work-node-popover-add'),
                           icon: Icons.add_link_rounded,
-                          label: t('+ SSH 部署 / 添加云电脑', '+ SSH Deploy / Add Node'),
-                          highlighted: true,
+                          label: t('连接已有节点', 'Connect existing node'),
                           onTap: () {
                             unawaited(HapticFeedback.selectionClick());
                             Navigator.of(context).pop(const _AddNodeRequested());
@@ -524,7 +526,7 @@ class _WorkNodePopoverCard extends StatelessWidget {
                         _PopoverFooterAction(
                           key: const ValueKey('work-node-popover-manage'),
                           icon: Icons.dns_outlined,
-                          label: t('管理云电脑', 'Manage cloud computers'),
+                          label: t('管理节点', 'Manage nodes'),
                           onTap: () {
                             unawaited(HapticFeedback.selectionClick());
                             Navigator.of(context).pop(const _ManageNodesRequested());
@@ -542,6 +544,9 @@ class _WorkNodePopoverCard extends StatelessWidget {
     );
   }
 }
+
+Color _agentBadgeColor(BuildContext context, WorkCodingEngine engine) =>
+    workDeployAgentColor(context, WorkDeployAgent.fromEngineId(engine.id));
 
 class _WorkNodePopoverRow extends StatelessWidget {
   const _WorkNodePopoverRow({
@@ -564,6 +569,8 @@ class _WorkNodePopoverRow extends StatelessWidget {
     final dark = theme.brightness == Brightness.dark;
     final dotColor = workNodeStatusColor(context, connectionState);
     final statusText = workNodeStatusLabel(connectionState, latencyMs);
+    final engine = node.codingEngine;
+    final engineColor = _agentBadgeColor(context, engine);
     final tierColor = switch (node.securityTier) {
       WorkSecurityTier.tierS => mew.success,
       WorkSecurityTier.tierB => scheme.primary,
@@ -647,6 +654,43 @@ class _WorkNodePopoverRow extends StatelessWidget {
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
                           decoration: BoxDecoration(
+                            color: engineColor.withValues(alpha: dark ? 0.24 : 0.12),
+                            borderRadius: MewRadius.rPill,
+                            border: Border.all(color: engineColor.withValues(alpha: 0.36), width: 0.7),
+                          ),
+                          child: Text(
+                            engine.shortName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.w700,
+                              color: engineColor,
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 2.5),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '$statusText · ${node.endpointLabel}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 10.8,
+                              height: 1.25,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 0.5),
+                          decoration: BoxDecoration(
                             color: tierColor.withValues(alpha: dark ? 0.22 : 0.12),
                             borderRadius: MewRadius.rPill,
                             border: Border.all(color: tierColor.withValues(alpha: 0.32), width: 0.7),
@@ -654,43 +698,14 @@ class _WorkNodePopoverRow extends StatelessWidget {
                           child: Text(
                             node.securityTier.wire,
                             style: theme.textTheme.labelSmall?.copyWith(
-                              fontSize: 9.5,
+                              fontSize: 9.2,
                               fontWeight: FontWeight.w700,
                               color: tierColor,
                               height: 1.2,
                             ),
                           ),
                         ),
-                        const SizedBox(width: 4),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: scheme.primary.withValues(alpha: dark ? 0.20 : 0.10),
-                            borderRadius: MewRadius.rPill,
-                            border: Border.all(color: scheme.primary.withValues(alpha: 0.28), width: 0.7),
-                          ),
-                          child: Text(
-                            WorkCodingEngine.resolve(node.defaultEngineId).shortName,
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w700,
-                              color: scheme.primary,
-                              height: 1.2,
-                            ),
-                          ),
-                        ),
                       ],
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$statusText · ${node.address}:${node.port}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontSize: 11,
-                        height: 1.25,
-                      ),
                     ),
                   ],
                 ),
@@ -838,7 +853,9 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
     final borderColor = _open
         ? scheme.primary.withValues(alpha: dark ? 0.48 : 0.36)
         : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95);
-    final engineShortName = node == null ? '' : WorkCodingEngine.resolve(node.defaultEngineId).shortName;
+    final activeEngine = node?.codingEngine;
+    final engineShortName = activeEngine?.shortName ?? '';
+    final engineBadgeColor = activeEngine == null ? scheme.primary : _agentBadgeColor(context, activeEngine);
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
@@ -942,10 +959,10 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
                                       key: const ValueKey('sidebar-quick-node-engine-badge'),
                                       padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1),
                                       decoration: BoxDecoration(
-                                        color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.11),
+                                        color: engineBadgeColor.withValues(alpha: dark ? 0.22 : 0.11),
                                         borderRadius: MewRadius.rPill,
                                         border: Border.all(
-                                          color: scheme.primary.withValues(alpha: dark ? 0.40 : 0.26),
+                                          color: engineBadgeColor.withValues(alpha: dark ? 0.42 : 0.28),
                                           width: 0.7,
                                         ),
                                       ),
@@ -955,7 +972,7 @@ class _SidebarQuickNodeSwitcherState extends State<SidebarQuickNodeSwitcher> {
                                         style: theme.textTheme.labelSmall?.copyWith(
                                           fontSize: 9.4,
                                           fontWeight: FontWeight.w700,
-                                          color: scheme.primary,
+                                          color: engineBadgeColor,
                                           height: 1.15,
                                         ),
                                       ),

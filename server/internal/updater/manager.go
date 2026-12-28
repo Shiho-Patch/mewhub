@@ -76,8 +76,11 @@ type Manager struct {
 	idleRetryDuration  time.Duration
 	startupDelay       time.Duration
 
-	state        persistedUpdaterState
-	lastRawBytes map[string][]byte // keyed by pack_version:pack_serial for signature verification
+	state           persistedUpdaterState
+	agentKind       string
+	agentCLIVersion string
+	claudeVersion   string
+	lastRawBytes    map[string][]byte // keyed by pack_version:pack_serial for signature verification
 	lastSigs     map[string]string // keyed by pack_version:pack_serial for verified manifest signatures
 	uploadMu     sync.Mutex
 	upgrading    atomic.Bool
@@ -353,6 +356,16 @@ func (m *Manager) SetPolicy(p UpdatePolicy) UpdatePolicy {
 	return p
 }
 
+// SetAgentRuntimeInfo records live agent runtime metadata reported in Status()
+// without modifying persisted updater-state.json.
+func (m *Manager) SetAgentRuntimeInfo(agentKind, agentCLIVersion, claudeVersion string) {
+	m.mu.Lock()
+	m.agentKind = strings.TrimSpace(agentKind)
+	m.agentCLIVersion = strings.TrimSpace(agentCLIVersion)
+	m.claudeVersion = strings.TrimSpace(claudeVersion)
+	m.mu.Unlock()
+}
+
 // Status returns a point-in-time snapshot of the WorkPack updater status.
 func (m *Manager) Status() PackStatus {
 	m.mu.Lock()
@@ -371,6 +384,9 @@ func (m *Manager) statusLocked() PackStatus {
 		CurrentVersion:   m.state.CurrentVersion,
 		PreviousVersion:  m.state.PreviousVersion,
 		CodexVersion:     m.state.CodexVersion,
+		AgentKind:        m.agentKind,
+		ClaudeVersion:    m.claudeVersion,
+		AgentCLIVersion:  m.agentCLIVersion,
 		Channel:          m.state.Channel,
 		PackSerial:       m.state.PackSerial,
 		ProtocolVersion:  m.state.ProtocolVersion,

@@ -7,7 +7,9 @@ REPO_OWNER="mizaawa"
 REPO_NAME="mewhub"
 MANIFEST_BASE_URL="https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest/download/workpack-manifest.json"
 
+AGENT="codex"
 PORT="8443"
+PORT_EXPLICIT="false"
 DOMAIN=""
 MIRROR=""
 CHANNEL="stable"
@@ -19,18 +21,31 @@ GO_VERSION="1.24.3"
 NODE_VERSION="22.14.0"
 NON_INTERACTIVE="false"
 MEWHUB_HOME="${MEWHUB_HOME:-}"
+HOME_EXPLICIT="false"
+[[ -n "$MEWHUB_HOME" ]] && HOME_EXPLICIT="true"
 PINNED_PUBKEY="${MEWHUB_WORKPACK_PUBKEY:-}"
 
 log()  { printf '[mewhub-install] %s\n' "$*"; }
 warn() { printf '[mewhub-install] WARNING: %s\n' "$*" >&2; }
 die()  { printf '[mewhub-install] ERROR: %s\n' "$*" >&2; exit 1; }
 
+agent_display_name() {
+  if [[ "$AGENT" == "claude" ]]; then
+    printf 'Claude Code'
+  else
+    printf 'Codex CLI'
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage: install-work.sh [OPTIONS]
 
 Options:
-  --port <PORT>          HTTPS/WSS listen port (default: 8443)
+  --agent <AGENT>        Agent runtime to install: codex or claude (default: codex)
+                         - codex:  port 8443, /opt/mewhub (or ~/.local/share/mewhub)
+                         - claude: port 8445, /opt/mewhub-claude (or ~/.local/share/mewhub-claude)
+  --port <PORT>          HTTPS/WSS listen port (default: 8443 for codex, 8445 for claude)
   --domain <DOMAIN>      Optional domain name for TLS certificate
   --mirror <PREFIX>      Optional GitHub download mirror prefix (e.g. https://ghproxy.net/)
   --channel <CHANNEL>    Release channel: stable or beta (default: stable)
@@ -49,9 +64,26 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --agent)
+      [[ $# -ge 2 ]] || die "--agent requires a value (codex or claude)"
+      raw_agent="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+      case "$raw_agent" in
+        codex|codex-cli|codex_cli)
+          AGENT="codex"
+          ;;
+        claude|claude-code|claude_code)
+          AGENT="claude"
+          ;;
+        *)
+          die "Invalid --agent value: $2 (expected codex or claude)"
+          ;;
+      esac
+      shift 2
+      ;;
     --port)
       [[ $# -ge 2 ]] || die "--port requires a value"
       PORT="$2"
+      PORT_EXPLICIT="true"
       shift 2
       ;;
     --domain)
@@ -77,6 +109,7 @@ while [[ $# -gt 0 ]]; do
     --home)
       [[ $# -ge 2 ]] || die "--home requires a directory path"
       MEWHUB_HOME="$2"
+      HOME_EXPLICIT="true"
       shift 2
       ;;
     --with-docker)
@@ -145,7 +178,18 @@ detect_platform() {
   esac
 
   PLATFORM="${OS}-${ARCH}"
-  if [[ -z "$MEWHUB_HOME" ]]; then
+  if [[ "$AGENT" == "claude" ]]; then
+    if [[ "$PORT_EXPLICIT" == "false" ]]; then
+      PORT="8445"
+    fi
+    if [[ "$HOME_EXPLICIT" == "false" || -z "$MEWHUB_HOME" ]]; then
+      if [[ "$OS" == "linux" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+        MEWHUB_HOME="/opt/mewhub-claude"
+      else
+        MEWHUB_HOME="${HOME}/.local/share/mewhub-claude"
+      fi
+    fi
+  elif [[ -z "$MEWHUB_HOME" ]]; then
     if [[ "$OS" == "linux" && "${EUID:-$(id -u)}" -eq 0 ]]; then
       MEWHUB_HOME="/opt/mewhub"
     else
@@ -394,9 +438,9 @@ build_from_source_fallback() {
     esac
   fi
 
-  local src_tmp
+  local src_tmp=""
   src_tmp="$(mktemp -d)"
-  trap 'rm -rf "$src_tmp"' RETURN
+  trap 'rm -rf "${src_tmp:-}"' RETURN
   local clone_url
   clone_url="$(apply_mirror "https://github.com/${REPO_OWNER}/${REPO_NAME}.git")"
   git clone --depth 1 "$clone_url" "$src_tmp/repo"
@@ -411,7 +455,13 @@ build_from_source_fallback() {
   )
   cp -R "$src_tmp/repo/server/templates/." "${rel_dir}/templates/" 2>/dev/null || true
   cp -R "$src_tmp/repo/server/pricing/." "${rel_dir}/pricing/" 2>/dev/null || true
-  printf '{"pack_version":"%s","pack_serial":1,"codex_version":"external"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json"
+  if [[ "$AGENT" == "claude" ]]; then
+    printf '{"pack_version":"%s","pack_serial":1,"agent_kind":"claude"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json"
+  else
+    printf '{"pack_version":"%s","pack_serial":1,"codex_version":"external"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json"
+  fi
+  rm -rf "$src_tmp"
+  trap - RETURN
   RELEASE_DIR="$rel_dir"
 }
 
@@ -426,47 +476,165 @@ install_from_tarball() {
   RELEASE_DIR="$rel_dir"
 }
 
+resolve_toolchain_paths() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    INSTALL_BASE="/usr/local"
+    GO_ROOT="/usr/local/go"
+    NODE_ROOT="/usr/local/node"
+    BIN_DIR="/usr/local/bin"
+  else
+    INSTALL_BASE="${HOME}/.local/opt"
+    GO_ROOT="${HOME}/.local/opt/go"
+    NODE_ROOT="${HOME}/.local/opt/node"
+    BIN_DIR="${HOME}/.local/bin"
+  fi
+  mkdir -p "$INSTALL_BASE" "$BIN_DIR"
+}
+
+node_is_ge_18() {
+  command -v node >/dev/null 2>&1 && \
+    node -e 'process.exit(parseInt(process.versions.node.split(".")[0],10)>=18?0:1)' >/dev/null 2>&1
+}
+
+is_musl_linux() {
+  [[ "$OS" == "linux" ]] || return 1
+  if [[ "$PKG_MGR" == "apk" ]]; then
+    return 0
+  fi
+  if command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+    return 0
+  fi
+  return 1
+}
+
+install_node_runtime() {
+  local force_install="${1:-false}"
+  if is_musl_linux; then
+    if node_is_ge_18 && command -v npm >/dev/null 2>&1; then
+      log "Using existing musl-compatible Node.js $(node -v) and npm $(npm -v)."
+      return 0
+    fi
+    if [[ "$PKG_MGR" == "apk" ]]; then
+      log "Installing Node.js and npm via apk (Alpine/musl)..."
+      pkg_install nodejs npm || warn "Failed to install nodejs/npm via apk."
+      return 0
+    fi
+    warn "Detected musl Linux without apk; skipping glibc Node.js tarball download. Please install Node.js >= 18 and npm manually."
+    return 0
+  fi
+  local node_os="$OS" node_arch=""
+  case "$ARCH" in
+    x86_64) node_arch="x64" ;;
+    arm64)  node_arch="arm64" ;;
+    *)      warn "Unsupported architecture for automatic Node.js installation: ${ARCH}"; return 0 ;;
+  esac
+
+  local need_download="false"
+  if [[ "$force_install" == "true" ]]; then
+    need_download="true"
+  else
+    local node_missing="false"
+    command -v node >/dev/null 2>&1 || node_missing="true"
+    command -v npm  >/dev/null 2>&1 || node_missing="true"
+    command -v npx  >/dev/null 2>&1 || node_missing="true"
+    if [[ "$node_missing" == "true" ]]; then
+      if [[ ! -x /usr/local/node/bin/node || ! -x /usr/local/node/bin/npm || ! -x /usr/local/node/bin/npx ]] && \
+         [[ ! -x "${NODE_ROOT}/bin/node" || ! -x "${NODE_ROOT}/bin/npm" || ! -x "${NODE_ROOT}/bin/npx" ]]; then
+        need_download="true"
+      fi
+    fi
+  fi
+
+  if [[ "$need_download" == "true" ]]; then
+    local node_ext="tar.gz" tar_flag="-xzf"
+    if [[ "$OS" == "linux" ]] && command -v xz >/dev/null 2>&1; then
+      node_ext="tar.xz"
+      tar_flag="-xJf"
+    fi
+    local node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
+    local node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
+    local node_extract="${WORK_TMP}/node-extract"
+    log "Installing Node.js v${NODE_VERSION} (${node_os}-${node_arch}) into ${NODE_ROOT}..."
+    local downloaded="false"
+    if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
+      downloaded="true"
+    elif [[ "$node_ext" == "tar.xz" ]]; then
+      node_ext="tar.gz"
+      tar_flag="-xzf"
+      node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
+      node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
+      warn "Retrying Node.js download using .tar.gz fallback..."
+      if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
+        downloaded="true"
+      fi
+    fi
+
+    if [[ "$downloaded" == "true" ]]; then
+      rm -rf "$node_extract"
+      mkdir -p "$node_extract"
+      if tar "$tar_flag" "$node_tar" -C "$node_extract"; then
+        local unpacked_dir
+        unpacked_dir="$(find "$node_extract" -mindepth 1 -maxdepth 1 -type d -name 'node-v*' | head -n1)"
+        if [[ -n "$unpacked_dir" && -x "${unpacked_dir}/bin/node" ]]; then
+          rm -rf "$NODE_ROOT"
+          mv "$unpacked_dir" "$NODE_ROOT"
+          log "Installed Node.js v${NODE_VERSION} at ${NODE_ROOT}"
+        else
+          warn "Extracted Node.js archive missing bin/node; skipping."
+        fi
+      else
+        warn "Failed to extract Node.js archive from ${node_url}; skipping."
+      fi
+      rm -f "$node_tar"
+      rm -rf "$node_extract"
+    else
+      if [[ -n "$BUNDLE" ]]; then
+        warn "Offline bundle mode: unable to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
+      else
+        warn "Failed to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
+      fi
+    fi
+  fi
+
+  if [[ -x "${NODE_ROOT}/bin/node" ]]; then
+    ln -sf "${NODE_ROOT}/bin/node" "${BIN_DIR}/node"
+    [[ -x "${NODE_ROOT}/bin/npm" ]] && ln -sf "${NODE_ROOT}/bin/npm" "${BIN_DIR}/npm"
+    [[ -x "${NODE_ROOT}/bin/npx" ]] && ln -sf "${NODE_ROOT}/bin/npx" "${BIN_DIR}/npx"
+  elif [[ -x /usr/local/node/bin/node ]]; then
+    command -v node >/dev/null 2>&1 || ln -sf /usr/local/node/bin/node "${BIN_DIR}/node"
+    [[ -x /usr/local/node/bin/npm ]] && { command -v npm >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npm "${BIN_DIR}/npm"; }
+    [[ -x /usr/local/node/bin/npx ]] && { command -v npx >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npx "${BIN_DIR}/npx"; }
+  fi
+}
+
 install_dev_toolchains() {
   if [[ "$SKIP_TOOLCHAINS" == "true" ]]; then
     log "Skipping built-in Go and Node.js toolchain installation (--skip-toolchains)."
     return 0
   fi
 
-  local install_base go_root node_root bin_dir
-  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
-    install_base="/usr/local"
-    go_root="/usr/local/go"
-    node_root="/usr/local/node"
-    bin_dir="/usr/local/bin"
-  else
-    install_base="${HOME}/.local/opt"
-    go_root="${HOME}/.local/opt/go"
-    node_root="${HOME}/.local/opt/node"
-    bin_dir="${HOME}/.local/bin"
-  fi
-  mkdir -p "$install_base" "$bin_dir"
-
-  local go_os="$OS" go_arch="" node_os="$OS" node_arch=""
+  resolve_toolchain_paths
+  local go_os="$OS" go_arch=""
   case "$ARCH" in
-    x86_64) go_arch="amd64"; node_arch="x64" ;;
-    arm64)  go_arch="arm64"; node_arch="arm64" ;;
+    x86_64) go_arch="amd64" ;;
+    arm64)  go_arch="arm64" ;;
     *)      warn "Unsupported architecture for automatic Go/Node installation: ${ARCH}" ;;
   esac
 
   # Install Go if missing from PATH and /usr/local/go.
   if [[ -n "$go_arch" ]]; then
-    if ! command -v go >/dev/null 2>&1 && [[ ! -x /usr/local/go/bin/go && ! -x "${go_root}/bin/go" ]]; then
+    if ! command -v go >/dev/null 2>&1 && [[ ! -x /usr/local/go/bin/go && ! -x "${GO_ROOT}/bin/go" ]]; then
       local go_url="https://go.dev/dl/go${GO_VERSION}.${go_os}-${go_arch}.tar.gz"
       local go_tar="${WORK_TMP}/go${GO_VERSION}.${go_os}-${go_arch}.tar.gz"
       local go_extract="${WORK_TMP}/go-extract"
-      log "Installing Go ${GO_VERSION} (${go_os}-${go_arch}) into ${go_root}..."
+      log "Installing Go ${GO_VERSION} (${go_os}-${go_arch}) into ${GO_ROOT}..."
       if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$go_url" -o "$go_tar"; then
         rm -rf "$go_extract"
         mkdir -p "$go_extract"
         if tar -xzf "$go_tar" -C "$go_extract" && [[ -x "${go_extract}/go/bin/go" ]]; then
-          rm -rf "$go_root"
-          mv "${go_extract}/go" "$go_root"
-          log "Installed Go ${GO_VERSION} at ${go_root}"
+          rm -rf "$GO_ROOT"
+          mv "${go_extract}/go" "$GO_ROOT"
+          log "Installed Go ${GO_VERSION} at ${GO_ROOT}"
         else
           warn "Failed to extract Go tarball from ${go_url}; continuing without Go."
         fi
@@ -481,87 +649,18 @@ install_dev_toolchains() {
       fi
     fi
 
-    if [[ -x "${go_root}/bin/go" ]]; then
-      ln -sf "${go_root}/bin/go" "${bin_dir}/go"
-      [[ -x "${go_root}/bin/gofmt" ]] && ln -sf "${go_root}/bin/gofmt" "${bin_dir}/gofmt"
+    if [[ -x "${GO_ROOT}/bin/go" ]]; then
+      ln -sf "${GO_ROOT}/bin/go" "${BIN_DIR}/go"
+      [[ -x "${GO_ROOT}/bin/gofmt" ]] && ln -sf "${GO_ROOT}/bin/gofmt" "${BIN_DIR}/gofmt"
     elif [[ -x /usr/local/go/bin/go ]] && ! command -v go >/dev/null 2>&1; then
-      ln -sf /usr/local/go/bin/go "${bin_dir}/go"
-      [[ -x /usr/local/go/bin/gofmt ]] && ln -sf /usr/local/go/bin/gofmt "${bin_dir}/gofmt"
+      ln -sf /usr/local/go/bin/go "${BIN_DIR}/go"
+      [[ -x /usr/local/go/bin/gofmt ]] && ln -sf /usr/local/go/bin/gofmt "${BIN_DIR}/gofmt"
     fi
   fi
 
-  # Install Node.js LTS if any of node/npm/npx is missing.
-  if [[ -n "$node_arch" ]]; then
-    local node_missing="false"
-    command -v node >/dev/null 2>&1 || node_missing="true"
-    command -v npm  >/dev/null 2>&1 || node_missing="true"
-    command -v npx  >/dev/null 2>&1 || node_missing="true"
-    if [[ "$node_missing" == "true" ]]; then
-      if [[ ! -x /usr/local/node/bin/node || ! -x /usr/local/node/bin/npm || ! -x /usr/local/node/bin/npx ]] && \
-         [[ ! -x "${node_root}/bin/node" || ! -x "${node_root}/bin/npm" || ! -x "${node_root}/bin/npx" ]]; then
-        local node_ext="tar.gz" tar_flag="-xzf"
-        if [[ "$OS" == "linux" ]] && command -v xz >/dev/null 2>&1; then
-          node_ext="tar.xz"
-          tar_flag="-xJf"
-        fi
-        local node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
-        local node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
-        local node_extract="${WORK_TMP}/node-extract"
-        log "Installing Node.js v${NODE_VERSION} (${node_os}-${node_arch}) into ${node_root}..."
-        local downloaded="false"
-        if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
-          downloaded="true"
-        elif [[ "$node_ext" == "tar.xz" ]]; then
-          node_ext="tar.gz"
-          tar_flag="-xzf"
-          node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
-          node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
-          warn "Retrying Node.js download using .tar.gz fallback..."
-          if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
-            downloaded="true"
-          fi
-        fi
+  install_node_runtime "false"
 
-        if [[ "$downloaded" == "true" ]]; then
-          rm -rf "$node_extract"
-          mkdir -p "$node_extract"
-          if tar "$tar_flag" "$node_tar" -C "$node_extract"; then
-            local unpacked_dir
-            unpacked_dir="$(find "$node_extract" -mindepth 1 -maxdepth 1 -type d -name 'node-v*' | head -n1)"
-            if [[ -n "$unpacked_dir" && -x "${unpacked_dir}/bin/node" ]]; then
-              rm -rf "$node_root"
-              mv "$unpacked_dir" "$node_root"
-              log "Installed Node.js v${NODE_VERSION} at ${node_root}"
-            else
-              warn "Extracted Node.js archive missing bin/node; skipping."
-            fi
-          else
-            warn "Failed to extract Node.js archive from ${node_url}; skipping."
-          fi
-          rm -f "$node_tar"
-          rm -rf "$node_extract"
-        else
-          if [[ -n "$BUNDLE" ]]; then
-            warn "Offline bundle mode: unable to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
-          else
-            warn "Failed to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
-          fi
-        fi
-      fi
-    fi
-
-    if [[ -x "${node_root}/bin/node" ]]; then
-      ln -sf "${node_root}/bin/node" "${bin_dir}/node"
-      [[ -x "${node_root}/bin/npm" ]] && ln -sf "${node_root}/bin/npm" "${bin_dir}/npm"
-      [[ -x "${node_root}/bin/npx" ]] && ln -sf "${node_root}/bin/npx" "${bin_dir}/npx"
-    elif [[ -x /usr/local/node/bin/node ]]; then
-      command -v node >/dev/null 2>&1 || ln -sf /usr/local/node/bin/node "${bin_dir}/node"
-      [[ -x /usr/local/node/bin/npm ]] && { command -v npm >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npm "${bin_dir}/npm"; }
-      [[ -x /usr/local/node/bin/npx ]] && { command -v npx >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npx "${bin_dir}/npx"; }
-    fi
-  fi
-
-  export PATH="${bin_dir}:${go_root}/bin:${node_root}/bin:/usr/local/go/bin:/usr/local/node/bin:${PATH}"
+  export PATH="${BIN_DIR}:${GO_ROOT}/bin:${NODE_ROOT}/bin:/usr/local/go/bin:/usr/local/node/bin:${PATH}"
   if command -v go >/dev/null 2>&1; then
     log "Verified go: $(go version)"
   else
@@ -584,10 +683,95 @@ install_dev_toolchains() {
   fi
 }
 
+install_claude_code_cli() {
+  resolve_toolchain_paths
+  export PATH="${BIN_DIR}:${NODE_ROOT}/bin:/usr/local/node/bin:${PATH}"
+
+  if ! node_is_ge_18 || ! command -v npm >/dev/null 2>&1; then
+    if [[ "$SKIP_TOOLCHAINS" == "true" ]]; then
+      warn "Claude Code requires Node.js >= 18; installing Node.js v${NODE_VERSION} despite --skip-toolchains..."
+    else
+      log "Node.js >= 18 is missing or outdated; installing Node.js v${NODE_VERSION} for Claude Code..."
+    fi
+    install_node_runtime "true"
+    export PATH="${BIN_DIR}:${NODE_ROOT}/bin:/usr/local/node/bin:${PATH}"
+    if ! node_is_ge_18 || ! command -v npm >/dev/null 2>&1; then
+      die "Claude Code requires Node.js >= 18 and npm, but a compatible Node.js runtime could not be installed."
+    fi
+  fi
+
+  local npm_prefix_args=()
+  local effective_prefix=""
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    local cur_prefix
+    cur_prefix="$(npm prefix -g 2>/dev/null || true)"
+    if [[ -z "$cur_prefix" || ! -w "$cur_prefix" || ! -w "${cur_prefix}/lib/node_modules" || ! -w "${cur_prefix}/bin" ]]; then
+      mkdir -p "${HOME}/.local/bin" "${HOME}/.local/lib/node_modules"
+      effective_prefix="${HOME}/.local"
+      npm_prefix_args=(--prefix "$effective_prefix")
+      export PATH="${HOME}/.local/bin:${PATH}"
+    fi
+  fi
+
+  log "Installing @anthropic-ai/claude-code@latest via npm..."
+  local npm_cmd=(npm install -g)
+  [[ ${#npm_prefix_args[@]} -gt 0 ]] && npm_cmd+=("${npm_prefix_args[@]}")
+  npm_cmd+=("@anthropic-ai/claude-code@latest")
+
+  local installed="false"
+  if [[ -n "$MIRROR" ]]; then
+    if "${npm_cmd[@]}" --registry=https://registry.npmmirror.com; then
+      installed="true"
+    else
+      warn "npmmirror install failed; retrying with default npm registry..."
+      "${npm_cmd[@]}" && installed="true"
+    fi
+  else
+    if "${npm_cmd[@]}"; then
+      installed="true"
+    else
+      warn "Direct npm install failed; retrying with --registry=https://registry.npmmirror.com..."
+      "${npm_cmd[@]}" --registry=https://registry.npmmirror.com && installed="true"
+    fi
+  fi
+  [[ "$installed" == "true" ]] || die "Failed to install @anthropic-ai/claude-code@latest via npm."
+
+  local claude_bin=""
+  local cand
+  local candidates=()
+  [[ -n "$effective_prefix" ]] && candidates+=("${effective_prefix}/bin/claude")
+  local global_prefix
+  global_prefix="$(npm prefix -g 2>/dev/null || true)"
+  [[ -n "$global_prefix" ]] && candidates+=("${global_prefix}/bin/claude")
+  candidates+=("${NODE_ROOT}/bin/claude" "$(command -v claude 2>/dev/null || true)")
+  for cand in "${candidates[@]}"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      claude_bin="$cand"
+      break
+    fi
+  done
+  [[ -n "$claude_bin" ]] || die "Claude Code CLI installed via npm, but executable 'claude' binary could not be located."
+
+  mkdir -p "${MEWHUB_HOME}/bin"
+  if [[ ! "$claude_bin" -ef "${BIN_DIR}/claude" ]]; then
+    ln -sf "$claude_bin" "${BIN_DIR}/claude"
+  fi
+  if [[ ! "$claude_bin" -ef "${MEWHUB_HOME}/bin/claude" ]]; then
+    ln -sf "$claude_bin" "${MEWHUB_HOME}/bin/claude"
+  fi
+
+  local claude_ver
+  claude_ver="$("${MEWHUB_HOME}/bin/claude" --version 2>/dev/null)" \
+    || die "Claude Code CLI verification failed (${MEWHUB_HOME}/bin/claude --version returned an error)."
+  log "Verified Claude Code CLI: ${claude_ver} (${MEWHUB_HOME}/bin/claude)"
+}
+
 main() {
   detect_platform
   detect_pkg_manager
+  log "Agent runtime: $(agent_display_name) (--agent ${AGENT})"
   log "Detected platform: ${PLATFORM} (package manager: ${PKG_MGR})"
+  log "Target listen port: ${PORT}"
   log "Target MEWHUB_HOME: ${MEWHUB_HOME}"
 
   ensure_dependencies
@@ -649,24 +833,51 @@ main() {
 
   # Atomically point $MEWHUB_HOME/current -> $RELEASE_DIR
   ln -sfn "$RELEASE_DIR" "${MEWHUB_HOME}/current.tmp"
-  mv -Tf "${MEWHUB_HOME}/current.tmp" "${MEWHUB_HOME}/current" 2>/dev/null || { rm -f "${MEWHUB_HOME}/current.tmp"; ln -sfn "$RELEASE_DIR" "${MEWHUB_HOME}/current"; }
+  if mv -Tf "${MEWHUB_HOME}/current.tmp" "${MEWHUB_HOME}/current" 2>/dev/null; then
+    :
+  elif [[ "$OS" == "darwin" ]] && mv -hf "${MEWHUB_HOME}/current.tmp" "${MEWHUB_HOME}/current" 2>/dev/null; then
+    :
+  else
+    rm -f "${MEWHUB_HOME}/current.tmp"
+    ln -sfn "$RELEASE_DIR" "${MEWHUB_HOME}/current"
+  fi
 
-  # Expose mewhubctl on PATH
+  # Expose mewhubctl (and mewhubctl-claude wrapper for Claude Code) on PATH without disturbing existing Codex installs.
   if [[ -x "${MEWHUB_HOME}/current/bin/mewhubctl" ]]; then
+    local ctl_bin_dir
     if [[ "${EUID:-$(id -u)}" -eq 0 && -d /usr/local/bin ]]; then
-      ln -sf "${MEWHUB_HOME}/current/bin/mewhubctl" /usr/local/bin/mewhubctl
+      ctl_bin_dir="/usr/local/bin"
     else
-      mkdir -p "${HOME}/.local/bin"
-      ln -sf "${MEWHUB_HOME}/current/bin/mewhubctl" "${HOME}/.local/bin/mewhubctl"
+      ctl_bin_dir="${HOME}/.local/bin"
+      mkdir -p "$ctl_bin_dir"
+    fi
+
+    if [[ "$AGENT" == "codex" || ! -e "${ctl_bin_dir}/mewhubctl" ]]; then
+      ln -sf "${MEWHUB_HOME}/current/bin/mewhubctl" "${ctl_bin_dir}/mewhubctl"
+    fi
+
+    if [[ "$AGENT" == "claude" ]]; then
+      local quoted_home
+      quoted_home="$(printf '%q' "$MEWHUB_HOME")"
+      cat >"${ctl_bin_dir}/mewhubctl-claude" <<EOF
+#!/usr/bin/env bash
+export MEWHUB_HOME=${quoted_home}
+exec ${quoted_home}/current/bin/mewhubctl --home ${quoted_home} --agent claude "\$@"
+EOF
+      chmod 0755 "${ctl_bin_dir}/mewhubctl-claude"
+      log "Installed wrapper command: ${ctl_bin_dir}/mewhubctl-claude"
     fi
   fi
 
   install_dev_toolchains
+  if [[ "$AGENT" == "claude" ]]; then
+    install_claude_code_cli
+  fi
 
   local ctl_bin="${MEWHUB_HOME}/current/bin/mewhubctl"
   [[ -x "$ctl_bin" ]] || die "mewhubctl binary missing in ${RELEASE_DIR}/bin"
 
-  local ctl_args=(install --apply --home "$MEWHUB_HOME" --port "$PORT" --channel "$CHANNEL")
+  local ctl_args=(install --apply --home "$MEWHUB_HOME" --port "$PORT" --channel "$CHANNEL" --agent "$AGENT")
   [[ -n "$DOMAIN" ]] && ctl_args+=(--domain "$DOMAIN")
   [[ "$WITH_DOCKER" == "true" ]] && ctl_args+=(--with-docker)
   [[ "$NON_INTERACTIVE" == "true" ]] && ctl_args+=(--non-interactive)
@@ -674,7 +885,7 @@ main() {
   rm -rf "$WORK_TMP"
   trap - EXIT
 
-  log "Handing off service installation and pairing card generation to mewhubctl..."
+  log "Handing off $(agent_display_name) service installation (port ${PORT}, home ${MEWHUB_HOME}) to mewhubctl..."
   exec "$ctl_bin" "${ctl_args[@]}"
 }
 

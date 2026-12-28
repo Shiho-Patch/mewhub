@@ -9,6 +9,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/markdown_view.dart';
 import 'work_node_detail_page.dart';
+import 'work_ssh_deploy_sheet.dart';
 
 /// Opens the remote Skills Manager sheet allowing search, source filtering,
 /// enable/disable toggles, SKILL.md preview, composer insertion, and custom skill CRUD.
@@ -390,7 +391,8 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
                   ('all', t('全部', 'All')),
                   ('vault', 'Vault'),
                   ('project', t('项目', 'Project')),
-                  ('codex', 'Codex'),
+                  ('codex', 'Codex CLI'),
+                  ('claude', 'Claude Code'),
                   ('custom', t('自定义', 'Custom')),
                 ]) ...[
                   ChoiceChip(
@@ -601,7 +603,7 @@ class _SkillCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final (sourceLabel, sourceColor) = _sourceMeta(skill.source, scheme, mew);
+    final (sourceLabel, sourceColor) = _sourceMeta(context, skill.source, scheme, mew);
 
     return MewCard(
       key: ValueKey('skill-card-${skill.slug}'),
@@ -720,7 +722,7 @@ class _SkillPreviewSheet extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final (sourceLabel, sourceColor) = _sourceMeta(skill.source, scheme, mew);
+    final (sourceLabel, sourceColor) = _sourceMeta(context, skill.source, scheme, mew);
 
     return DraggableScrollableSheet(
       expand: false,
@@ -919,13 +921,16 @@ class _SkillEditorDialogState extends State<_SkillEditorDialog> {
 String _normalizeSource(String raw) => switch (raw.trim().toLowerCase()) {
   'vault' || 'mewhub' => 'vault',
   'project' || 'workspace' || 'repo' => 'project',
-  'codex' || 'builtin' || 'system' => 'codex',
+  'codex' || 'codex-cli' || 'codex_cli' || 'builtin' || 'system' => 'codex',
+  'claude' || 'claude-code' || 'claude_code' || 'anthropic' => 'claude',
   _ => 'custom',
 };
 
-(String, Color) _sourceMeta(String raw, ColorScheme scheme, MewThemeColors mew) => switch (_normalizeSource(raw)) {
-  'vault' => ('Vault', scheme.primary),
-  'project' => (t('项目', 'Project'), mew.success),
-  'codex' => ('Codex', scheme.tertiary),
-  _ => (t('自定义', 'Custom'), const Color(0xFFB35F2C)),
-};
+(String, Color) _sourceMeta(BuildContext context, String raw, ColorScheme scheme, MewThemeColors mew) =>
+    switch (_normalizeSource(raw)) {
+      'vault' => ('Vault', scheme.primary),
+      'project' => (t('项目', 'Project'), mew.success),
+      'codex' => ('Codex CLI', workDeployAgentColor(context, WorkDeployAgent.codex)),
+      'claude' => ('Claude Code', workDeployAgentColor(context, WorkDeployAgent.claude)),
+      _ => (t('自定义', 'Custom'), scheme.secondary),
+    };

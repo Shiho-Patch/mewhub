@@ -23,6 +23,10 @@ const (
 
 	DefaultListenAddr     = "0.0.0.0"
 	DefaultListenPort     = 8443
+	AgentKindCodex        = "codex"
+	AgentKindClaude       = "claude"
+	DefaultCodexListenPort  = 8443
+	DefaultClaudeListenPort = 8445
 	DefaultVaultMode      = "machine_sealed"
 	DefaultApprovalPolicy = "ask"
 	DefaultUpdateChannel           = "stable"
@@ -34,6 +38,43 @@ const (
 	DefaultApprovalSec             = 1800
 	DefaultIdleSleepSec            = 900
 )
+
+// NormalizeAgentKind canonicalizes an agent kind identifier to "claude" or "codex".
+func NormalizeAgentKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "claude", "claude-code", "claude_code":
+		return AgentKindClaude
+	default:
+		return AgentKindCodex
+	}
+}
+
+// DefaultEngineForAgentKind returns the default engine ID for the normalized agent kind.
+func DefaultEngineForAgentKind(kind string) string {
+	if NormalizeAgentKind(kind) == AgentKindClaude {
+		return "claude-code"
+	}
+	return "codex-appserver"
+}
+
+// DefaultPortForAgentKind returns the default public HTTPS/WSS listen port for the agent kind.
+func DefaultPortForAgentKind(kind string) int {
+	if NormalizeAgentKind(kind) == AgentKindClaude {
+		return DefaultClaudeListenPort
+	}
+	return DefaultCodexListenPort
+}
+
+// WatchdogSafePortForListenPort returns the loopback safe-mode status port paired with listenPort.
+func WatchdogSafePortForListenPort(listenPort int) int {
+	if listenPort <= 0 {
+		return 8444
+	}
+	if listenPort >= 65535 {
+		return 65534
+	}
+	return listenPort + 1
+}
 
 // ClampUpdateIntervalHours clamps an update check interval to [6, 720] hours,
 // defaulting non-positive values to DefaultAutoUpdateIntervalHours (24).
@@ -76,6 +117,31 @@ func ResolvePaths() Paths {
 	return ResolvePathsWithEnv(os.Getenv("MEWHUB_HOME"), runtime.GOOS, os.Geteuid())
 }
 
+// DefaultHomeForAgent returns the default MEWHUB_HOME directory for the given agent kind and platform.
+func DefaultHomeForAgent(agentKind, goos string, euid int) string {
+	return ResolvePathsForAgent("", agentKind, goos, euid).HomeDir
+}
+
+// ResolvePathsForAgent resolves paths for either Codex (backward-compatible) or Claude Code instances.
+// When envHome is empty and agentKind normalizes to "claude", it uses /opt/mewhub-claude (with data under it)
+// on Linux root, or ~/.local/share/mewhub-claude otherwise.
+func ResolvePathsForAgent(envHome, agentKind, goos string, euid int) Paths {
+	if strings.TrimSpace(envHome) == "" && NormalizeAgentKind(agentKind) == AgentKindClaude {
+		var homeDir string
+		if goos == "linux" && euid == 0 {
+			homeDir = "/opt/mewhub-claude"
+		} else {
+			userHome, err := os.UserHomeDir()
+			if err != nil || userHome == "" {
+				userHome = "."
+			}
+			homeDir = filepath.Join(userHome, ".local", "share", "mewhub-claude")
+		}
+		return buildPaths(homeDir, filepath.Join(homeDir, "data"))
+	}
+	return ResolvePathsWithEnv(envHome, goos, euid)
+}
+
 // ResolvePathsWithEnv resolves paths deterministically given explicit environment inputs.
 func ResolvePathsWithEnv(envHome, goos string, euid int) Paths {
 	var homeDir, dataDir string
@@ -94,6 +160,10 @@ func ResolvePathsWithEnv(envHome, goos string, euid int) Paths {
 		dataDir = filepath.Join(homeDir, "data")
 	}
 
+	return buildPaths(homeDir, dataDir)
+}
+
+func buildPaths(homeDir, dataDir string) Paths {
 	return Paths{
 		HomeDir:      homeDir,
 		DataDir:      dataDir,
@@ -110,6 +180,52 @@ func ResolvePathsWithEnv(envHome, goos string, euid int) Paths {
 		CurrentLink:  filepath.Join(homeDir, "current"),
 		PreviousLink: filepath.Join(homeDir, "previous"),
 	}
+}
+
+// ServiceSlugForInstance returns the systemd/launchd service name suffix for an instance.
+// It returns "" for the default Codex home, "claude" for the default Claude home or Claude agent,
+// or a sanitized basename slug for custom homes.
+func ServiceSlugForInstance(homeDir, agentKind string) string {
+	if NormalizeAgentKind(agentKind) == AgentKindClaude {
+		return AgentKindClaude
+	}
+	cleaned := strings.TrimSpace(homeDir)
+	if cleaned == "" {
+		return ""
+	}
+	cleaned = filepath.Clean(cleaned)
+	if cleaned == "." || cleaned == "/" {
+		return ""
+	}
+	userHome, _ := os.UserHomeDir()
+	var defaultUserCodex, defaultUserClaude string
+	if userHome != "" {
+		defaultUserCodex = filepath.Join(userHome, ".local", "share", "mewhub")
+		defaultUserClaude = filepath.Join(userHome, ".local", "share", "mewhub-claude")
+	}
+	if cleaned == "/opt/mewhub" || (defaultUserCodex != "" && cleaned == defaultUserCodex) {
+		return ""
+	}
+	if cleaned == "/opt/mewhub-claude" || (defaultUserClaude != "" && cleaned == defaultUserClaude) {
+		return AgentKindClaude
+	}
+	return sanitizeServiceSlug(filepath.Base(cleaned))
+}
+
+func sanitizeServiceSlug(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.Trim(b.String(), "-_")
 }
 
 // EnsureDirs creates all required directories with least-privilege permissions.
@@ -177,6 +293,8 @@ type MemoryProfile struct {
 type ServerConfig struct {
 	NodeID                string            `json:"node_id"`
 	NodeName              string            `json:"node_name"`
+	AgentKind             string            `json:"agent_kind,omitempty"`
+	DefaultEngine         string            `json:"default_engine,omitempty"`
 	ListenAddr            string            `json:"listen_addr"`
 	ListenPort            int               `json:"listen_port"`
 	Domain                string            `json:"domain,omitempty"`
@@ -282,7 +400,7 @@ func (c *ServerConfig) ListenAddress() string {
 	}
 	port := c.ListenPort
 	if port <= 0 {
-		port = DefaultListenPort
+		port = DefaultPortForAgentKind(c.AgentKind)
 	}
 	if strings.Contains(addr, ":") && !strings.HasPrefix(addr, "[") {
 		return fmt.Sprintf("[%s]:%d", addr, port)
@@ -341,7 +459,7 @@ func (c *ServerConfig) Normalize() {
 		c.ListenAddr = DefaultListenAddr
 	}
 	if c.ListenPort <= 0 {
-		c.ListenPort = DefaultListenPort
+		c.ListenPort = DefaultPortForAgentKind(c.AgentKind)
 	}
 	if c.VaultMode == "" {
 		c.VaultMode = DefaultVaultMode

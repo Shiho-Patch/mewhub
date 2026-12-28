@@ -17,7 +17,7 @@ class WorkSlashPalette extends StatefulWidget {
     required this.activeIndex,
     required this.onSelect,
     this.onHoverIndex,
-    this.engineLabel = 'Codex',
+    this.engineLabel = 'Codex CLI',
     this.maxHeight = 296.0,
     this.bottomMargin = 8.0,
   });
@@ -112,25 +112,22 @@ class _WorkSlashPaletteState extends State<WorkSlashPalette> {
                 padding: const EdgeInsets.fromLTRB(16, 9, 14, 6),
                 child: Row(
                   children: [
-                    Text(
-                      'Actions',
-                      style: theme.textTheme.titleSmall?.copyWith(
-                        fontSize: 13.8,
-                        fontWeight: FontWeight.w700,
-                        letterSpacing: -0.2,
-                        color: scheme.onSurface,
+                    Expanded(
+                      child: Text(
+                        widget.engineLabel.trim().isEmpty
+                            ? t('快捷指令', 'Commands')
+                            : t('${widget.engineLabel.trim()} 快捷指令', '${widget.engineLabel.trim()} Commands'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontSize: 13.8,
+                          fontWeight: FontWeight.w700,
+                          letterSpacing: -0.2,
+                          color: scheme.onSurface,
+                        ),
                       ),
                     ),
-                    const SizedBox(width: 7),
-                    Text(
-                      widget.engineLabel,
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: 11.2,
-                        fontWeight: FontWeight.w600,
-                        color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
-                      ),
-                    ),
-                    const Spacer(),
+                    const SizedBox(width: 8),
                     if (showKeyHint)
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -314,5 +311,7 @@ IconData _iconForSlashCommand(String iconKey) => switch (iconKey) {
   'undo' => Icons.undo_rounded,
   'terminal' => Icons.terminal_rounded,
   'ps' => Icons.developer_board_rounded,
+  'medical_services' => Icons.medical_services_outlined,
+  'payments' => Icons.payments_outlined,
   _ => Icons.terminal_rounded,
 };

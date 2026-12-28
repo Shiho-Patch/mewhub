@@ -1703,3 +1703,469 @@ func TestBridgeAliasedProviderModelAndDeduplicatedFailover(t *testing.T) {
 		seen[a] = true
 	}
 }
+
+func TestAnthropicCountTokensAndEventLoggingBatch(t *testing.T) {
+	const anthSecret = "sk-ant-count-tokens-secret-123"
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
+
+	store := seedVault(t, []vault.ProviderEntry{{
+		ID:      "claude",
+		Kind:    "anthropic",
+		BaseURL: upstream.URL + "/v1",
+		Keys:    []string{anthSecret},
+	}}, nil)
+	tokens := vault.NewTokenManager()
+	tok, err := tokens.Mint(vault.TokenScope{SessionID: "s-count"})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	proxy := NewProxy(store, tokens, "", nil)
+
+	countWith := func(path string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		proxy.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Auth checks: missing and invalid return 401.
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"missing", nil},
+		{"invalid_bearer", map[string]string{"Authorization": "Bearer mht_v1_invalid"}},
+		{"invalid_x_api_key", map[string]string{"x-api-key": "mht_v1_invalid"}},
+	} {
+		rec := countWith("/p/claude/v1/messages/count_tokens", tc.headers, `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}`)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: expected 401, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Valid auth: x-api-key, Bearer, empty Bearer + x-api-key, placeholder Bearer + x-api-key.
+	for _, tc := range []struct {
+		name    string
+		path    string
+		headers map[string]string
+	}{
+		{"x_api_key", "/p/claude/v1/messages/count_tokens", map[string]string{"x-api-key": tok}},
+		{"bearer", "/p/claude/v1/messages/count_tokens", map[string]string{"Authorization": "Bearer " + tok}},
+		{"empty_bearer_with_x_api_key", "/p/claude/v1/messages/count_tokens", map[string]string{"Authorization": "Bearer   ", "x-api-key": tok}},
+		{"placeholder_bearer_with_x_api_key", "/p/claude/v1/messages/count_tokens", map[string]string{"Authorization": "Bearer placeholder", "x-api-key": tok}},
+		{"trailing_slash", "/p/claude/v1/messages/count_tokens/", map[string]string{"x-api-key": tok}},
+		{"double_slash_and_query", "/p/claude//v1/messages/count_tokens?beta=true", map[string]string{"x-api-key": tok}},
+	} {
+		rec := countWith(tc.path, tc.headers, `{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hello world"}]}`)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", tc.name, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s: decode json: %v", tc.name, err)
+		}
+		if asInt64(out["input_tokens"]) < 1 {
+			t.Fatalf("%s: expected input_tokens >= 1, got %v", tc.name, out)
+		}
+	}
+
+	// Malformed / empty / non-object JSON returns 400.
+	for _, bad := range []string{"", "   ", "{bad", "null", "[]", `"str"`} {
+		rec := countWith("/p/claude/v1/messages/count_tokens", map[string]string{"x-api-key": tok}, bad)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("bad body %q: expected 400, got %d: %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Token estimation checks: CJK > ASCII for same rune count, system + tools increase count,
+	// empty JSON object still returns >= 1, base64 image uses bounded estimate.
+	getCount := func(body string) int64 {
+		rec := countWith("/p/claude/v1/messages/count_tokens", map[string]string{"x-api-key": tok}, body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("count_tokens expected 200, got %d: %s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode json: %v", err)
+		}
+		return asInt64(out["input_tokens"])
+	}
+
+	emptyCount := getCount(`{"model":"claude-sonnet-4-6","messages":[]}`)
+	if emptyCount < 1 {
+		t.Fatalf("expected empty request input_tokens >= 1, got %d", emptyCount)
+	}
+	asciiCount := getCount(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"aaaaaaaaaaaaaaaaaaaa"}]}`)
+	cjkCount := getCount(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"你好世界日本語テスト漢字二十文字ですだよ"}]}`)
+	if cjkCount <= asciiCount {
+		t.Fatalf("expected CJK token estimate (%d) > same-length ASCII (%d)", cjkCount, asciiCount)
+	}
+	withSysTools := getCount(`{
+		"model":"claude-sonnet-4-6",
+		"system":[{"type":"text","text":"You are a careful coding assistant working on MewHub."}],
+		"messages":[
+			{"role":"user","content":"你好世界日本語テスト漢字二十文字ですだよ"},
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"read_file","input":{"path":"proxy.go"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"package bridge"}]}
+		],
+		"tools":[{"name":"read_file","description":"Read a file from disk","input_schema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]
+	}`)
+	if withSysTools <= cjkCount+20 {
+		t.Fatalf("expected system+tools+tool blocks (%d) substantially above plain CJK (%d)", withSysTools, cjkCount)
+	}
+	largeB64 := strings.Repeat("A", 40000)
+	imgCount := getCount(fmt.Sprintf(`{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":%q}}]}]}`, largeB64))
+	if imgCount < 500 || imgCount > 2000 {
+		t.Fatalf("expected bounded image token estimate (500..2000), got %d", imgCount)
+	}
+
+	// event_logging/batch returns 200 {} with or without auth, handles slashes, never leaks secrets or hits upstream.
+	for _, tc := range []struct {
+		path    string
+		headers map[string]string
+		body    string
+	}{
+		{"/p/claude/api/event_logging/batch", nil, `{"events":[{"type":"cli_start","secret":"` + anthSecret + `"}]}`},
+		{"/p/claude/api/event_logging/batch/", map[string]string{"x-api-key": tok}, `{"events":[]}`},
+		{"/p/claude//api/event_logging/batch?v=1", map[string]string{"Authorization": "Bearer " + tok}, ``},
+	} {
+		rec := countWith(tc.path, tc.headers, tc.body)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected 200, got %d: %s", tc.path, rec.Code, rec.Body.String())
+		}
+		if strings.TrimSpace(rec.Body.String()) != "{}" {
+			t.Fatalf("%s: expected {}, got %q", tc.path, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), anthSecret) {
+			t.Fatalf("%s: secret leaked in event_logging response", tc.path)
+		}
+	}
+
+	if upstreamHits.Load() != 0 {
+		t.Fatalf("expected zero upstream calls for count_tokens and event_logging/batch, got %d", upstreamHits.Load())
+	}
+}
+
+func TestAnthropicMessagesStreamingAllUpstreamsAndSignatures(t *testing.T) {
+	const (
+		anthKey = "sk-ant-stream-all-111"
+		respKey = "sk-resp-stream-all-222"
+		chatKey = "sk-chat-stream-all-333"
+		gemKey  = "AIza-gem-stream-all-444"
+		localID = "99999999-9999-4999-8999-999999999999"
+	)
+
+	var (
+		mu             sync.Mutex
+		anthBodies     []map[string]any
+		respBodies     []map[string]any
+		chatBodies     []map[string]any
+		gemBodies      []map[string]any
+		gemRequestPath string
+	)
+
+	anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		anthBodies = append(anthBodies, body)
+		mu.Unlock()
+
+		if !asBool(body["stream"], false) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"id":"msg_anth_ns",
+				"type":"message",
+				"role":"assistant",
+				"content":[
+					{"type":"thinking","thinking":"ns-thought","signature":"raw_anth_sig_ns"},
+					{"type":"redacted_thinking","data":"raw_redacted_ns"},
+					{"type":"text","text":"turn2 ok %s"}
+				],
+				"usage":{"input_tokens":55,"cache_read_input_tokens":10,"output_tokens":8}
+			}`, anthKey)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		events := []string{
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":12}}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"checking files\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"raw_anth_sig_1\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"raw_redacted_1\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+			fmt.Sprintf("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok %s\"}}\n\n", anthKey),
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_anth_1\",\"name\":\"read_file\",\"input\":{}}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"proxy.go\\\"}\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":19}}\n\n",
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		}
+		for _, e := range events {
+			_, _ = fmt.Fprint(w, e)
+		}
+	}))
+	defer anthSrv.Close()
+
+	respSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		respBodies = append(respBodies, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a1\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.reasoning_summary_text.delta\ndata: {\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"delta\":\"resp-think\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"resp-think\"}]}}\n\n")
+		_, _ = fmt.Fprintf(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"resp-text %s\"}\n\n", respKey)
+		_, _ = fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"resp-text\"}]}}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_oai_1\",\"name\":\"grep\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.function_call_arguments.delta\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"q\\\":\\\"todo\\\"}\"}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_oai_1\",\"name\":\"grep\",\"arguments\":\"{\\\"q\\\":\\\"todo\\\"}\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_a1\",\"output\":[],\"usage\":{\"input_tokens\":30,\"output_tokens\":14}}}\n\n")
+	}))
+	defer respSrv.Close()
+
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		chatBodies = append(chatBodies, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunks := []string{
+			`{"choices":[{"delta":{"reasoning_content":"chat-think"}}]}`,
+			fmt.Sprintf(`{"choices":[{"delta":{"content":"chat-text %s"}}]}`, chatKey),
+			`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_c1","type":"function","function":{"name":"bash","arguments":"{\"cmd\":\"ls\"}"}}]}}]}`,
+			`{"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10}}`,
+		}
+		for _, c := range chunks {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", c)
+		}
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer chatSrv.Close()
+
+	gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		gemRequestPath = r.URL.Path
+		gemBodies = append(gemBodies, body)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"gem-think\",\"thoughtSignature\":\"gs1\"},{\"text\":\"gem-text %s\"},{\"functionCall\":{\"id\":\"fc_g\",\"name\":\"stat\",\"args\":{\"file\":\"go.mod\"}}}]}}],\"usageMetadata\":{\"promptTokenCount\":22,\"candidatesTokenCount\":9}}\n\n", gemKey)
+	}))
+	defer gemSrv.Close()
+
+	store := seedVault(t, []vault.ProviderEntry{
+		{ID: "anth", Kind: "anthropic", BaseURL: anthSrv.URL + "/v1", Keys: []string{anthKey}},
+		{ID: "resp", Kind: "openai_responses", BaseURL: respSrv.URL + "/v1", Keys: []string{respKey}},
+		{ID: "chat", Kind: "openai_chat", BaseURL: chatSrv.URL + "/v1", Keys: []string{chatKey}},
+		{ID: "gem", Kind: "google", BaseURL: gemSrv.URL + "/v1beta", Keys: []string{gemKey}, Models: []vault.ModelEntry{{ID: "gemini-2.5-pro", LocalID: localID}}},
+	}, nil)
+	tokens := vault.NewTokenManager()
+	tok, err := tokens.Mint(vault.TokenScope{SessionID: "s-anth-all"})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	proxy := NewProxy(store, tokens, "", nil)
+
+	send := func(path string, headers map[string]string, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		proxy.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Anthropic stream (turn 1 via trailing slash + ?beta=true + x-api-key).
+	turn1 := `{
+		"model":"claude-sonnet-4-6-custom",
+		"max_tokens":1024,
+		"stream":true,
+		"thinking":{"type":"enabled","budget_tokens":4096},
+		"messages":[{"role":"user","content":[{"type":"text","text":"Hi"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]}],
+		"tools":[{"name":"read_file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]
+	}`
+	rec1 := send("/p/anth/v1/messages/?beta=true", map[string]string{"x-api-key": tok}, turn1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("anthropic turn 1 expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	sse1 := rec1.Body.String()
+	if strings.Contains(sse1, anthKey) {
+		t.Fatalf("anthropic secret leaked: %s", sse1)
+	}
+	for _, want := range []string{
+		`"type":"thinking_delta"`,
+		`"signature":"raw_anth_sig_1"`,
+		`"type":"redacted_thinking"`,
+		`"data":"raw_redacted_1"`,
+		`"text":"ok [REDACTED]"`,
+		`"name":"read_file"`,
+		`"input_tokens":40`,
+		`"cache_read_input_tokens":12`,
+		`"stop_reason":"tool_use"`,
+		"event: message_stop",
+	} {
+		if !strings.Contains(sse1, want) {
+			t.Fatalf("anthropic SSE missing %q:\n%s", want, sse1)
+		}
+	}
+
+	// 1b. Anthropic turn 2 echoing raw signatures, image, tool_use, and tool_result via double slash.
+	turn2 := `{
+		"model":"claude-sonnet-4-6-custom",
+		"max_tokens":1024,
+		"stream":false,
+		"messages":[
+			{"role":"user","content":"Hi"},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"checking files","signature":"raw_anth_sig_1"},
+				{"type":"redacted_thinking","data":"raw_redacted_1"},
+				{"type":"tool_use","id":"toolu_anth_1","name":"read_file","input":{"path":"proxy.go"}}
+			]},
+			{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"toolu_anth_1","content":"package bridge"},
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}
+			]}
+		]
+	}`
+	rec2 := send("/p/anth//v1/messages", map[string]string{"x-api-key": tok}, turn2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("anthropic turn 2 expected 200, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	mu.Lock()
+	if len(anthBodies) != 2 {
+		t.Fatalf("expected 2 anthropic upstream calls, got %d", len(anthBodies))
+	}
+	anthTurn2JSON, _ := json.Marshal(anthBodies[1])
+	mu.Unlock()
+	for _, want := range []string{`"claude-sonnet-4-6-custom"`, `"signature":"raw_anth_sig_1"`, `"type":"redacted_thinking"`, `"data":"raw_redacted_1"`, `"type":"tool_result"`, `"type":"image"`} {
+		if !strings.Contains(string(anthTurn2JSON), want) {
+			t.Fatalf("anthropic turn 2 upstream request missing %q: %s", want, anthTurn2JSON)
+		}
+	}
+
+	// 2. OpenAI Responses stream with unsigned/foreign thinking stripped + image + tool_result + arbitrary model ID.
+	respReq := `{
+		"model":"claude-opus-4-6-arbitrary",
+		"max_tokens":1024,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"Check"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},
+			{"role":"assistant","content":[
+				{"type":"thinking","thinking":"unsigned thought should be stripped"},
+				{"type":"thinking","thinking":"foreign anth sig","signature":"raw_anth_sig_1"},
+				{"type":"tool_use","id":"call_prev","name":"grep","input":{"q":"x"}}
+			]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_prev","content":"match"}]}
+		],
+		"tools":[{"name":"grep","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]
+	}`
+	recResp := send("/p/resp/v1/messages", map[string]string{"x-api-key": tok}, respReq)
+	if recResp.Code != http.StatusOK {
+		t.Fatalf("responses stream expected 200, got %d: %s", recResp.Code, recResp.Body.String())
+	}
+	if strings.Contains(recResp.Body.String(), respKey) {
+		t.Fatalf("responses secret leaked: %s", recResp.Body.String())
+	}
+	for _, want := range []string{`"thinking":"resp-think"`, `"text":"resp-text [REDACTED]"`, `"name":"grep"`, `"stop_reason":"tool_use"`, "event: message_stop"} {
+		if !strings.Contains(recResp.Body.String(), want) {
+			t.Fatalf("responses->anthropic SSE missing %q:\n%s", want, recResp.Body.String())
+		}
+	}
+	mu.Lock()
+	respBodyJSON, _ := json.Marshal(respBodies[0])
+	mu.Unlock()
+	if strings.Contains(string(respBodyJSON), `"type":"reasoning"`) {
+		t.Fatalf("unsigned/foreign reasoning item must be stripped for openai_responses: %s", respBodyJSON)
+	}
+	if !strings.Contains(string(respBodyJSON), `"claude-opus-4-6-arbitrary"`) || !strings.Contains(string(respBodyJSON), `"type":"input_image"`) || !strings.Contains(string(respBodyJSON), `"type":"function_call_output"`) {
+		t.Fatalf("unexpected openai_responses upstream body: %s", respBodyJSON)
+	}
+
+	// 3. OpenAI Chat stream with placeholder Bearer alongside valid x-api-key.
+	chatReq := `{
+		"model":"arbitrary-chat-model",
+		"max_tokens":512,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"Run"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"call_prev_c","name":"bash","input":{"cmd":"pwd"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_prev_c","content":"/tmp"}]}
+		],
+		"tools":[{"name":"bash","input_schema":{"type":"object","properties":{"cmd":{"type":"string"}}}}]
+	}`
+	recChat := send("/p/chat/v1/messages", map[string]string{"Authorization": "Bearer unused-placeholder", "x-api-key": tok}, chatReq)
+	if recChat.Code != http.StatusOK {
+		t.Fatalf("chat stream expected 200, got %d: %s", recChat.Code, recChat.Body.String())
+	}
+	if strings.Contains(recChat.Body.String(), chatKey) {
+		t.Fatalf("chat secret leaked: %s", recChat.Body.String())
+	}
+	for _, want := range []string{`"thinking":"chat-think"`, `"text":"chat-text [REDACTED]"`, `"name":"bash"`, `"stop_reason":"tool_use"`, "event: message_stop"} {
+		if !strings.Contains(recChat.Body.String(), want) {
+			t.Fatalf("chat->anthropic SSE missing %q:\n%s", want, recChat.Body.String())
+		}
+	}
+	mu.Lock()
+	chatBodyJSON, _ := json.Marshal(chatBodies[0])
+	mu.Unlock()
+	if !strings.Contains(string(chatBodyJSON), `"arbitrary-chat-model"`) || !strings.Contains(string(chatBodyJSON), `"type":"image_url"`) || !strings.Contains(string(chatBodyJSON), `"role":"tool"`) {
+		t.Fatalf("unexpected openai_chat upstream body: %s", chatBodyJSON)
+	}
+
+	// 4. Gemini stream with LocalID rewrite, image, and tool_result.
+	gemReq := fmt.Sprintf(`{
+		"model":%q,
+		"max_tokens":512,
+		"stream":true,
+		"messages":[
+			{"role":"user","content":[{"type":"text","text":"Stat"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}}]},
+			{"role":"assistant","content":[{"type":"tool_use","id":"call_prev_g","name":"stat","input":{"file":"main.go"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_prev_g","content":"ok"}]}
+		],
+		"tools":[{"name":"stat","input_schema":{"type":"object","properties":{"file":{"type":"string"}}}}]
+	}`, localID)
+	recGem := send("/p/gem/v1/messages", map[string]string{"x-api-key": tok}, gemReq)
+	if recGem.Code != http.StatusOK {
+		t.Fatalf("gemini stream expected 200, got %d: %s", recGem.Code, recGem.Body.String())
+	}
+	if strings.Contains(recGem.Body.String(), gemKey) {
+		t.Fatalf("gemini secret leaked: %s", recGem.Body.String())
+	}
+	for _, want := range []string{`"thinking":"gem-think"`, `"text":"gem-text [REDACTED]"`, `"name":"stat"`, `"stop_reason":"tool_use"`, "event: message_stop"} {
+		if !strings.Contains(recGem.Body.String(), want) {
+			t.Fatalf("gemini->anthropic SSE missing %q:\n%s", want, recGem.Body.String())
+		}
+	}
+	mu.Lock()
+	gemPath := gemRequestPath
+	gemBodyJSON, _ := json.Marshal(gemBodies[0])
+	mu.Unlock()
+	if !strings.Contains(gemPath, "gemini-2.5-pro") {
+		t.Fatalf("expected Gemini LocalID rewritten to gemini-2.5-pro in path, got %q", gemPath)
+	}
+	if !strings.Contains(string(gemBodyJSON), `"inlineData"`) || !strings.Contains(string(gemBodyJSON), `"functionResponse"`) {
+		t.Fatalf("unexpected gemini upstream body: %s", gemBodyJSON)
+	}
+}
+

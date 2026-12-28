@@ -22,6 +22,7 @@ import 'ui/widgets/motion.dart';
 import 'ui/work/github_settings_page.dart';
 import 'ui/work/work_nodes_page.dart';
 import 'ui/work/work_preferences_page.dart';
+import 'ui/work/work_server_deploy_page.dart';
 import 'ui/work/work_sync_overview_page.dart';
 import 'ui/work/workspace_shell.dart';
 
@@ -143,6 +144,10 @@ class _MewHubAppState extends State<MewHubApp> with WidgetsBindingObserver {
     '/history': (_) => const HistoryPage(),
     '/search': (_) => const SearchPage(),
     '/work/nodes': (_) => const WorkNodesPage(),
+    '/work/deploy': (context) {
+      final arg = ModalRoute.of(context)?.settings.arguments;
+      return WorkServerDeployPage(args: arg is WorkServerDeployArgs ? arg : null);
+    },
     '/work/pair': (_) => const WorkNodeConnectPage(),
     '/work/github': (_) => const GitHubSettingsPage(),
     '/work/sync': (_) => const WorkSyncOverviewPage(),

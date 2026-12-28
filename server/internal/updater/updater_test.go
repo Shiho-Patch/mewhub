@@ -1229,3 +1229,33 @@ func TestExtractTarGzSafeSymlinks(t *testing.T) {
 		t.Fatalf("expected absolute symlink rejection, got %v", err)
 	}
 }
+
+func TestSetAgentRuntimeInfoInStatus(t *testing.T) {
+	homeDir := t.TempDir()
+	mgr := NewManager(homeDir, "2.4.0", "0.180.0", "stable", "", nil, nil)
+	mgr.SetAgentRuntimeInfo(" claude ", " 2.1.76 ", " 2.1.76 ")
+
+	st := mgr.Status()
+	if st.AgentKind != "claude" || st.AgentCLIVersion != "2.1.76" || st.ClaudeVersion != "2.1.76" {
+		t.Fatalf("unexpected runtime info in Status(): %+v", st)
+	}
+
+	// Ensure persistence remains unaffected by runtime-only fields.
+	mgr.SetPolicy(UpdatePolicy{
+		AutoCheckEnabled:   true,
+		AutoApplyEnabled:   false,
+		CheckIntervalHours: 24,
+		Channel:            "stable",
+	})
+	raw, err := os.ReadFile(filepath.Join(homeDir, "state", updaterStateFileName))
+	if err != nil {
+		t.Fatalf("read updater-state.json: %v", err)
+	}
+	body := string(raw)
+	for _, forbidden := range []string{`"agent_kind"`, `"claude_version"`, `"agent_cli_version"`} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("updater-state.json must not persist runtime-only field %s:\n%s", forbidden, body)
+		}
+	}
+}
+

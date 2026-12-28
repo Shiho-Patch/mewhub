@@ -32,23 +32,26 @@ import (
 
 // Options configures a fully wired MewHub Work Daemon HTTP API server.
 type Options struct {
-	Config       *config.ServerConfig
-	ConfigPath   string
-	Paths        config.Paths
-	Auth         *auth.Manager
-	Store        *protocol.Store
-	Hub          *protocol.Hub
-	Vault        *vault.Store
-	Tokens       *vault.TokenManager
-	Bridge       *bridge.Proxy
-	ProxyAddr    string
-	Updater      *updater.Manager
-	Engines      *engine.Registry
-	Notifier     *notify.Dispatcher
-	Previews     *workspace.PreviewManager
-	SandboxProbe sandbox.ProbeResult
-	PackVersion  string
-	CodexVersion string
+	Config          *config.ServerConfig
+	ConfigPath      string
+	Paths           config.Paths
+	Auth            *auth.Manager
+	Store           *protocol.Store
+	Hub             *protocol.Hub
+	Vault           *vault.Store
+	Tokens          *vault.TokenManager
+	Bridge          *bridge.Proxy
+	ProxyAddr       string
+	Updater         *updater.Manager
+	Engines         *engine.Registry
+	Notifier        *notify.Dispatcher
+	Previews        *workspace.PreviewManager
+	SandboxProbe    sandbox.ProbeResult
+	PackVersion     string
+	CodexVersion    string
+	AgentKind       string
+	DefaultEngineID string
+	ClaudeVersion   string
 }
 
 // NoProjectWorkspaceID is the reserved virtual workspace ID for scratch sessions without a project.
@@ -64,36 +67,40 @@ type workerLaunchSig struct {
 
 // Server is the complete HTTP/WSS/SSE control plane for mewhubd.
 type Server struct {
-	cfg          *config.ServerConfig
-	cfgPath      string
-	cfgMu        sync.Mutex
-	paths        config.Paths
-	auth         *auth.Manager
-	store        *protocol.Store
-	hub          *protocol.Hub
-	transport    *protocol.Transport
-	vault        *vault.Store
-	tokens       *vault.TokenManager
-	bridge       *bridge.Proxy
-	proxyAddr    string
-	updater      *updater.Manager
-	engines      *engine.Registry
-	notifier     *notify.Dispatcher
-	previews     *workspace.PreviewManager
-	metrics      *metrics.Collector
-	sandboxProbe sandbox.ProbeResult
-	loopBreaker  *sandbox.LoopBreaker
-	killSwitch   *sandbox.KillSwitch
-	packVersion  string
-	codexVersion string
+	cfg             *config.ServerConfig
+	cfgPath         string
+	cfgMu           sync.Mutex
+	paths           config.Paths
+	auth            *auth.Manager
+	store           *protocol.Store
+	hub             *protocol.Hub
+	transport       *protocol.Transport
+	vault           *vault.Store
+	tokens          *vault.TokenManager
+	bridge          *bridge.Proxy
+	proxyAddr       string
+	updater         *updater.Manager
+	engines         *engine.Registry
+	notifier        *notify.Dispatcher
+	previews        *workspace.PreviewManager
+	metrics         *metrics.Collector
+	sandboxProbe    sandbox.ProbeResult
+	loopBreaker     *sandbox.LoopBreaker
+	killSwitch      *sandbox.KillSwitch
+	packVersion     string
+	codexVersion    string
+	agentKind       string
+	defaultEngineID string
+	claudeVersion   string
 
 	draining atomic.Bool
 
-	workMu      sync.Mutex
-	workers     map[string]engine.Worker
-	workerSigs  map[string]workerLaunchSig // sessionID -> launch signature used when worker started
-	activeTurns map[string]string          // sessionID -> active turnID
-	approvalMap map[string]string          // approvalID -> sessionID
+	workMu          sync.Mutex
+	workers         map[string]engine.Worker
+	workerSigs      map[string]workerLaunchSig // sessionID -> launch signature used when worker started
+	activeTurns     map[string]string          // sessionID -> active turnID
+	approvalMap     map[string]string          // approvalID -> sessionID
+	bridgeTurnUsage map[string]bool            // sessionID -> bridge recorded usage in current turn
 
 	agentsMu     sync.Mutex
 	agents       map[string]map[string]*protocol.AgentRecord // sessionID -> agentID -> record
@@ -119,15 +126,28 @@ func NewServer(opts Options) *Server {
 	if opts.Notifier == nil {
 		opts.Notifier = notify.NewDispatcher(opts.Config.NodeName, opts.Config.Webhooks, opts.Hub.IsAcked)
 	}
+	agentKind := resolveServerAgentKind(opts)
+	defaultEngineID := strings.TrimSpace(opts.DefaultEngineID)
+	if defaultEngineID == "" && opts.Config != nil {
+		defaultEngineID = strings.TrimSpace(opts.Config.DefaultEngine)
+	}
+	if defaultEngineID == "" {
+		defaultEngineID = config.DefaultEngineForAgentKind(agentKind)
+	}
+	claudeVersion := strings.TrimSpace(opts.ClaudeVersion)
 	if opts.Engines == nil {
 		opts.Engines = engine.NewRegistry()
-		opts.Engines.Register(&engine.CodexAppServerAdapter{})
-		opts.Engines.Register(&engine.CodexExecAdapter{})
+		if agentKind == config.AgentKindClaude {
+			opts.Engines.Register(&engine.ClaudeCodeAdapter{MewHubHome: opts.Paths.HomeDir})
+		} else {
+			opts.Engines.Register(&engine.CodexAppServerAdapter{})
+			opts.Engines.Register(&engine.CodexExecAdapter{})
+		}
 		opts.Engines.Register(&engine.ShellAdapter{})
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.3.2"
+		opts.PackVersion = "2.4.0"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -137,32 +157,36 @@ func NewServer(opts Options) *Server {
 	})
 
 	s := &Server{
-		cfg:          opts.Config,
-		cfgPath:      opts.ConfigPath,
-		paths:        opts.Paths,
-		auth:         opts.Auth,
-		store:        opts.Store,
-		hub:          opts.Hub,
-		vault:        opts.Vault,
-		tokens:       opts.Tokens,
-		bridge:       opts.Bridge,
-		proxyAddr:    opts.ProxyAddr,
-		updater:      opts.Updater,
-		engines:      opts.Engines,
-		notifier:     opts.Notifier,
-		previews:     opts.Previews,
-		metrics:      collector,
-		sandboxProbe: opts.SandboxProbe,
-		loopBreaker:  sandbox.NewLoopBreaker(4, 60*time.Second),
-		packVersion:  opts.PackVersion,
-		codexVersion: opts.CodexVersion,
-		workers:      make(map[string]engine.Worker),
-		workerSigs:   make(map[string]workerLaunchSig),
-		activeTurns:  make(map[string]string),
-		approvalMap:  make(map[string]string),
-		agents:       make(map[string]map[string]*protocol.AgentRecord),
-		agentCancels: make(map[string]context.CancelFunc),
-		mux:          http.NewServeMux(),
+		cfg:             opts.Config,
+		cfgPath:         opts.ConfigPath,
+		paths:           opts.Paths,
+		auth:            opts.Auth,
+		store:           opts.Store,
+		hub:             opts.Hub,
+		vault:           opts.Vault,
+		tokens:          opts.Tokens,
+		bridge:          opts.Bridge,
+		proxyAddr:       opts.ProxyAddr,
+		updater:         opts.Updater,
+		engines:         opts.Engines,
+		notifier:        opts.Notifier,
+		previews:        opts.Previews,
+		metrics:         collector,
+		sandboxProbe:    opts.SandboxProbe,
+		loopBreaker:     sandbox.NewLoopBreaker(4, 60*time.Second),
+		packVersion:     opts.PackVersion,
+		codexVersion:    opts.CodexVersion,
+		agentKind:       agentKind,
+		defaultEngineID: defaultEngineID,
+		claudeVersion:   claudeVersion,
+		workers:         make(map[string]engine.Worker),
+		workerSigs:      make(map[string]workerLaunchSig),
+		activeTurns:     make(map[string]string),
+		approvalMap:     make(map[string]string),
+		bridgeTurnUsage: make(map[string]bool),
+		agents:          make(map[string]map[string]*protocol.AgentRecord),
+		agentCancels:    make(map[string]context.CancelFunc),
+		mux:             http.NewServeMux(),
 	}
 
 	s.killSwitch = sandbox.NewKillSwitch(sandbox.KillCallbacks{
@@ -204,6 +228,13 @@ func NewServer(opts Options) *Server {
 		s.updater.SetOnStatusChanged(func(st updater.PackStatus) {
 			s.PublishUpdaterStatus(protocol.EventPackStatusChanged, st)
 		})
+		if st := s.updater.Status(); st.AgentKind == "" {
+			cliVer := s.codexVersion
+			if s.agentKind == config.AgentKindClaude {
+				cliVer = s.claudeVersion
+			}
+			s.updater.SetAgentRuntimeInfo(s.agentKind, cliVer, s.claudeVersion)
+		}
 	}
 	s.registerRoutes()
 	s.normalizeLegacySessionWorkspaces()
@@ -275,6 +306,14 @@ func (s *Server) Drain(ctx context.Context) error {
 func (s *Server) PublishUsageEvent(ev bridge.UsageEvent) {
 	if ev.SessionID == "" {
 		return
+	}
+	if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.EstimatedUSD > 0 {
+		s.workMu.Lock()
+		if s.bridgeTurnUsage == nil {
+			s.bridgeTurnUsage = make(map[string]bool)
+		}
+		s.bridgeTurnUsage[ev.SessionID] = true
+		s.workMu.Unlock()
 	}
 	if s.store != nil {
 		_ = s.store.AddSessionUsage(ev.SessionID, ev.InputTokens, ev.OutputTokens, ev.EstimatedUSD)
@@ -361,6 +400,110 @@ func (s *Server) watchTentativeConfirmation(ctx context.Context, pollInterval, m
 	}()
 }
 
+func resolveServerAgentKind(opts Options) string {
+	if strings.TrimSpace(opts.AgentKind) != "" {
+		return config.NormalizeAgentKind(opts.AgentKind)
+	}
+	if opts.Config != nil && strings.TrimSpace(opts.Config.AgentKind) != "" {
+		return config.NormalizeAgentKind(opts.Config.AgentKind)
+	}
+	if strings.EqualFold(strings.TrimSpace(opts.DefaultEngineID), engine.EngineClaudeCode) ||
+		(opts.Config != nil && strings.EqualFold(strings.TrimSpace(opts.Config.DefaultEngine), engine.EngineClaudeCode)) {
+		return config.AgentKindClaude
+	}
+	if opts.Engines != nil {
+		_, hasClaude := opts.Engines.Get(engine.EngineClaudeCode)
+		_, hasCodex := opts.Engines.Get(engine.EngineCodexAppServer)
+		if hasClaude && !hasCodex {
+			return config.AgentKindClaude
+		}
+	}
+	return config.AgentKindCodex
+}
+
+func (s *Server) activeAgentCLIVersion(packSt updater.PackStatus) string {
+	if v := strings.TrimSpace(packSt.AgentCLIVersion); v != "" {
+		return v
+	}
+	if s.agentKind == config.AgentKindClaude {
+		return firstNonEmpty(packSt.ClaudeVersion, s.claudeVersion)
+	}
+	return firstNonEmpty(packSt.CodexVersion, s.codexVersion)
+}
+
+func (s *Server) fallbackPackStatus(policy updater.UpdatePolicy) updater.PackStatus {
+	cliVer := s.codexVersion
+	if s.agentKind == config.AgentKindClaude {
+		cliVer = s.claudeVersion
+	}
+	return updater.PackStatus{
+		CurrentVersion:  s.packVersion,
+		CodexVersion:    s.codexVersion,
+		AgentKind:       s.agentKind,
+		ClaudeVersion:   s.claudeVersion,
+		AgentCLIVersion: cliVer,
+		Channel:         policy.Channel,
+		ProtocolVersion: protocol.ProtocolVersion,
+		State:           "confirmed",
+		Policy:          policy,
+	}
+}
+
+func (s *Server) collectSkillsDirs(workspaceID, workPath string) []string {
+	seen := make(map[string]struct{})
+	var dirs []string
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		cleaned := filepath.Clean(dir)
+		if _, dup := seen[cleaned]; dup {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		dirs = append(dirs, cleaned)
+	}
+
+	// Lowest priority first because syncClaudeSkillCommands overwrites on collision:
+	// ~/.codex/skills < workspace skills < custom/vault SkillsDir.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".codex", "skills"))
+	}
+
+	wsID := strings.TrimSpace(workspaceID)
+	if wsID == NoProjectWorkspaceID || wsID == "." {
+		wsID = ""
+	}
+	addWorkspaceDirs := func(wp string) {
+		wp = strings.TrimSpace(wp)
+		if wp == "" {
+			return
+		}
+		add(filepath.Join(wp, "skills"))
+		add(filepath.Join(wp, ".codex", "skills"))
+		add(filepath.Join(wp, ".agents", "skills"))
+	}
+	if wsID != "" {
+		if ws, err := s.resolveWorkspace(wsID); err == nil {
+			addWorkspaceDirs(ws.Path)
+		}
+		if workPath != "" {
+			addWorkspaceDirs(workPath)
+		}
+	} else {
+		s.cfgMu.Lock()
+		wsList := append([]string(nil), workspacePathsLocked(s)...)
+		s.cfgMu.Unlock()
+		for _, wp := range wsList {
+			addWorkspaceDirs(wp)
+		}
+	}
+
+	add(s.paths.SkillsDir)
+	return dirs
+}
+
 // CapabilitiesPayload constructs the node capabilities snapshot shared by connect and /api/v1/node/capabilities.
 func (s *Server) CapabilitiesPayload() map[string]any {
 	var vaultSum vault.VaultSummary
@@ -370,15 +513,17 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 	var packSt updater.PackStatus
 	if s.updater != nil {
 		packSt = s.updater.Status()
-	} else {
-		packSt = updater.PackStatus{
-			CurrentVersion:  s.packVersion,
-			CodexVersion:    s.codexVersion,
-			Channel:         s.cfg.UpdateChannel,
-			ProtocolVersion: protocol.ProtocolVersion,
-			State:           "confirmed",
-			Policy:          s.fallbackUpdatePolicy(),
+		if packSt.AgentKind == "" {
+			packSt.AgentKind = s.agentKind
 		}
+		if packSt.ClaudeVersion == "" {
+			packSt.ClaudeVersion = s.claudeVersion
+		}
+		if packSt.AgentCLIVersion == "" {
+			packSt.AgentCLIVersion = s.activeAgentCLIVersion(packSt)
+		}
+	} else {
+		packSt = s.fallbackPackStatus(s.fallbackUpdatePolicy())
 	}
 
 	s.cfgMu.Lock()
@@ -392,12 +537,44 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 	}
 	enrichCancel()
 
+	claudeVer := firstNonEmpty(packSt.ClaudeVersion, s.claudeVersion)
+	agentCLIVer := s.activeAgentCLIVersion(packSt)
+	features := []string{
+		"e2ee_sync_v1",
+		"dpop_ed25519",
+		"responses_bridge_v1",
+		"offline_pack_upload",
+		"graceful_drain",
+		"shadow_git_snapshot",
+		"preview_proxy_ws",
+		"ultra_multi_agent",
+		"full_bypass_policy",
+		"skills_crud_v1",
+		"github_git_ops_v1",
+		"node_metrics_v1",
+		"storage_mgmt_v1",
+		"codex_slash_v1",
+		"auto_update_v1",
+		"file_download_v1",
+		"cloud_read_state_v1",
+		"agent_transcript_v1",
+		"codex_full_parity_v1",
+	}
+	_, hasClaude := s.engines.Get(engine.EngineClaudeCode)
+	if s.agentKind == config.AgentKindClaude || hasClaude {
+		features = append(features, "claude_code_v1")
+	}
+
 	return map[string]any{
 		"node_id":                 s.cfg.NodeID,
 		"node_name":               s.cfg.NodeName,
 		"protocol_version":        protocol.ProtocolVersion,
 		"pack_version":            packSt.CurrentVersion,
+		"agent_kind":              s.agentKind,
+		"default_engine_id":       s.defaultEngineID,
 		"codex_version":           packSt.CodexVersion,
+		"claude_version":          claudeVer,
+		"agent_cli_version":       agentCLIVer,
 		"available_pack_version":  packSt.AvailableVersion,
 		"security_tier":           string(s.sandboxProbe.Tier),
 		"sandbox_probe":           s.sandboxProbe,
@@ -409,27 +586,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		"engines":                 s.engines.ListCapabilities(),
 		"workspaces":              enrichedWS,
 		"draining":                s.draining.Load(),
-		"features": []string{
-			"e2ee_sync_v1",
-			"dpop_ed25519",
-			"responses_bridge_v1",
-			"offline_pack_upload",
-			"graceful_drain",
-			"shadow_git_snapshot",
-			"preview_proxy_ws",
-			"ultra_multi_agent",
-			"full_bypass_policy",
-			"skills_crud_v1",
-			"github_git_ops_v1",
-			"node_metrics_v1",
-			"storage_mgmt_v1",
-			"codex_slash_v1",
-			"auto_update_v1",
-			"file_download_v1",
-			"cloud_read_state_v1",
-			"agent_transcript_v1",
-			"codex_full_parity_v1",
-		},
+		"features":                features,
 	}
 }
 
@@ -881,11 +1038,24 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	if engineID == "" {
 		engineID = ws.DefaultEngine
 	}
+	if engineID == "" && s.defaultEngineID != "" {
+		if ad, ok := s.engines.Get(s.defaultEngineID); ok && ad.Capabilities().Available {
+			engineID = s.defaultEngineID
+		}
+	}
 	if engineID == "" {
-		if ad, ok := s.engines.Get(engine.EngineCodexAppServer); ok && ad.Capabilities().Available {
-			engineID = engine.EngineCodexAppServer
+		for _, cap := range s.engines.ListCapabilities() {
+			if cap.Available && cap.ID != engine.EngineMock {
+				engineID = cap.ID
+				break
+			}
+		}
+	}
+	if engineID == "" {
+		if s.defaultEngineID != "" {
+			engineID = s.defaultEngineID
 		} else {
-			engineID = engine.EngineShell
+			engineID = engine.EngineCodexAppServer
 		}
 	}
 	if approvalPolicy == "" {
@@ -1136,9 +1306,12 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	codexHome := filepath.Join(s.paths.RuntimesDir, sess.SessionID, "codex_home")
 	s.syncSkillsToCodexHome(codexHome, sess.WorkspaceID)
 
-	codexBin := filepath.Join(s.paths.CurrentLink, "bin", "codex")
-	if _, err := os.Stat(codexBin); err != nil {
-		codexBin = ""
+	var codexBin string
+	if sess.EngineID != engine.EngineClaudeCode {
+		cand := filepath.Join(s.paths.CurrentLink, "bin", "codex")
+		if _, err := os.Stat(cand); err == nil {
+			codexBin = cand
+		}
 	}
 
 	lcfg := engine.LaunchConfig{
@@ -1157,7 +1330,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 		SandboxMode:      sandboxClass,
 		SandboxNetwork:   sandboxNet,
 		MCPServers:       mcps,
-		SkillsDirs:       []string{s.paths.SkillsDir},
+		SkillsDirs:       s.collectSkillsDirs(sess.WorkspaceID, workPath),
 		ApprovalTimeout:  time.Duration(s.cfg.ApprovalTimeoutSec) * time.Second,
 		IdleSleepTimeout: time.Duration(s.cfg.IdleSleepSec) * time.Second,
 	}
@@ -1506,7 +1679,8 @@ func (s *Server) forkSession(ctx context.Context, sourceSessionID, title string,
 }
 
 func (s *Server) compactSession(ctx context.Context, sessionID string) (map[string]any, error) {
-	if _, err := s.store.GetSession(sessionID); err != nil {
+	sess, err := s.store.GetSession(sessionID)
+	if err != nil {
 		return nil, err
 	}
 	s.workMu.Lock()
@@ -1515,10 +1689,14 @@ func (s *Server) compactSession(ctx context.Context, sessionID string) (map[stri
 
 	if cw, ok := w.(engine.CompactableWorker); ok {
 		if err := cw.CompactThread(ctx); err == nil {
+			msg := "Context compacted natively via Codex app-server."
+			if sess.EngineID == engine.EngineClaudeCode {
+				msg = "Context compacted natively via Claude Code."
+			}
 			_, _ = s.hub.Publish(sessionID, "", "", protocol.EventSystemNotice, map[string]any{
 				"severity": "info",
 				"code":     "context_compacted",
-				"message":  "Context compacted natively via Codex app-server.",
+				"message":  msg,
 			})
 			return map[string]any{"ok": true, "mode": "native"}, nil
 		}
@@ -1715,6 +1893,33 @@ func (s *Server) refreshAndEmitWorkspaceDiff(sessionID, turnID string) {
 }
 
 func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
+	if ev.Type == "session.thread_updated" {
+		if tid, _ := ev.Payload["thread_id"].(string); strings.TrimSpace(tid) != "" {
+			if sess, err := s.store.GetSession(sessionID); err == nil && sess != nil && sess.ThreadID != tid {
+				_ = s.store.UpdateSessionState(sessionID, sess.State, tid)
+				s.publishSessionUpdated(sessionID)
+			}
+		}
+		return
+	}
+
+	if ev.Type == protocol.EventTurnStarted {
+		s.workMu.Lock()
+		delete(s.bridgeTurnUsage, sessionID)
+		s.workMu.Unlock()
+	}
+
+	if ev.Type == protocol.EventUsageMetrics {
+		if src, _ := ev.Payload["source"].(string); src == "claude_code" {
+			s.workMu.Lock()
+			bridgeSaw := s.bridgeTurnUsage[sessionID]
+			s.workMu.Unlock()
+			if bridgeSaw {
+				return
+			}
+		}
+	}
+
 	if ev.Type == protocol.EventFileDiffUpdated {
 		if refreshed, _ := ev.Payload["_auto_refreshed"].(bool); !refreshed {
 			if diffRes, _ := s.refreshWorkspaceDiffStats(sessionID); diffRes != nil {

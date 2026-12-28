@@ -333,9 +333,9 @@ func TestAdminUpgradeCheckTargetVersionEventAndConflict(t *testing.T) {
 		CodexVersion:    "0.180.0",
 		Compat:          updater.PackCompat{MinAppVersion: "2.2.0", ProtocolVersion: 1, SchemaVersion: 3},
 		Artifacts: map[string]updater.PackArtifact{
-			"linux-x86_64": {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
-			"linux-arm64":  {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
-			"darwin-arm64": {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"linux-x86_64":  {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"linux-arm64":   {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"darwin-arm64":  {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
 			"darwin-x86_64": {URL: srv.URL + "/pkg.tar.gz", SHA256: tarSHA, Size: int64(len(tarBytes))},
 		},
 	}
@@ -456,5 +456,216 @@ func TestAdminUpgradeCheckTargetVersionEventAndConflict(t *testing.T) {
 	_ = json.NewDecoder(resRL.Body).Decode(&rlStatus)
 	if rlStatus.LastCheckStatus != "rate_limited" || rlStatus.RateLimitedUntil == 0 {
 		t.Fatalf("expected rate_limited status, got %+v", rlStatus)
+	}
+}
+
+func TestAdminUpgradeDuplicateGuardAndForce(t *testing.T) {
+	now := time.Now().UTC()
+	tarBytes, tarSHA := buildHTTPTestTarGz(t, map[string]string{
+		"pack.json":   `{"pack_version":"2.3.2.0","pack_serial":2320000,"codex_version":"0.180.0"}`,
+		"bin/mewhubd": "http-v232-reapplied",
+	})
+
+	manifest := updater.PackManifest{
+		ManifestVersion: 1,
+		PackVersion:     "2.3.2.0",
+		PackSerial:      2320000,
+		Channel:         "stable",
+		ReleasedAt:      now.Format(time.RFC3339),
+		ExpiresAt:       now.Add(7 * 24 * time.Hour).Format(time.RFC3339),
+		CodexVersion:    "0.180.0",
+		Compat:          updater.PackCompat{MinAppVersion: "2.3.0", ProtocolVersion: 1, SchemaVersion: 3},
+		Artifacts: map[string]updater.PackArtifact{
+			"linux-x86_64":  {URL: "PLACEHOLDER", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"linux-arm64":   {URL: "PLACEHOLDER", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"darwin-arm64":  {URL: "PLACEHOLDER", SHA256: tarSHA, Size: int64(len(tarBytes))},
+			"darwin-x86_64": {URL: "PLACEHOLDER", SHA256: tarSHA, Size: int64(len(tarBytes))},
+		},
+	}
+
+	var manifestBytes []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "workpack-manifest.json"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(manifestBytes)
+		case strings.HasSuffix(r.URL.Path, ".tar.gz"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for k, art := range manifest.Artifacts {
+		art.URL = srv.URL + "/pkg.tar.gz"
+		manifest.Artifacts[k] = art
+	}
+	manifestBytes, _ = json.Marshal(manifest)
+
+	updHome := t.TempDir()
+	origReleaseDir := filepath.Join(updHome, "releases", "orig")
+	if err := os.MkdirAll(origReleaseDir, 0o755); err != nil {
+		t.Fatalf("mkdir orig release: %v", err)
+	}
+	currentLink := filepath.Join(updHome, "current")
+	if err := os.Symlink(origReleaseDir, currentLink); err != nil {
+		t.Fatalf("symlink current: %v", err)
+	}
+
+	var restartCount atomic.Int32
+	upd := updater.NewManager(updHome, "2.3.2", "0.180.0", "stable", "", nil, nil)
+	upd.SetBaseURLForTest(srv.URL)
+	upd.SetOnRestartRequested(func(string) {
+		restartCount.Add(1)
+	})
+
+	_, _, _, _, doAuthed := setupUpdaterTestServer(t, upd)
+
+	// 1. force=false with manifest == currentVersion returns already_up_to_date without restart or symlink change.
+	resSame := doAuthed(http.MethodPost, "/api/v1/admin/upgrade", []byte(`{"force":false}`))
+	defer resSame.Body.Close()
+	if resSame.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on duplicate upgrade guard, got %d", resSame.StatusCode)
+	}
+	var samePayload struct {
+		OK              bool               `json:"ok"`
+		AlreadyUpToDate bool               `json:"already_up_to_date"`
+		Restarting      bool               `json:"restarting"`
+		PackStatus      updater.PackStatus `json:"pack_status"`
+	}
+	if err := json.NewDecoder(resSame.Body).Decode(&samePayload); err != nil {
+		t.Fatalf("decode samePayload: %v", err)
+	}
+	if !samePayload.OK || !samePayload.AlreadyUpToDate || samePayload.Restarting {
+		t.Fatalf("unexpected duplicate guard payload: %+v", samePayload)
+	}
+	if restartCount.Load() != 0 {
+		t.Fatalf("expected no restart on already_up_to_date, got %d", restartCount.Load())
+	}
+	if target, err := os.Readlink(currentLink); err != nil || target != origReleaseDir {
+		t.Fatalf("expected current symlink untouched (%q), got target=%q err=%v", origReleaseDir, target, err)
+	}
+
+	// 2. force=false with manifest < currentVersion also skips cleanly.
+	manifest.PackVersion = "2.3.1.0"
+	manifest.PackSerial = 2310000
+	manifestBytes, _ = json.Marshal(manifest)
+	resOlder := doAuthed(http.MethodPost, "/api/v1/admin/upgrade", []byte(`{"force":false}`))
+	defer resOlder.Body.Close()
+	if resOlder.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on older manifest guard, got %d", resOlder.StatusCode)
+	}
+	var olderPayload struct {
+		AlreadyUpToDate bool `json:"already_up_to_date"`
+		Restarting      bool `json:"restarting"`
+	}
+	_ = json.NewDecoder(resOlder.Body).Decode(&olderPayload)
+	if !olderPayload.AlreadyUpToDate || olderPayload.Restarting || restartCount.Load() != 0 {
+		t.Fatalf("expected older manifest skipped without restart: %+v restarts=%d", olderPayload, restartCount.Load())
+	}
+
+	// 3. force=true with same version still applies and restarts.
+	manifest.PackVersion = "2.3.2.0"
+	manifest.PackSerial = 2320000
+	manifestBytes, _ = json.Marshal(manifest)
+	resForce := doAuthed(http.MethodPost, "/api/v1/admin/upgrade", []byte(`{"force":true}`))
+	defer resForce.Body.Close()
+	if resForce.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on forced upgrade, got %d", resForce.StatusCode)
+	}
+	var forcePayload struct {
+		OK              bool `json:"ok"`
+		AlreadyUpToDate bool `json:"already_up_to_date"`
+		Restarting      bool `json:"restarting"`
+	}
+	_ = json.NewDecoder(resForce.Body).Decode(&forcePayload)
+	if !forcePayload.OK || forcePayload.AlreadyUpToDate || !forcePayload.Restarting {
+		t.Fatalf("unexpected forced upgrade payload: %+v", forcePayload)
+	}
+	if restartCount.Load() != 1 {
+		t.Fatalf("expected 1 restart after forced upgrade, got %d", restartCount.Load())
+	}
+	if target, err := os.Readlink(currentLink); err != nil || target == origReleaseDir {
+		t.Fatalf("expected current symlink switched after forced upgrade, got target=%q err=%v", target, err)
+	}
+}
+
+func TestCapabilitiesPayloadClaudeCode(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.ResolvePathsForAgent(tmp, config.AgentKindClaude, "linux", 1000)
+	if err := paths.EnsureDirs(); err != nil {
+		t.Fatalf("EnsureDirs: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.NodeName = "claude-test-node"
+	cfg.AgentKind = config.AgentKindClaude
+	cfg.DefaultEngine = engine.EngineClaudeCode
+	if err := config.EnsureNodeKeys(cfg); err != nil {
+		t.Fatalf("EnsureNodeKeys: %v", err)
+	}
+	store, err := protocol.OpenStore(protocol.StoreOptions{
+		DBPath:   paths.DBFile,
+		NodeID:   cfg.NodeID,
+		BlobsDir: paths.BlobsDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+
+	reg := engine.NewRegistry()
+	reg.Register(&engine.ClaudeCodeAdapter{MewHubHome: tmp})
+	reg.Register(&engine.ShellAdapter{})
+
+	// Test both fallback mode (Updater == nil) and updater-backed mode.
+	srvFallback := NewServer(Options{
+		Config:          cfg,
+		Paths:           paths,
+		Store:           store,
+		Hub:             hub,
+		Engines:         reg,
+		SandboxProbe:    sandbox.ProbeResult{Tier: sandbox.TierB},
+		PackVersion:     "2.4.0",
+		AgentKind:       config.AgentKindClaude,
+		DefaultEngineID: engine.EngineClaudeCode,
+		ClaudeVersion:   "2.1.76",
+	})
+	defer func() {
+		srvFallback.Shutdown(context.Background())
+		_ = store.Close()
+	}()
+
+	caps := srvFallback.CapabilitiesPayload()
+	if caps["agent_kind"] != "claude" {
+		t.Fatalf("agent_kind=%v, want claude", caps["agent_kind"])
+	}
+	if caps["default_engine_id"] != "claude-code" {
+		t.Fatalf("default_engine_id=%v, want claude-code", caps["default_engine_id"])
+	}
+	if caps["claude_version"] != "2.1.76" {
+		t.Fatalf("claude_version=%v, want 2.1.76", caps["claude_version"])
+	}
+	if caps["agent_cli_version"] != "2.1.76" {
+		t.Fatalf("agent_cli_version=%v, want 2.1.76", caps["agent_cli_version"])
+	}
+	features, _ := caps["features"].([]string)
+	hasFeature := false
+	for _, f := range features {
+		if f == "claude_code_v1" {
+			hasFeature = true
+			break
+		}
+	}
+	if !hasFeature {
+		t.Fatalf("expected claude_code_v1 in features: %v", features)
+	}
+	packSt, ok := caps["pack_status"].(updater.PackStatus)
+	if !ok {
+		t.Fatalf("expected updater.PackStatus, got %T", caps["pack_status"])
+	}
+	if packSt.AgentKind != "claude" || packSt.ClaudeVersion != "2.1.76" || packSt.AgentCLIVersion != "2.1.76" {
+		t.Fatalf("unexpected fallback pack_status: %+v", packSt)
 	}
 }

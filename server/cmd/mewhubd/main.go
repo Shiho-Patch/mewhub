@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version            = "2.3.2"
+	version            = "2.4.0"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
@@ -73,6 +73,48 @@ func main() {
 	}
 }
 
+func resolveDaemonAgentKind(cfg *config.ServerConfig) string {
+	if cfg == nil {
+		return config.AgentKindCodex
+	}
+	if strings.TrimSpace(cfg.AgentKind) != "" {
+		return config.NormalizeAgentKind(cfg.AgentKind)
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.DefaultEngine), engine.EngineClaudeCode) {
+		return config.AgentKindClaude
+	}
+	return config.AgentKindCodex
+}
+
+func registerEnginesForAgent(ctx context.Context, paths config.Paths, cfg *config.ServerConfig, upd *updater.Manager) (reg *engine.Registry, agentKind, defaultEngineID, claudeVer string) {
+	agentKind = resolveDaemonAgentKind(cfg)
+	defaultEngineID = config.DefaultEngineForAgentKind(agentKind)
+	reg = engine.NewRegistry()
+	if agentKind == config.AgentKindClaude {
+		claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
+		claudeVer = engine.DetectClaudeVersion(ctx, claudeBin)
+		reg.Register(&engine.ClaudeCodeAdapter{
+			BinaryPath: claudeBin,
+			MewHubHome: paths.HomeDir,
+		})
+		if upd != nil {
+			upd.SetAgentRuntimeInfo(config.AgentKindClaude, claudeVer, claudeVer)
+		}
+		log.Printf("mewhubd: agent=claude-code binary=%q version=%q", claudeBin, claudeVer)
+	} else {
+		codexBin := findCodexBinary(paths)
+		reg.Register(&engine.CodexAppServerAdapter{DefaultBinaryPath: codexBin})
+		reg.Register(&engine.CodexExecAdapter{DefaultBinaryPath: codexBin})
+		if upd != nil {
+			upd.SetAgentRuntimeInfo(config.AgentKindCodex, codexVersion, "")
+		}
+		log.Printf("mewhubd: agent=codex-cli binary=%q version=%q", codexBin, codexVersion)
+	}
+	reg.Register(&engine.ShellAdapter{})
+	reg.Register(&engine.MockAdapter{})
+	return reg, agentKind, defaultEngineID, claudeVer
+}
+
 func runSelfTest(paths config.Paths) error {
 	// If the target home is not writable or uninitialized during pre-switch CI smoke testing,
 	// run dry-run SQLite/vault checks inside an isolated temporary directory while still inspecting real config if present.
@@ -82,10 +124,12 @@ func runSelfTest(paths config.Paths) error {
 		"home_dir":      paths.HomeDir,
 	}
 
+	agentKind := config.AgentKindCodex
 	if cfg, err := config.Load(paths.ConfigFile); err == nil {
 		report["config_loaded"] = true
 		report["node_id"] = cfg.NodeID
 		report["low_memory_mode"] = cfg.LowMemoryMode
+		agentKind = resolveDaemonAgentKind(cfg)
 	} else if os.IsNotExist(err) {
 		report["config_loaded"] = false
 		report["config_note"] = "not initialized yet (defaults validated)"
@@ -96,6 +140,7 @@ func runSelfTest(paths config.Paths) error {
 	} else {
 		return fmt.Errorf("load config %s: %w", paths.ConfigFile, err)
 	}
+	report["agent_kind"] = agentKind
 
 	// Verify SQLite WAL migration and Vault store in a temporary smoke directory.
 	tmpDir, err := os.MkdirTemp("", "mewhubd-selftest-*")
@@ -125,22 +170,41 @@ func runSelfTest(paths config.Paths) error {
 	}
 	report["vault_mode"] = vs.Summary().Mode
 
-	// Check Codex CLI binary presence (non-fatal warning in minimal dev containers, verified if present).
-	codexPath := findCodexBinary(paths)
-	if codexPath != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		out, err := exec.CommandContext(ctx, codexPath, "--version").CombinedOutput()
-		cancel()
-		if err == nil {
-			report["codex_binary"] = codexPath
-			report["codex_detected"] = strings.TrimSpace(string(out))
+	// Check active agent CLI binary presence (non-fatal warning in minimal dev containers, verified if present).
+	if agentKind == config.AgentKindClaude {
+		claudePath := engine.ResolveClaudeBinary("", paths.HomeDir)
+		if claudePath != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ver := engine.DetectClaudeVersion(ctx, claudePath)
+			cancel()
+			report["claude_binary"] = claudePath
+			if ver != "" {
+				report["claude_detected"] = ver
+				report["claude_version"] = ver
+			} else {
+				report["claude_warning"] = "claude --version returned empty output"
+			}
 		} else {
-			report["codex_binary"] = codexPath
-			report["codex_warning"] = err.Error()
+			report["claude_binary"] = ""
+			report["claude_warning"] = "claude binary not found in MEWHUB_HOME or standard paths"
 		}
 	} else {
-		report["codex_binary"] = ""
-		report["codex_warning"] = "codex binary not found in current/bin or PATH"
+		codexPath := findCodexBinary(paths)
+		if codexPath != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			out, err := exec.CommandContext(ctx, codexPath, "--version").CombinedOutput()
+			cancel()
+			if err == nil {
+				report["codex_binary"] = codexPath
+				report["codex_detected"] = strings.TrimSpace(string(out))
+			} else {
+				report["codex_binary"] = codexPath
+				report["codex_warning"] = err.Error()
+			}
+		} else {
+			report["codex_binary"] = ""
+			report["codex_warning"] = "codex binary not found in current/bin or PATH"
+		}
 	}
 
 	probe := sandbox.ProbeSandbox(context.Background())
@@ -301,34 +365,32 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		return fmt.Errorf("init auth manager: %w", err)
 	}
 
-	codexBin := findCodexBinary(paths)
-	reg := engine.NewRegistry()
-	reg.Register(&engine.CodexAppServerAdapter{DefaultBinaryPath: codexBin})
-	reg.Register(&engine.CodexExecAdapter{DefaultBinaryPath: codexBin})
-	reg.Register(&engine.ShellAdapter{})
-	reg.Register(&engine.MockAdapter{})
+	reg, agentKind, defaultEngineID, claudeVer := registerEnginesForAgent(serveCtx, paths, cfg, updMgr)
 
 	probe := sandbox.ProbeSandbox(serveCtx)
 	log.Printf("mewhubd: sandbox probe -> tier=%s (%s)", probe.Tier, probe.Details)
 
 	apiSrv = httpapi.NewServer(httpapi.Options{
-		Config:       cfg,
-		ConfigPath:   paths.ConfigFile,
-		Paths:        paths,
-		Auth:         authMgr,
-		Store:        store,
-		Hub:          hub,
-		Vault:        vaultStore,
-		Tokens:       tokenMgr,
-		Bridge:       bridgeProxy,
-		ProxyAddr:    proxyAddr,
-		Updater:      updMgr,
-		Engines:      reg,
-		Notifier:     notify.NewDispatcher(cfg.NodeName, cfg.Webhooks, hub.IsAcked),
-		Previews:     workspace.NewPreviewManager(cfg.ListenPort),
-		SandboxProbe: probe,
-		PackVersion:  version,
-		CodexVersion: codexVersion,
+		Config:          cfg,
+		ConfigPath:      paths.ConfigFile,
+		Paths:           paths,
+		Auth:            authMgr,
+		Store:           store,
+		Hub:             hub,
+		Vault:           vaultStore,
+		Tokens:          tokenMgr,
+		Bridge:          bridgeProxy,
+		ProxyAddr:       proxyAddr,
+		Updater:         updMgr,
+		Engines:         reg,
+		Notifier:        notify.NewDispatcher(cfg.NodeName, cfg.Webhooks, hub.IsAcked),
+		Previews:        workspace.NewPreviewManager(cfg.ListenPort),
+		SandboxProbe:    probe,
+		PackVersion:     version,
+		CodexVersion:    codexVersion,
+		AgentKind:       agentKind,
+		DefaultEngineID: defaultEngineID,
+		ClaudeVersion:   claudeVer,
 	})
 	apiSrv.AnnounceStartupPackState(serveCtx)
 	updMgr.StartAutoUpdater(serveCtx, apiSrv.HasActiveTurns)

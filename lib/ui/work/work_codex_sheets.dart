@@ -9,10 +9,11 @@ import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
+import 'work_ssh_deploy_sheet.dart';
 
 enum _WorkReviewMode { uncommitted, baseBranch, commit, custom }
 
-/// Bottom sheet allowing the user to launch a structured Codex code review
+/// Bottom sheet allowing the user to launch a structured code review
 /// against uncommitted changes, a base branch, a specific commit SHA, or custom
 /// review instructions.
 Future<void> showWorkReviewSheet(
@@ -20,20 +21,32 @@ Future<void> showWorkReviewSheet(
   required WorkSessionController controller,
   List<String> branches = const [],
   String currentBranch = '',
+  String engineLabel = 'Codex CLI',
 }) => showModalBottomSheet<void>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
   showDragHandle: true,
-  builder: (_) => _WorkReviewSheet(controller: controller, branches: branches, currentBranch: currentBranch),
+  builder: (_) => _WorkReviewSheet(
+    controller: controller,
+    branches: branches,
+    currentBranch: currentBranch,
+    engineLabel: engineLabel,
+  ),
 );
 
 class _WorkReviewSheet extends StatefulWidget {
-  const _WorkReviewSheet({required this.controller, required this.branches, required this.currentBranch});
+  const _WorkReviewSheet({
+    required this.controller,
+    required this.branches,
+    required this.currentBranch,
+    required this.engineLabel,
+  });
 
   final WorkSessionController controller;
   final List<String> branches;
   final String currentBranch;
+  final String engineLabel;
 
   @override
   State<_WorkReviewSheet> createState() => _WorkReviewSheetState();
@@ -196,7 +209,10 @@ class _WorkReviewSheetState extends State<_WorkReviewSheet> {
                         style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
                       ),
                       Text(
-                        t('选择审查范围并交由 Codex 结构化检查', 'Choose review target for structured Codex inspection'),
+                        t(
+                          '选择审查范围并交由 ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()} 结构化检查',
+                          'Choose review target for structured ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()} inspection',
+                        ),
                         style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                       ),
                     ],
@@ -400,19 +416,21 @@ Future<void> showWorkMcpStatusSheet(
   BuildContext context, {
   required WorkSessionController controller,
   VoidCallback? onManageConfig,
+  String engineLabel = 'Codex CLI',
 }) => showModalBottomSheet<void>(
   context: context,
   isScrollControlled: true,
   useSafeArea: true,
   showDragHandle: true,
-  builder: (_) => _WorkMcpStatusSheet(controller: controller, onManageConfig: onManageConfig),
+  builder: (_) => _WorkMcpStatusSheet(controller: controller, onManageConfig: onManageConfig, engineLabel: engineLabel),
 );
 
 class _WorkMcpStatusSheet extends StatefulWidget {
-  const _WorkMcpStatusSheet({required this.controller, this.onManageConfig});
+  const _WorkMcpStatusSheet({required this.controller, this.onManageConfig, required this.engineLabel});
 
   final WorkSessionController controller;
   final VoidCallback? onManageConfig;
+  final String engineLabel;
 
   @override
   State<_WorkMcpStatusSheet> createState() => _WorkMcpStatusSheetState();
@@ -515,9 +533,24 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
                 Icon(Icons.extension_outlined, size: 20, color: scheme.primary),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    t('实时 MCP 服务', 'Live MCP Servers'),
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        t('实时 MCP 服务', 'Live MCP Servers'),
+                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        t(
+                          '当前会话 · ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()}',
+                          'Active session · ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()}',
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
                   ),
                 ),
                 IconButton(
@@ -564,7 +597,11 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
                       padding: const EdgeInsets.symmetric(vertical: 32),
                       child: Center(
                         child: Text(
-                          t('当前会话暂未发现 MCP 服务', 'No MCP servers reported for this session'),
+                          t(
+                            '当前 ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()} 会话暂未发现 MCP 服务',
+                            'No MCP servers reported for this ${widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim()} session',
+                          ),
+                          textAlign: TextAlign.center,
                           style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                         ),
                       ),
@@ -698,7 +735,7 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
                     icon: _reloading
                         ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.sync_rounded, size: 17),
-                    label: Text(t('重载 MCP', 'Reload MCP')),
+                    label: Text(t('重载 MCP', 'Reload MCP'), maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -714,7 +751,7 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
                       }
                     },
                     icon: const Icon(Icons.settings_outlined, size: 17),
-                    label: Text(t('管理 MCP 配置', 'Manage MCP')),
+                    label: Text(t('管理 MCP 配置', 'Manage MCP'), maxLines: 1, overflow: TextOverflow.ellipsis),
                   ),
                 ),
               ],
@@ -726,21 +763,25 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
   }
 }
 
-/// Live Codex background terminal manager allowing inspection, single termination,
+/// Live Codex CLI background terminal manager allowing inspection, single termination,
 /// and bulk cleanup.
-Future<void> showWorkBackgroundTerminalsSheet(BuildContext context, {required WorkSessionController controller}) =>
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (_) => _WorkBackgroundTerminalsSheet(controller: controller),
-    );
+Future<void> showWorkBackgroundTerminalsSheet(
+  BuildContext context, {
+  required WorkSessionController controller,
+  String engineLabel = 'Codex CLI',
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (_) => _WorkBackgroundTerminalsSheet(controller: controller, engineLabel: engineLabel),
+);
 
 class _WorkBackgroundTerminalsSheet extends StatefulWidget {
-  const _WorkBackgroundTerminalsSheet({required this.controller});
+  const _WorkBackgroundTerminalsSheet({required this.controller, required this.engineLabel});
 
   final WorkSessionController controller;
+  final String engineLabel;
 
   @override
   State<_WorkBackgroundTerminalsSheet> createState() => _WorkBackgroundTerminalsSheetState();
@@ -833,9 +874,21 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
                 Icon(Icons.developer_board_rounded, size: 20, color: scheme.primary),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    t('后台终端 (/ps)', 'Background Terminals (/ps)'),
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        t('后台终端 (/ps)', 'Background Terminals (/ps)'),
+                        style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                      ),
+                      Text(
+                        widget.engineLabel.trim().isEmpty ? 'Codex CLI' : widget.engineLabel.trim(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
                   ),
                 ),
                 IconButton(
@@ -990,6 +1043,797 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
             ),
           ],
         ),
+      ),
+    );
+  }
+}
+
+Color _sheetAgentColor(BuildContext context, WorkCodingEngine engine) =>
+    workDeployAgentColor(context, WorkDeployAgent.fromEngineId(engine.id));
+
+String _approvalPolicyLabel(WorkApprovalPolicy policy) => switch (policy) {
+  WorkApprovalPolicy.plan => t('规划 (Plan)', 'Plan'),
+  WorkApprovalPolicy.ask => t('审批 (Ask)', 'Ask'),
+  WorkApprovalPolicy.sandboxAuto => t('沙箱自动 (Auto)', 'Sandbox Auto'),
+  WorkApprovalPolicy.fullBypass => t('完全放行 (Bypass)', 'Full Bypass'),
+};
+
+String _vaultModeLabel(String mode) => switch (mode.trim().toLowerCase()) {
+  'ram_only' || 'ram' => t('RAM 仅内存', 'RAM Only'),
+  _ => t('机器加密密封', 'Machine-Sealed'),
+};
+
+String _formatUsdCost(double usd) {
+  if (usd <= 0) return r'$0.00';
+  if (usd < 0.01) return '\$${usd.toStringAsFixed(4)}';
+  return '\$${usd.toStringAsFixed(usd < 1 ? 3 : 2)}';
+}
+
+/// Environment diagnostics sheet triggered by `/doctor` displaying the active
+/// coding agent, CLI version, node endpoint, connectivity, zero-leak vault
+/// bridge state, sandbox tier, permission policy, synced providers, and MCP servers.
+Future<void> showWorkAgentDoctorSheet(
+  BuildContext context, {
+  required WorkAppState work,
+  required WorkNode node,
+  required WorkCodingEngine engine,
+  WorkSessionController? controller,
+  int syncedProviderCount = 0,
+  List<String> configuredMcpIds = const [],
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (_) => _WorkAgentDoctorSheet(
+    work: work,
+    node: node,
+    engine: engine,
+    controller: controller,
+    syncedProviderCount: syncedProviderCount,
+    configuredMcpIds: configuredMcpIds,
+  ),
+);
+
+class _WorkAgentDoctorSheet extends StatefulWidget {
+  const _WorkAgentDoctorSheet({
+    required this.work,
+    required this.node,
+    required this.engine,
+    required this.controller,
+    required this.syncedProviderCount,
+    required this.configuredMcpIds,
+  });
+
+  final WorkAppState work;
+  final WorkNode node;
+  final WorkCodingEngine engine;
+  final WorkSessionController? controller;
+  final int syncedProviderCount;
+  final List<String> configuredMcpIds;
+
+  @override
+  State<_WorkAgentDoctorSheet> createState() => _WorkAgentDoctorSheetState();
+}
+
+class _WorkAgentDoctorSheetState extends State<_WorkAgentDoctorSheet> {
+  List<WorkMcpServerStatus> _mcpServers = const [];
+  bool _loadingMcp = false;
+  bool _refreshing = false;
+  String? _mcpError;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_isOnline && widget.controller != null) {
+      unawaited(_fetchMcp());
+    }
+  }
+
+  bool get _isOnline {
+    final s = widget.work.connectionStateFor(widget.node.id);
+    return s == WorkConnectionState.connected || s == WorkConnectionState.degradedSse;
+  }
+
+  WorkNode _liveNode() {
+    for (final n in widget.work.nodes) {
+      if (n.id == widget.node.id) return n;
+    }
+    return widget.node;
+  }
+
+  Future<void> _fetchMcp() async {
+    final controller = widget.controller;
+    if (controller == null || !_isOnline) return;
+    setState(() {
+      _loadingMcp = true;
+      _mcpError = null;
+    });
+    try {
+      final list = await controller.fetchMcpStatus();
+      if (!mounted) return;
+      setState(() {
+        _mcpServers = list;
+        _loadingMcp = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _mcpError = '$e';
+        _loadingMcp = false;
+      });
+    }
+  }
+
+  Future<void> _refresh() async {
+    if (_refreshing) return;
+    setState(() => _refreshing = true);
+    try {
+      if (_isOnline) {
+        try {
+          await widget.work.refreshNodeCapabilities(widget.node.id);
+        } catch (_) {}
+        if (widget.controller != null) {
+          await _fetchMcp();
+        }
+      }
+      if (!mounted) return;
+      unawaited(HapticFeedback.lightImpact());
+      toast(context, t('诊断状态已刷新', 'Diagnostics refreshed'));
+    } finally {
+      if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
+    final listenable = widget.controller == null ? widget.work : Listenable.merge([widget.work, widget.controller!]);
+
+    return ConstrainedBox(
+      key: const ValueKey('work-doctor-sheet'),
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: ListenableBuilder(
+        listenable: listenable,
+        builder: (context, _) {
+          final node = _liveNode();
+          final connState = widget.work.connectionStateFor(node.id);
+          final online = connState == WorkConnectionState.connected || connState == WorkConnectionState.degradedSse;
+          final latency = widget.work.latencyFor(node.id) ?? node.latencyMs;
+          final isClaude = widget.engine.id == WorkCodingEngine.claudeCode.id;
+          final agentColor = _sheetAgentColor(context, widget.engine);
+          final cliVer = node.activeAgentCliVersion.trim();
+          final syncStatus = widget.work.syncStatusFor(node.id);
+          final providerCount = syncStatus != null && syncStatus.providerCount > 0
+              ? syncStatus.providerCount
+              : (syncStatus != null && syncStatus.providers.isNotEmpty
+                    ? syncStatus.providers.length
+                    : widget.syncedProviderCount);
+          final policy = widget.controller?.session.approvalPolicy ?? node.defaultApprovalPolicy;
+          final tierColor = switch (node.securityTier) {
+            WorkSecurityTier.tierS => mew.success,
+            WorkSecurityTier.tierB => scheme.primary,
+            WorkSecurityTier.tierC => mew.warning,
+          };
+          final statusColor = switch (connState) {
+            WorkConnectionState.connected => mew.success,
+            WorkConnectionState.degradedSse ||
+            WorkConnectionState.connecting ||
+            WorkConnectionState.handshaking ||
+            WorkConnectionState.syncing ||
+            WorkConnectionState.reconnecting => mew.warning,
+            WorkConnectionState.error => scheme.error,
+            WorkConnectionState.disconnected => scheme.outline,
+          };
+          final statusText = switch (connState) {
+            WorkConnectionState.connected =>
+              latency != null ? t('在线 · ${latency}ms', 'Online · ${latency}ms') : t('在线', 'Online'),
+            WorkConnectionState.degradedSse =>
+              latency != null ? t('SSE 降级 · ${latency}ms', 'SSE · ${latency}ms') : t('SSE 降级', 'SSE fallback'),
+            WorkConnectionState.connecting ||
+            WorkConnectionState.handshaking ||
+            WorkConnectionState.syncing ||
+            WorkConnectionState.reconnecting => t('连接中…', 'Connecting…'),
+            WorkConnectionState.error => t('连接异常', 'Error'),
+            WorkConnectionState.disconnected => t('离线', 'Offline'),
+          };
+          final vaultBridgeText = isClaude
+              ? '${_vaultModeLabel(node.vaultMode)} · ANTHROPIC_BASE_URL (mht_v1)'
+              : '${_vaultModeLabel(node.vaultMode)}${syncStatus != null ? ' · Rev ${syncStatus.revision}' : ''}';
+
+          return Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 16 + MediaQuery.paddingOf(context).bottom),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: agentColor.withValues(alpha: 0.14),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: agentColor.withValues(alpha: 0.34), width: 0.8),
+                      ),
+                      child: Icon(Icons.medical_services_outlined, size: 19, color: agentColor),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            t('环境诊断 (/doctor)', 'Environment Doctor (/doctor)'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          Text(
+                            '${node.name} · ${widget.engine.shortName}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: t('刷新状态', 'Refresh status'),
+                      onPressed: _refreshing ? null : () => unawaited(_refresh()),
+                      icon: const Icon(Icons.refresh_rounded, size: 20),
+                    ),
+                    IconButton(
+                      tooltip: t('关闭', 'Close'),
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rMd,
+                            border: Border.all(color: mew.cardBorder, width: 0.85),
+                          ),
+                          child: Column(
+                            children: [
+                              _DoctorInfoRow(
+                                label: t('活跃智能体', 'Active Agent'),
+                                valueWidget: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  alignment: WrapAlignment.end,
+                                  children: [
+                                    MewPillBadge(
+                                      label: cliVer.isNotEmpty
+                                          ? '${widget.engine.shortName} $cliVer'
+                                          : widget.engine.shortName,
+                                      color: agentColor,
+                                      compact: true,
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('节点端点', 'Endpoint'),
+                                value: node.packVersion.trim().isNotEmpty
+                                    ? '${node.endpointLabel} · ${formatCleanWorkVersion(node.packVersion)}'
+                                    : node.endpointLabel,
+                                monospace: true,
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('在线状态', 'Connection'),
+                                valueWidget: MewPillBadge(label: statusText, color: statusColor, compact: true),
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('零泄露密钥桥', 'Zero-Leak Vault'),
+                                value: vaultBridgeText,
+                                valueColor: syncStatus?.locked == true ? mew.warning : mew.success,
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('安全沙箱等级', 'Sandbox Tier'),
+                                valueWidget: MewPillBadge(
+                                  label: node.securityTier.wire,
+                                  color: tierColor,
+                                  compact: true,
+                                ),
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('当前权限策略', 'Permission Policy'),
+                                value: _approvalPolicyLabel(policy),
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('已同步供应商', 'Synced Providers'),
+                                value: syncStatus != null && syncStatus.totalKeyCount > 0
+                                    ? t(
+                                        '$providerCount 个（${syncStatus.totalKeyCount} 把密钥）',
+                                        '$providerCount (${syncStatus.totalKeyCount} keys)',
+                                      )
+                                    : t('$providerCount 个', '$providerCount'),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rMd,
+                            border: Border.all(color: mew.cardBorder, width: 0.85),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(Icons.extension_outlined, size: 16, color: scheme.primary),
+                                  const SizedBox(width: 6),
+                                  Expanded(
+                                    child: Text(
+                                      t('已挂载 MCP 服务', 'Mounted MCP Servers'),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
+                                    ),
+                                  ),
+                                  if (_loadingMcp)
+                                    const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(strokeWidth: 1.8),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 8),
+                              if (_mcpError != null)
+                                Text(_mcpError!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error))
+                              else if (_mcpServers.isNotEmpty)
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final s in _mcpServers)
+                                      MewPillBadge(
+                                        label: s.tools.isNotEmpty ? '${s.name} (${s.tools.length})' : s.name,
+                                        color: s.toolsError.trim().isNotEmpty ? scheme.error : mew.success,
+                                        compact: true,
+                                      ),
+                                  ],
+                                )
+                              else if (!online)
+                                Text(
+                                  widget.configuredMcpIds.isNotEmpty
+                                      ? t(
+                                          '节点离线 · 已勾选 ${widget.configuredMcpIds.length} 个 MCP 配置',
+                                          'Node offline · ${widget.configuredMcpIds.length} MCP configs selected',
+                                        )
+                                      : t('节点离线，暂无法探测实时 MCP 服务', 'Node offline; unable to probe live MCP servers'),
+                                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                )
+                              else if (widget.configuredMcpIds.isNotEmpty && widget.controller == null)
+                                Wrap(
+                                  spacing: 6,
+                                  runSpacing: 6,
+                                  children: [
+                                    for (final id in widget.configuredMcpIds)
+                                      MewPillBadge(label: id, color: scheme.onSurfaceVariant, compact: true),
+                                  ],
+                                )
+                              else
+                                Text(
+                                  _loadingMcp
+                                      ? t('正在探测 MCP 服务…', 'Probing MCP servers…')
+                                      : t('当前会话未报告已挂载的 MCP 服务', 'No mounted MCP servers reported'),
+                                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                FilledButton.tonalIcon(
+                  key: const ValueKey('work-doctor-refresh-btn'),
+                  onPressed: _refreshing ? null : () => unawaited(_refresh()),
+                  icon: _refreshing
+                      ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                      : const Icon(Icons.refresh_rounded, size: 17),
+                  label: Text(t('刷新状态', 'Refresh status'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _DoctorInfoRow extends StatelessWidget {
+  const _DoctorInfoRow({
+    required this.label,
+    this.value = '',
+    this.valueWidget,
+    this.valueColor,
+    this.monospace = false,
+  });
+
+  final String label;
+  final String value;
+  final Widget? valueWidget;
+  final Color? valueColor;
+  final bool monospace;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 9),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          Text(
+            label,
+            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Align(
+              alignment: Alignment.centerRight,
+              child:
+                  valueWidget ??
+                  Text(
+                    value,
+                    textAlign: TextAlign.right,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: valueColor ?? scheme.onSurface,
+                      fontWeight: FontWeight.w600,
+                      fontFamily: monospace ? 'monospace' : null,
+                    ),
+                  ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Token & cost telemetry sheet triggered by `/cost` displaying current session
+/// input/output tokens, estimated USD cost, active model/provider route, and
+/// total workspace usage across sessions on this node.
+Future<void> showWorkSessionCostSheet(
+  BuildContext context, {
+  required WorkAppState work,
+  required WorkNode node,
+  required WorkCodingEngine engine,
+  WorkSessionController? controller,
+  required String modelLabel,
+  String providerRoute = '',
+}) => showModalBottomSheet<void>(
+  context: context,
+  isScrollControlled: true,
+  useSafeArea: true,
+  showDragHandle: true,
+  builder: (_) => _WorkSessionCostSheet(
+    work: work,
+    node: node,
+    engine: engine,
+    controller: controller,
+    modelLabel: modelLabel,
+    providerRoute: providerRoute,
+  ),
+);
+
+class _WorkSessionCostSheet extends StatelessWidget {
+  const _WorkSessionCostSheet({
+    required this.work,
+    required this.node,
+    required this.engine,
+    required this.controller,
+    required this.modelLabel,
+    required this.providerRoute,
+  });
+
+  final WorkAppState work;
+  final WorkNode node;
+  final WorkCodingEngine engine;
+  final WorkSessionController? controller;
+  final String modelLabel;
+  final String providerRoute;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.80;
+    final agentColor = _sheetAgentColor(context, engine);
+    final listenable = controller == null ? work : Listenable.merge([work, controller!]);
+
+    return ConstrainedBox(
+      key: const ValueKey('work-cost-sheet'),
+      constraints: BoxConstraints(maxHeight: maxHeight),
+      child: ListenableBuilder(
+        listenable: listenable,
+        builder: (context, _) {
+          WorkNode liveNode = node;
+          for (final n in work.nodes) {
+            if (n.id == node.id) {
+              liveNode = n;
+              break;
+            }
+          }
+          final session = controller?.session ?? work.activeSession;
+          final sessionIn = session?.totalInputTokens ?? 0;
+          final sessionOut = session?.totalOutputTokens ?? 0;
+          final sessionUsd = session?.estimatedUsd ?? 0.0;
+          final effort = session != null
+              ? WorkReasoningEffort.effective(session.reasoningEffort, session.executionTier)
+              : liveNode.defaultReasoningEffort;
+
+          final nodeSessions = work.sessionsForNode(liveNode.id);
+          var nodeIn = 0;
+          var nodeOut = 0;
+          var nodeUsd = 0.0;
+          for (final s in nodeSessions) {
+            nodeIn += s.totalInputTokens;
+            nodeOut += s.totalOutputTokens;
+            nodeUsd += s.estimatedUsd;
+          }
+
+          return Padding(
+            padding: EdgeInsets.fromLTRB(16, 0, 16, 16 + MediaQuery.paddingOf(context).bottom),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: agentColor.withValues(alpha: 0.14),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: agentColor.withValues(alpha: 0.34), width: 0.8),
+                      ),
+                      child: Icon(Icons.payments_outlined, size: 19, color: agentColor),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            t('费用与用量 (/cost)', 'Cost & Usage (/cost)'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+                          ),
+                          Text(
+                            '${liveNode.name} · ${engine.shortName}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: t('关闭', 'Close'),
+                      onPressed: () => Navigator.of(context).pop(),
+                      icon: const Icon(Icons.close_rounded, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: SingleChildScrollView(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          t('当前会话用量', 'Current Session'),
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _CostMetricTile(
+                                label: t('输入 Token', 'Input Tokens'),
+                                value: formatTokens(sessionIn),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _CostMetricTile(
+                                label: t('输出 Token', 'Output Tokens'),
+                                value: formatTokens(sessionOut),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: _CostMetricTile(
+                                label: t('合计 Token', 'Total Tokens'),
+                                value: formatTokens(sessionIn + sessionOut),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: _CostMetricTile(
+                                label: t('估算费用', 'Estimated Cost'),
+                                value: _formatUsdCost(sessionUsd),
+                                accentColor: agentColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rMd,
+                            border: Border.all(color: mew.cardBorder, width: 0.85),
+                          ),
+                          child: Column(
+                            children: [
+                              _DoctorInfoRow(label: t('当前模型', 'Active Model'), value: modelLabel),
+                              if (providerRoute.trim().isNotEmpty) ...[
+                                Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                                _DoctorInfoRow(label: t('供应商路由', 'Provider Route'), value: providerRoute.trim()),
+                              ],
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('执行引擎 / 推理', 'Engine / Effort'),
+                                valueWidget: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  alignment: WrapAlignment.end,
+                                  children: [
+                                    MewPillBadge(label: engine.shortName, color: agentColor, compact: true),
+                                    MewPillBadge(label: effort.label, color: scheme.onSurfaceVariant, compact: true),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface,
+                            borderRadius: MewRadius.rMd,
+                            border: Border.all(color: mew.cardBorder, width: 0.85),
+                          ),
+                          child: Column(
+                            children: [
+                              _DoctorInfoRow(label: t('节点累计会话', 'Node Sessions'), value: '${nodeSessions.length}'),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('节点累计 Token', 'Node Total Tokens'),
+                                value: t(
+                                  '${formatTokens(nodeIn + nodeOut)}（入 ${formatTokens(nodeIn)} / 出 ${formatTokens(nodeOut)}）',
+                                  '${formatTokens(nodeIn + nodeOut)} (in ${formatTokens(nodeIn)} / out ${formatTokens(nodeOut)})',
+                                ),
+                              ),
+                              Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                              _DoctorInfoRow(
+                                label: t('节点累计估算费用', 'Node Est. Total'),
+                                value: _formatUsdCost(nodeUsd),
+                                valueColor: agentColor,
+                              ),
+                              if (liveNode.budgetTurnUsd > 0 || liveNode.budgetDailyUsd > 0) ...[
+                                Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.65)),
+                                _DoctorInfoRow(
+                                  label: t('预算上限', 'Budget Limits'),
+                                  value: [
+                                    if (liveNode.budgetTurnUsd > 0)
+                                      t(
+                                        '单轮 ${_formatUsdCost(liveNode.budgetTurnUsd)}',
+                                        'Turn ${_formatUsdCost(liveNode.budgetTurnUsd)}',
+                                      ),
+                                    if (liveNode.budgetDailyUsd > 0)
+                                      t(
+                                        '每日 ${_formatUsdCost(liveNode.budgetDailyUsd)}',
+                                        'Daily ${_formatUsdCost(liveNode.budgetDailyUsd)}',
+                                      ),
+                                  ].join(' · '),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _CostMetricTile extends StatelessWidget {
+  const _CostMetricTile({required this.label, required this.value, this.accentColor});
+
+  final String label;
+  final String value;
+  final Color? accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: mew.cardSurface,
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: mew.cardBorder, width: 0.85),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: FontWeight.w800,
+              color: accentColor ?? scheme.onSurface,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
       ),
     );
   }

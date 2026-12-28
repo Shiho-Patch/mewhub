@@ -382,6 +382,10 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
             const SizedBox(height: 12),
             if (activeNode == null)
               _NoNodeNotice(
+                onDeploy: () {
+                  Navigator.of(context).pop();
+                  unawaited(Navigator.of(context).pushNamed('/work/deploy'));
+                },
                 onPair: () {
                   Navigator.of(context).pop();
                   unawaited(Navigator.of(context).pushNamed('/work/pair'));
@@ -827,8 +831,9 @@ class _SegmentedTabs extends StatelessWidget {
 }
 
 class _NoNodeNotice extends StatelessWidget {
-  const _NoNodeNotice({required this.onPair});
+  const _NoNodeNotice({required this.onDeploy, required this.onPair});
 
+  final VoidCallback onDeploy;
   final VoidCallback onPair;
 
   @override
@@ -837,18 +842,29 @@ class _NoNodeNotice extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 20),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Icon(Icons.cloud_off_rounded, size: 36, color: scheme.outline),
           const SizedBox(height: 10),
           Text(
-            t('请先添加并连接一台云电脑', 'Add and connect a cloud computer first'),
+            t(
+              '请先部署或连接一台云电脑（支持 Codex CLI / Claude Code）',
+              'Deploy or connect a cloud computer first (Codex CLI / Claude Code)',
+            ),
+            textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
           ),
           const SizedBox(height: 14),
           FilledButton.icon(
+            onPressed: onDeploy,
+            icon: const Icon(Icons.rocket_launch_outlined, size: 18),
+            label: Text(t('部署新服务器', 'Deploy new server')),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
             onPressed: onPair,
             icon: const Icon(Icons.add_link_rounded, size: 18),
-            label: Text(t('SSH 部署 / 添加云电脑', 'SSH Deploy / Add Node')),
+            label: Text(t('连接已有节点', 'Connect existing node')),
           ),
         ],
       ),
@@ -991,7 +1007,9 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
     _nameCtrl = TextEditingController(text: ws.name);
     _pathCtrl = TextEditingController(text: ws.path);
     _pathCtrl.addListener(_onPathChanged);
-    _defaultEngine = ws.defaultEngine.trim().isNotEmpty ? ws.defaultEngine.trim() : WorkCodingEngine.codex.id;
+    _defaultEngine = ws.defaultEngine.trim().isNotEmpty
+        ? ws.defaultEngine.trim()
+        : (widget.work.activeNode?.codingEngine.id ?? WorkCodingEngine.codex.id);
     _approvalPolicy = WorkApprovalPolicy.fromWire(ws.approvalPolicy, WorkApprovalPolicy.ask).wire;
     _sandboxNetwork = ws.sandboxNetwork;
   }
@@ -1036,12 +1054,9 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
       for (final engine in kWorkBuiltInCodingEngines)
         MewDropdownOption<String>(
           value: engine.id,
-          label: engine.comingSoon
-              ? t('${engine.displayName}（即将支持）', '${engine.displayName} (Soon)')
-              : engine.displayName,
+          label: engine.displayName,
           subtitle: t(engine.descZh, engine.descEn),
           icon: engine.id == WorkCodingEngine.codex.id ? Icons.terminal_rounded : Icons.auto_awesome_outlined,
-          badge: engine.comingSoon ? t('即将支持', 'Soon') : null,
         ),
     ];
     if (!options.any((o) => o.value == _defaultEngine)) {

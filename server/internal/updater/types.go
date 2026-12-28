@@ -45,6 +45,9 @@ type PackStatus struct {
 	CurrentVersion   string       `json:"current_version"`
 	PreviousVersion  string       `json:"previous_version"`
 	CodexVersion     string       `json:"codex_version"`
+	AgentKind        string       `json:"agent_kind,omitempty"`
+	ClaudeVersion    string       `json:"claude_version,omitempty"`
+	AgentCLIVersion  string       `json:"agent_cli_version,omitempty"`
 	Channel          string       `json:"channel"`
 	PackSerial       int64        `json:"pack_serial"`
 	ProtocolVersion  int          `json:"protocol_version"`

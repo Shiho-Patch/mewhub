@@ -39,6 +39,7 @@ import 'work_node_metrics_card.dart';
 import 'work_node_switcher_popover.dart';
 import 'work_onboarding_card.dart';
 import 'work_project_sheets.dart';
+import 'work_ssh_deploy_sheet.dart';
 import 'work_subagent_view.dart';
 import 'work_tool_cards.dart';
 
@@ -457,13 +458,27 @@ class _WorkPageState extends State<WorkPage> {
     }
 
     if (trimmed.startsWith('/')) {
-      final invocation = parseWorkSlashInput(trimmed);
+      final activeNode = work.activeNode;
+      final activeSession = work.activeSessionController?.session ?? work.activeSession;
+      final activeEngine = _resolveActiveEngine(activeNode, activeSession);
+      final invocation = parseWorkSlashInput(trimmed, engineId: activeEngine.id);
       if (invocation.kind == WorkSlashInvocationKind.nativeCommand && invocation.command != null) {
-        await _handleNativeSlashCommand(work, invocation);
+        await _handleNativeSlashCommand(work, invocation, activeEngine: activeEngine);
         return;
       }
       if (invocation.kind == WorkSlashInvocationKind.visualCompat && invocation.visualTarget != null) {
         await _handleVisualCompatSlash(work, invocation);
+        return;
+      }
+      if (activeEngine.id == WorkCodingEngine.claudeCode.id &&
+          invocation.kind == WorkSlashInvocationKind.skillOrPassthrough &&
+          const {'ps', 'terminals', 'bg'}.contains(invocation.commandName)) {
+        if (mounted) {
+          toast(
+            context,
+            t('后台终端 (/ps) 仅适用于 Codex CLI 节点', 'Background terminals (/ps) are specific to Codex CLI nodes'),
+          );
+        }
         return;
       }
     }
@@ -479,6 +494,28 @@ class _WorkPageState extends State<WorkPage> {
       });
     }
     await controller.sendTurn(prompt, attachments: readyPaths);
+  }
+
+  WorkCodingEngine _resolveActiveEngine(WorkNode? activeNode, WorkSession? activeSession) =>
+      activeSession != null && activeSession.engineId.trim().isNotEmpty
+      ? WorkCodingEngine.resolve(activeSession.engineId)
+      : (activeNode?.codingEngine ?? WorkCodingEngine.codex);
+
+  String _resolveProviderRoute(AppSettings settings, String modelRef, WorkCodingEngine engine) {
+    final trimmed = modelRef.trim();
+    if (trimmed.contains('/')) {
+      final providerId = trimmed.split('/').first.trim();
+      for (final p in settings.providers) {
+        if (p.id == providerId) {
+          final name = p.name.trim().isNotEmpty ? p.name.trim() : p.id;
+          return engine.id == WorkCodingEngine.claudeCode.id ? '$name · Vault Bridge' : name;
+        }
+      }
+      if (providerId.isNotEmpty) {
+        return engine.id == WorkCodingEngine.claudeCode.id ? '$providerId · Vault Bridge' : providerId;
+      }
+    }
+    return engine.id == WorkCodingEngine.claudeCode.id ? 'Zero-Leak Vault Bridge' : engine.shortName;
   }
 
   Future<void> _showUndoTurnDialog(WorkSessionController controller) async {
@@ -545,6 +582,7 @@ class _WorkPageState extends State<WorkPage> {
       return;
     }
     final node = work.activeNode;
+    final activeEngine = _resolveActiveEngine(node, target.session);
     final transport = node == null ? null : work.transportForNode(node.id);
     final wsPath = target.session.workspacePath.isNotEmpty
         ? target.session.workspacePath
@@ -565,12 +603,19 @@ class _WorkPageState extends State<WorkPage> {
       controller: target,
       branches: branchNames,
       currentBranch: target.session.gitBranch,
+      engineLabel: activeEngine.shortName,
     );
   }
 
-  Future<void> _handleNativeSlashCommand(WorkAppState work, WorkSlashInvocation invocation) async {
+  Future<void> _handleNativeSlashCommand(
+    WorkAppState work,
+    WorkSlashInvocation invocation, {
+    WorkCodingEngine? activeEngine,
+  }) async {
     final node = work.activeNode;
     final controller = work.activeSessionController;
+    final engine = activeEngine ?? _resolveActiveEngine(node, controller?.session ?? work.activeSession);
+    final isClaude = engine.id == WorkCodingEngine.claudeCode.id;
     final cmd = invocation.command!;
     final isOnline =
         node != null &&
@@ -586,10 +631,10 @@ class _WorkPageState extends State<WorkPage> {
           if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
           return;
         }
-        if (mounted) toast(context, t('正在压缩上下文…', 'Compacting context…'));
+        if (mounted) toast(context, t('正在压缩 ${engine.shortName} 上下文…', 'Compacting ${engine.shortName} context…'));
         try {
           await target.compactContext();
-          if (mounted) toast(context, t('上下文已压缩', 'Context compacted'));
+          if (mounted) toast(context, t('${engine.shortName} 上下文已压缩', '${engine.shortName} context compacted'));
         } catch (e) {
           if (mounted) toast(context, '$e', error: true);
         }
@@ -620,7 +665,52 @@ class _WorkPageState extends State<WorkPage> {
           return;
         }
         await target.sendTurn(
-          'Inspect this repository and initialize or update a concise AGENTS.md covering project layout, architecture, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.',
+          isClaude
+              ? 'Inspect this repository and initialize or update a concise CLAUDE.md covering project layout, tech stack, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.'
+              : 'Inspect this repository and initialize or update a concise AGENTS.md covering project layout, architecture, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.',
+        );
+      case WorkSlashCommandId.doctor:
+        if (node == null) {
+          if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+          return;
+        }
+        final workPrefs = context.read<SettingsStore>().value.work;
+        await showWorkAgentDoctorSheet(
+          context,
+          work: work,
+          node: node,
+          controller: controller,
+          engine: engine,
+          syncedProviderCount: workPrefs.syncedProvidersFor(node.id).length,
+          configuredMcpIds: workPrefs.syncedMcpFor(node.id),
+        );
+      case WorkSlashCommandId.cost:
+        if (node == null) {
+          if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
+          return;
+        }
+        final settings = context.read<SettingsStore>().value;
+        final imported = _resolveCloudImportedModels(settings, work, node);
+        final effectiveRef = resolveEffectiveWorkModelRef(
+          settings,
+          controller: controller,
+          session: controller?.session ?? work.activeSession,
+          node: node,
+          nodeSessions: work.sessionsForNode(node.id),
+          allowedProviderIds: imported.allowedProviderIds,
+        );
+        final modelLabel = effectiveRef.isEmpty
+            ? t('未指定模型', 'Default model')
+            : formatWorkModelLabel(settings, effectiveRef);
+        final providerRoute = _resolveProviderRoute(settings, effectiveRef, engine);
+        await showWorkSessionCostSheet(
+          context,
+          work: work,
+          node: node,
+          engine: engine,
+          controller: controller,
+          modelLabel: modelLabel,
+          providerRoute: providerRoute,
         );
       case WorkSlashCommandId.status:
       case WorkSlashCommandId.metrics:
@@ -636,7 +726,9 @@ class _WorkPageState extends State<WorkPage> {
         }
         try {
           await work.createSession(nodeId: node.id);
-          if (mounted) toast(context, t('已创建新任务', 'Started new task'));
+          if (mounted) {
+            toast(context, t('已开启新 ${engine.shortName} 会话', 'Started new ${engine.shortName} session'));
+          }
         } catch (e) {
           if (mounted) toast(context, '$e', error: true);
         }
@@ -686,18 +778,28 @@ class _WorkPageState extends State<WorkPage> {
           });
         }
       case WorkSlashCommandId.ps:
+        if (isClaude) {
+          if (mounted) {
+            toast(
+              context,
+              t('后台终端 (/ps) 仅适用于 Codex CLI 节点', 'Background terminals (/ps) are specific to Codex CLI nodes'),
+            );
+          }
+          return;
+        }
         final target = await _ensureActiveController(work);
         if (target == null) {
           if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
           return;
         }
         if (!mounted) return;
-        await showWorkBackgroundTerminalsSheet(context, controller: target);
+        await showWorkBackgroundTerminalsSheet(context, controller: target, engineLabel: engine.shortName);
       case WorkSlashCommandId.mcp:
         if (controller != null && isOnline) {
           await showWorkMcpStatusSheet(
             context,
             controller: controller,
+            engineLabel: engine.shortName,
             onManageConfig: () => unawaited(Navigator.of(context).pushNamed('/settings/mcp')),
           );
         } else {
@@ -1220,6 +1322,7 @@ class _WorkPageState extends State<WorkPage> {
     }
     if (!mounted) return;
     final currentWorkspace = controller?.session.workspacePath ?? node?.defaultWorkspace ?? '';
+    final activeEngine = _resolveActiveEngine(node, controller?.session ?? work.activeSession);
     final isCurrentNoProject = _isNoProjectPath(currentWorkspace);
     final activeWs = isCurrentNoProject ? null : _findActiveWorkspace(workspaces, currentWorkspace);
     final isCurrentGitWorkspace =
@@ -1240,9 +1343,23 @@ class _WorkPageState extends State<WorkPage> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text(
-                t('工作区上下文', 'Workspace Context'),
-                style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      t('工作区上下文', 'Workspace Context'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(ctx).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  MewPillBadge(
+                    label: activeEngine.shortName,
+                    color: workDeployAgentColor(ctx, WorkDeployAgent.fromEngineId(activeEngine.id)),
+                    compact: true,
+                  ),
+                ],
               ),
               const SizedBox(height: 12),
               Row(
@@ -1291,7 +1408,7 @@ class _WorkPageState extends State<WorkPage> {
                   for (final n in work.nodes)
                     ChoiceChip(
                       selected: n.id == node?.id,
-                      label: Text(n.name),
+                      label: Text('${n.name} · ${n.codingEngine.shortName}'),
                       onSelected: (_) {
                         work.selectNode(n.id);
                         Navigator.pop(ctx);
@@ -1418,6 +1535,7 @@ class _WorkPageState extends State<WorkPage> {
                       showWorkMcpStatusSheet(
                         context,
                         controller: controller,
+                        engineLabel: activeEngine.shortName,
                         onManageConfig: () => unawaited(Navigator.of(context).pushNamed('/settings/mcp')),
                       ),
                     );
@@ -1788,7 +1906,7 @@ class _WorkPageState extends State<WorkPage> {
             ? WorkReasoningEffort.fromWire(controller.activeReasoningEffort)
             : (session?.reasoningEffort ?? activeNode?.defaultReasoningEffort ?? WorkReasoningEffort.high);
         final reasoningEffort = WorkReasoningEffort.effective(rawReasoningEffort, executionTier);
-        final activeEngine = WorkCodingEngine.resolve(activeNode?.defaultEngineId);
+        final activeEngine = _resolveActiveEngine(activeNode, session);
         final activeAgentCount = controller?.activeAgentCount ?? session?.activeAgentCount ?? 0;
         final filesChanged = controller?.totalFilesChanged ?? session?.filesChanged ?? diffs.length;
         final additions = controller?.totalAdditions ?? session?.additions ?? 0;
@@ -1893,6 +2011,7 @@ class _WorkPageState extends State<WorkPage> {
             hasPermanentInspector: showDockedInspector,
             sendOnEnter: settings.display.sendOnEnter,
             engineLabel: activeEngine.shortName,
+            engineId: activeEngine.id,
           ),
         );
 
@@ -2007,6 +2126,7 @@ class _WorkPageState extends State<WorkPage> {
     required bool hasPermanentInspector,
     required bool sendOnEnter,
     required String engineLabel,
+    required String engineId,
   }) {
     final topInset = MediaQuery.paddingOf(context).top + kToolbarHeight + 8;
     final showHydrating = controller != null && controller.isHydrating && entries.isEmpty;
@@ -2130,6 +2250,7 @@ class _WorkPageState extends State<WorkPage> {
                     child: _WorkEmptySessionStage(
                       node: activeNode,
                       workspacePath: isNoProject ? '' : workspacePath,
+                      engineLabel: engineLabel,
                       onPickStarter: (prompt) => _composerKey.currentState?.setText(prompt),
                     ),
                   )
@@ -2169,6 +2290,7 @@ class _WorkPageState extends State<WorkPage> {
               reasoningEffort: reasoningEffort,
               executionTier: executionTier,
               engineLabel: engineLabel,
+              engineId: engineId,
               modelLabel: _resolveModelDisplay(context, work, controller, activeNode),
               pendingOutbox: outbox,
               sendOnEnter: sendOnEnter,
@@ -2460,7 +2582,7 @@ class _WorkPageState extends State<WorkPage> {
     AssistantMessageEntry() => WorkAssistantMessageCard(
       entry: entry,
       nodeName: activeNode.name,
-      engineId: activeNode.defaultEngineId,
+      engineId: _resolveActiveEngine(activeNode, controller?.session).id,
       onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
     ),
     ExplorationGroupEntry() => ExplorationGroupCard(group: entry.group),
@@ -2567,7 +2689,14 @@ class _WorkPageState extends State<WorkPage> {
                   if (_inspectorOpen) setState(() => _inspectorOpen = false);
                 },
               ),
-              _ => _buildTerminalPane(context, controller, terminalOutput, isOnline, mew),
+              _ => _buildTerminalPane(
+                context,
+                controller,
+                terminalOutput,
+                isOnline,
+                mew,
+                engine: _resolveActiveEngine(node, controller?.session),
+              ),
             },
           ),
         ],
@@ -2591,10 +2720,12 @@ class _WorkPageState extends State<WorkPage> {
     WorkSessionController? controller,
     String terminalOutput,
     bool isOnline,
-    MewThemeColors mew,
-  ) {
+    MewThemeColors mew, {
+    required WorkCodingEngine engine,
+  }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final isCodex = engine.id != WorkCodingEngine.claudeCode.id;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2607,14 +2738,16 @@ class _WorkPageState extends State<WorkPage> {
                 style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700),
               ),
               const Spacer(),
-              if (controller != null && isOnline)
+              if (controller != null && isOnline && isCodex)
                 TextButton.icon(
                   key: const ValueKey('work-terminal-ps-btn'),
                   style: TextButton.styleFrom(
                     visualDensity: VisualDensity.compact,
                     padding: const EdgeInsets.symmetric(horizontal: 8),
                   ),
-                  onPressed: () => unawaited(showWorkBackgroundTerminalsSheet(context, controller: controller)),
+                  onPressed: () => unawaited(
+                    showWorkBackgroundTerminalsSheet(context, controller: controller, engineLabel: engine.shortName),
+                  ),
                   icon: const Icon(Icons.developer_board_rounded, size: 15),
                   label: Text(t('后台终端', 'Processes'), style: const TextStyle(fontSize: 12)),
                 ),
@@ -3429,16 +3562,25 @@ class _ConnectionBanner extends StatelessWidget {
 }
 
 class _WorkEmptySessionStage extends StatelessWidget {
-  const _WorkEmptySessionStage({required this.node, required this.workspacePath, required this.onPickStarter});
+  const _WorkEmptySessionStage({
+    required this.node,
+    required this.workspacePath,
+    required this.engineLabel,
+    required this.onPickStarter,
+  });
 
   final WorkNode node;
   final String workspacePath;
+  final String engineLabel;
   final ValueChanged<String> onPickStarter;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final cliVersion = node.activeAgentCliVersion.trim();
+    final isClaude = engineLabel == WorkCodingEngine.claudeCode.shortName;
+    final agentPillLabel = cliVersion.isNotEmpty ? '$engineLabel $cliVersion' : engineLabel;
     final starters = [
       (Icons.architecture_rounded, t('梳理当前仓库核心架构并生成模块说明', 'Map the repository architecture and list core modules')),
       (Icons.science_outlined, t('运行测试套件并定位修复失败的测试用例', 'Run the test suite and fix failing tests')),
@@ -3461,7 +3603,7 @@ class _WorkEmptySessionStage extends StatelessWidget {
               Text(node.name, style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800)),
               const SizedBox(height: 4),
               Text(
-                workspacePath.isEmpty ? '${node.address}:${node.port}' : workspacePath,
+                workspacePath.isEmpty ? node.endpointLabel : workspacePath,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
@@ -3473,8 +3615,13 @@ class _WorkEmptySessionStage extends StatelessWidget {
                 alignment: WrapAlignment.center,
                 children: [
                   MewPillBadge(label: node.securityTier.wire, icon: Icons.shield_outlined, compact: true),
-                  if (node.codexVersion.isNotEmpty)
-                    MewPillBadge(label: 'Codex ${node.codexVersion}', icon: Icons.code_rounded, compact: true),
+                  if (agentPillLabel.isNotEmpty)
+                    MewPillBadge(
+                      label: agentPillLabel,
+                      icon: isClaude ? Icons.auto_awesome_outlined : Icons.code_rounded,
+                      color: workDeployAgentColor(context, isClaude ? WorkDeployAgent.claude : WorkDeployAgent.codex),
+                      compact: true,
+                    ),
                 ],
               ),
               const SizedBox(height: 22),

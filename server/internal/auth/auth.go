@@ -191,6 +191,8 @@ type PairPayload struct {
 	CertPinShort string         `json:"cert_pin_short,omitempty"`
 	E2EEPub      string         `json:"e2ee_pub"`
 	AccessSecret string         `json:"access_secret,omitempty"`
+	AgentKind    string         `json:"agent_kind,omitempty"`
+	EngineID     string         `json:"engine_id,omitempty"`
 }
 
 // BuildPairURI encodes a PairPayload into mewhub://pair/v1?d=<base64url>.

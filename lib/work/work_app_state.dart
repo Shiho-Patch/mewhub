@@ -71,6 +71,7 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, WorkNodeMetrics> _metricsByNode = {};
   final Map<String, Set<String>> _dismissedVersionNotices = {};
   final Map<String, WorkUpdateProgress> _updateProgressByNode = {};
+  final Map<String, WorkUpgradeOutcome> _lastUpgradeOutcomeByNode = {};
   final Map<String, Timer> _updateDismissTimers = {};
   final Set<String> _remoteRestartSignaled = {};
   final Set<String> _activeManualUpgrades = {};
@@ -199,6 +200,8 @@ class WorkAppState extends ChangeNotifier {
 
   WorkUpdateProgress? updateProgressFor(String nodeId) => _updateProgressByNode[nodeId];
 
+  WorkUpgradeOutcome? lastUpgradeOutcomeFor(String nodeId) => _lastUpgradeOutcomeByNode[nodeId];
+
   /// Evaluates client/server/cloud version compatibility for [nodeId].
   WorkVersionAssessment versionStatusFor(String nodeId) {
     final node = _findNode(nodeId);
@@ -214,6 +217,8 @@ class WorkAppState extends ChangeNotifier {
       serverVersion: serverVersion,
       cloudVersion: cloudVersion,
       minAppVersion: packStatus?.minAppVersion ?? '',
+      lastCheckAtMs: packStatus?.lastCheckAtMs ?? 0,
+      hasBeenChecked: packStatus?.hasBeenChecked ?? false,
     );
   }
 
@@ -417,9 +422,9 @@ class WorkAppState extends ChangeNotifier {
   }
 
   /// Parses a `mewhub://pair/v1?d=...` QR URI and connects with its pinned certificate fingerprint.
-  Future<WorkConnectResult> connectFromPairUri(String rawUri, {String? nameOverride, ProxyConfig? proxy}) {
+  Future<WorkConnectResult> connectFromPairUri(String rawUri, {String? nameOverride, ProxyConfig? proxy}) async {
     final payload = parsePairUri(rawUri);
-    return probeAndAddNode(
+    final res = await probeAndAddNode(
       address: payload.resolvedAddress,
       accessSecret: payload.accessSecret,
       port: payload.resolvedPort,
@@ -428,6 +433,27 @@ class WorkAppState extends ChangeNotifier {
       name: (nameOverride != null && nameOverride.trim().isNotEmpty) ? nameOverride.trim() : payload.nodeName,
       proxy: proxy,
     );
+    final node = res.node;
+    if (res.requiresTofuConfirmation || node == null) return res;
+    final hasExplicitPairHint =
+        payload.agentKind.trim().isNotEmpty || payload.engineId.trim().isNotEmpty || payload.resolvedPort == 8445;
+    final capsHaveExplicitAgent =
+        (res.capabilities?.agentKind.trim().isNotEmpty ?? false) ||
+        (res.capabilities?.defaultEngineId.trim().isNotEmpty ?? false);
+    if (hasExplicitPairHint && !capsHaveExplicitAgent) {
+      final patched = node.copyWith(agentKind: payload.resolvedAgentKind, defaultEngineId: payload.resolvedEngineId);
+      await saveNode(patched);
+      return WorkConnectResult(
+        requiresTofuConfirmation: false,
+        observedSpkiPin: res.observedSpkiPin,
+        shortFingerprint: res.shortFingerprint,
+        latencyMs: res.latencyMs,
+        node: patched,
+        secrets: res.secrets,
+        capabilities: res.capabilities,
+      );
+    }
+    return res;
   }
 
   /// Persists a [WorkNode] to SQLite and optionally stores its sensitive credentials
@@ -475,6 +501,7 @@ class WorkAppState extends ChangeNotifier {
     _preUpgradeVersions.remove(nodeId);
     unawaited(_postRestartWatchers.remove(nodeId));
     _updateProgressByNode.remove(nodeId);
+    _lastUpgradeOutcomeByNode.remove(nodeId);
     _conflictsByNode.remove(nodeId);
     _syncStatusByNode.remove(nodeId);
 
@@ -1132,7 +1159,7 @@ class WorkAppState extends ChangeNotifier {
         : (executionTier ?? targetNode.defaultExecutionTier);
     final effectiveEngineId = (engineId != null && engineId.trim().isNotEmpty)
         ? engineId.trim()
-        : targetNode.defaultEngineId;
+        : targetNode.codingEngine.id;
     final explicitModel = modelRef?.trim() ?? '';
     final effectiveModel = explicitModel.isNotEmpty
         ? canonicalWorkModelRef(store.value, explicitModel)
@@ -1531,15 +1558,91 @@ class WorkAppState extends ChangeNotifier {
     return result;
   }
 
+  WorkNode _mergeNodeFromPackStatus(WorkNode node, WorkPackStatus status, {bool keepExistingAvailable = false}) {
+    final nextAgentKind = status.agentKind.trim().isNotEmpty ? status.agentKind.trim() : node.agentKind;
+    final nextClaudeVersion = status.claudeVersion.trim().isNotEmpty ? status.claudeVersion.trim() : node.claudeVersion;
+    final nextAgentCliVersion = status.agentCliVersion.trim().isNotEmpty
+        ? status.agentCliVersion.trim()
+        : (nextAgentKind.isNotEmpty && WorkDeployAgent.fromWire(nextAgentKind) == WorkDeployAgent.claude
+              ? (nextClaudeVersion.isNotEmpty ? nextClaudeVersion : node.agentCliVersion)
+              : (status.codexVersion.trim().isNotEmpty ? status.codexVersion.trim() : node.agentCliVersion));
+    final nextDefaultEngineId =
+        status.agentKind.trim().isNotEmpty &&
+            (node.defaultEngineId.trim().isEmpty || node.defaultEngineId.trim().toLowerCase() == 'codex-appserver')
+        ? WorkDeployAgent.fromWire(status.agentKind).engineId
+        : node.defaultEngineId;
+    return node.copyWith(
+      packVersion: status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion,
+      codexVersion: status.codexVersion.isNotEmpty ? status.codexVersion : node.codexVersion,
+      agentKind: nextAgentKind,
+      defaultEngineId: nextDefaultEngineId,
+      claudeVersion: nextClaudeVersion,
+      agentCliVersion: nextAgentCliVersion,
+      availablePackVersion: status.hasUpdate
+          ? status.availableVersion
+          : (keepExistingAvailable ? node.availablePackVersion : null),
+    );
+  }
+
+  WorkNode _mergeNodeFromCapabilities(
+    WorkNode node,
+    WorkNodeCapabilities caps, {
+    bool online = true,
+    Object? availablePackVersion,
+    bool updateAvailablePackVersion = false,
+    String? packVersionOverride,
+    String? defaultWorkspaceOverride,
+  }) {
+    final pack = caps.packStatus;
+    final nextAgentKind = caps.agentKind.trim().isNotEmpty
+        ? caps.agentKind.trim()
+        : (pack != null && pack.agentKind.trim().isNotEmpty
+              ? pack.agentKind.trim()
+              : (caps.defaultEngineId.trim().isNotEmpty
+                    ? WorkDeployAgent.fromEngineId(caps.defaultEngineId).wire
+                    : node.agentKind));
+    final nextDefaultEngineId = caps.defaultEngineId.trim().isNotEmpty
+        ? caps.defaultEngineId.trim()
+        : (caps.agentKind.trim().isNotEmpty
+              ? WorkDeployAgent.fromWire(caps.agentKind).engineId
+              : (pack != null && pack.agentKind.trim().isNotEmpty
+                    ? WorkDeployAgent.fromWire(pack.agentKind).engineId
+                    : node.defaultEngineId));
+    final nextClaudeVersion = caps.claudeVersion.trim().isNotEmpty
+        ? caps.claudeVersion.trim()
+        : ((pack?.claudeVersion.trim().isNotEmpty ?? false) ? pack!.claudeVersion.trim() : node.claudeVersion);
+    final nextCodexVersion = caps.codexVersion.trim().isNotEmpty
+        ? caps.codexVersion.trim()
+        : ((pack?.codexVersion.trim().isNotEmpty ?? false) ? pack!.codexVersion.trim() : node.codexVersion);
+    final capCliVer = caps.effectiveAgentCliVersion.trim();
+    final nextAgentCliVersion = capCliVer.isNotEmpty ? capCliVer : node.agentCliVersion;
+    final nextPackVer = (packVersionOverride != null && packVersionOverride.trim().isNotEmpty)
+        ? packVersionOverride.trim()
+        : (caps.packVersion.isNotEmpty
+              ? caps.packVersion
+              : (pack != null && pack.currentVersion.isNotEmpty ? pack.currentVersion : node.packVersion));
+    return node.copyWith(
+      online: online,
+      packVersion: nextPackVer,
+      codexVersion: nextCodexVersion,
+      agentKind: nextAgentKind,
+      defaultEngineId: nextDefaultEngineId,
+      claudeVersion: nextClaudeVersion,
+      agentCliVersion: nextAgentCliVersion,
+      protocolVersion: caps.protocolVersion,
+      securityTier: caps.securityTier,
+      vaultMode: caps.vaultMode,
+      availablePackVersion: updateAvailablePackVersion ? availablePackVersion : node.availablePackVersion,
+      defaultWorkspace: defaultWorkspaceOverride ?? node.defaultWorkspace,
+      lastSeenAt: DateTime.now(),
+    );
+  }
+
   Future<void> _applyPackStatus(String nodeId, WorkPackStatus status) async {
     _packStatusByNode[nodeId] = status;
     final node = _findNode(nodeId);
     if (node != null) {
-      final updated = node.copyWith(
-        packVersion: status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion,
-        codexVersion: status.codexVersion.isNotEmpty ? status.codexVersion : node.codexVersion,
-        availablePackVersion: status.hasUpdate ? status.availableVersion : null,
-      );
+      final updated = _mergeNodeFromPackStatus(node, status);
       await db.saveWorkNode(updated);
       _upsertNodeInMemory(updated);
     }
@@ -1786,6 +1889,11 @@ class WorkAppState extends ChangeNotifier {
       _packStatusByNode[nodeId] = existingPack.copyWith(
         currentVersion: liveVer.isNotEmpty ? liveVer : existingPack.currentVersion,
         codexVersion: liveCaps.codexVersion.isNotEmpty ? liveCaps.codexVersion : existingPack.codexVersion,
+        agentKind: liveCaps.agentKind.isNotEmpty ? liveCaps.agentKind : existingPack.agentKind,
+        claudeVersion: liveCaps.claudeVersion.isNotEmpty ? liveCaps.claudeVersion : existingPack.claudeVersion,
+        agentCliVersion: liveCaps.effectiveAgentCliVersion.isNotEmpty
+            ? liveCaps.effectiveAgentCliVersion
+            : existingPack.agentCliVersion,
         availableVersion: clearAvail ? '' : existingPack.availableVersion,
         updateAvailable: clearAvail ? false : existingPack.updateAvailable,
       );
@@ -1798,19 +1906,18 @@ class WorkAppState extends ChangeNotifier {
           node.availablePackVersion != null &&
           liveVer.isNotEmpty &&
           compareWorkSemver(node.availablePackVersion!, liveVer) <= 0;
-      final updated = node.copyWith(
+      final nextAvail = clearAvail
+          ? null
+          : (currentPack != null
+                ? (currentPack.hasUpdate ? currentPack.availableVersion : null)
+                : node.availablePackVersion);
+      final updated = _mergeNodeFromCapabilities(
+        node,
+        liveCaps,
         online: true,
-        packVersion: liveVer.isNotEmpty ? liveVer : node.packVersion,
-        codexVersion: liveCaps.codexVersion.isNotEmpty ? liveCaps.codexVersion : node.codexVersion,
-        protocolVersion: liveCaps.protocolVersion,
-        securityTier: liveCaps.securityTier,
-        vaultMode: liveCaps.vaultMode,
-        availablePackVersion: clearAvail
-            ? null
-            : (currentPack != null
-                  ? (currentPack.hasUpdate ? currentPack.availableVersion : null)
-                  : node.availablePackVersion),
-        lastSeenAt: DateTime.now(),
+        packVersionOverride: liveVer.isNotEmpty ? liveVer : null,
+        availablePackVersion: nextAvail,
+        updateAvailablePackVersion: true,
       );
       await db.saveWorkNode(updated);
       _upsertNodeInMemory(updated);
@@ -1820,11 +1927,13 @@ class WorkAppState extends ChangeNotifier {
     _remoteRestartSignaled.remove(nodeId);
     _preUpgradeVersions.remove(nodeId);
     final cleanVer = formatCleanWorkVersion(liveVer);
-    _updateProgressByNode[nodeId] = WorkUpdateProgress(
-      stage: 'updated',
-      progress: 1.0,
+    final msg = cleanVer.isNotEmpty ? '服务器已更新至 $cleanVer' : '服务器已完成更新';
+    _updateProgressByNode[nodeId] = WorkUpdateProgress(stage: 'updated', progress: 1.0, version: liveVer, message: msg);
+    _lastUpgradeOutcomeByNode[nodeId] = WorkUpgradeOutcome(
+      status: WorkUpgradeOutcomeStatus.upgraded,
       version: liveVer,
-      message: cleanVer.isNotEmpty ? '服务器已更新至 $cleanVer' : '服务器已完成更新',
+      message: msg,
+      packStatus: _packStatusByNode[nodeId],
     );
     _scheduleUpdateDismiss(nodeId);
     notifyListeners();
@@ -1846,6 +1955,40 @@ class WorkAppState extends ChangeNotifier {
     }
   }
 
+  /// Fetches and persists the latest capabilities (including `agentKind`,
+  /// `defaultEngineId`, `codexVersion`, `claudeVersion`, and `packStatus`).
+  Future<WorkNodeCapabilities?> refreshNodeCapabilities(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (transport == null || !transport.isConnected) return null;
+    final caps = await transport.fetchCapabilities().timeout(const Duration(seconds: 5));
+    final node = _findNode(nodeId);
+    if (node != null && !_disposed) {
+      if (_activeNodeId == nodeId && caps.workspaces.isNotEmpty) {
+        _activeWorkspaces = caps.workspaces;
+      }
+      if (caps.packStatus != null) {
+        _packStatusByNode[nodeId] = caps.packStatus!;
+      }
+      final resolvedAvailable = caps.packStatus != null
+          ? (caps.packStatus!.hasUpdate ? caps.packStatus!.availableVersion : null)
+          : caps.availablePackVersion;
+      final updated = _mergeNodeFromCapabilities(
+        node,
+        caps,
+        online: true,
+        availablePackVersion: resolvedAvailable,
+        updateAvailablePackVersion: true,
+        defaultWorkspaceOverride: node.defaultWorkspace.isEmpty && caps.workspaces.isNotEmpty
+            ? (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path)
+            : null,
+      );
+      await db.saveWorkNode(updated);
+      _upsertNodeInMemory(updated);
+      notifyListeners();
+    }
+    return caps;
+  }
+
   /// Refreshes the live running binary version from `/api/v1/node/capabilities`
   /// and forces a fresh WorkPack update check against the daemon.
   Future<WorkPackStatus> refreshNodeVersionStatus(String nodeId, {String? mirrorPrefix}) async {
@@ -1855,15 +1998,7 @@ class WorkAppState extends ChangeNotifier {
       liveCaps = await transport.fetchCapabilities().timeout(const Duration(seconds: 5));
       final node = _findNode(nodeId);
       if (node != null && !_disposed) {
-        final updated = node.copyWith(
-          online: true,
-          packVersion: liveCaps.packVersion.isNotEmpty ? liveCaps.packVersion : node.packVersion,
-          codexVersion: liveCaps.codexVersion.isNotEmpty ? liveCaps.codexVersion : node.codexVersion,
-          protocolVersion: liveCaps.protocolVersion,
-          securityTier: liveCaps.securityTier,
-          vaultMode: liveCaps.vaultMode,
-          lastSeenAt: DateTime.now(),
-        );
+        final updated = _mergeNodeFromCapabilities(node, liveCaps, online: true);
         await db.saveWorkNode(updated);
         _upsertNodeInMemory(updated);
         if (liveCaps.packStatus != null) {
@@ -1882,6 +2017,11 @@ class WorkAppState extends ChangeNotifier {
       final reconciled = checked.copyWith(
         currentVersion: liveVer,
         codexVersion: (liveCaps?.codexVersion.isNotEmpty ?? false) ? liveCaps!.codexVersion : checked.codexVersion,
+        agentKind: (liveCaps?.agentKind.isNotEmpty ?? false) ? liveCaps!.agentKind : checked.agentKind,
+        claudeVersion: (liveCaps?.claudeVersion.isNotEmpty ?? false) ? liveCaps!.claudeVersion : checked.claudeVersion,
+        agentCliVersion: (liveCaps?.effectiveAgentCliVersion.isNotEmpty ?? false)
+            ? liveCaps!.effectiveAgentCliVersion
+            : checked.agentCliVersion,
         availableVersion: clearAvail ? '' : checked.availableVersion,
         updateAvailable: clearAvail ? false : checked.updateAvailable,
       );
@@ -1895,6 +2035,25 @@ class WorkAppState extends ChangeNotifier {
   /// the live running binary actually switched versions, and schedules banner
   /// auto-dismissal once completed.
   Future<void> triggerNodeUpgrade(
+    String nodeId, {
+    String? channel,
+    String? mirrorPrefix,
+    bool force = false,
+    String? targetVersion,
+  }) async {
+    await triggerNodeUpgradeDetailed(
+      nodeId,
+      channel: channel,
+      mirrorPrefix: mirrorPrefix,
+      force: force,
+      targetVersion: targetVersion,
+    );
+  }
+
+  /// Triggers an online remote WorkPack upgrade on [nodeId] and returns a
+  /// structured [WorkUpgradeOutcome] distinguishing real restarts from no-op
+  /// `already_up_to_date` / `restarting: false` responses.
+  Future<WorkUpgradeOutcome> triggerNodeUpgradeDetailed(
     String nodeId, {
     String? channel,
     String? mirrorPrefix,
@@ -1915,14 +2074,17 @@ class WorkAppState extends ChangeNotifier {
 
     try {
       WorkPackStatus? updatedStatus;
+      WorkRemoteUpgradeResult? remoteResult;
       var sawRestartSignal = false;
       try {
+        WorkTransportClient.clearLastUpgradeResult(transport);
         updatedStatus = await transport.triggerRemoteUpgrade(
           channel: channel,
           mirrorPrefix: mirrorPrefix ?? store.value.work.preferredMirrorPrefix,
           force: force,
           targetVersion: targetVersion,
         );
+        remoteResult = WorkTransportClient.lastUpgradeResultFor(transport);
       } catch (e) {
         final stage = _updateProgressByNode[nodeId]?.stage ?? '';
         final isPreRestart = _isPreRestartStage(stage) || _remoteRestartSignaled.contains(nodeId);
@@ -1934,6 +2096,12 @@ class WorkAppState extends ChangeNotifier {
         if (isTransientTransport || isPreRestart || (isInFlightUpgrade && !hasExplicitApiError)) {
           sawRestartSignal = true;
         } else {
+          final outcome = WorkUpgradeOutcome(
+            status: WorkUpgradeOutcomeStatus.failed,
+            version: targetVersion?.trim() ?? '',
+            error: '$e',
+          );
+          _lastUpgradeOutcomeByNode[nodeId] = outcome;
           if (!_disposed) {
             _updateProgressByNode[nodeId] = WorkUpdateProgress(
               stage: 'failed',
@@ -1945,6 +2113,58 @@ class WorkAppState extends ChangeNotifier {
           }
           rethrow;
         }
+      }
+
+      // When the daemon explicitly signals already_up_to_date or restarting: false,
+      // apply pack_status immediately and exit without entering the 30-attempt poll loop.
+      if (remoteResult != null && remoteResult.skippedRestart) {
+        final respPack = remoteResult.packStatus ?? updatedStatus;
+        if (respPack != null) {
+          await _applyPackStatus(nodeId, respPack);
+        } else if (remoteResult.alreadyUpToDate) {
+          final existingPack = _packStatusByNode[nodeId];
+          if (existingPack != null) {
+            await _applyPackStatus(nodeId, existingPack.copyWith(availableVersion: '', updateAvailable: false));
+          } else {
+            final node = _findNode(nodeId);
+            if (node != null && node.availablePackVersion != null) {
+              final cleared = node.copyWith(availablePackVersion: null);
+              await db.saveWorkNode(cleared);
+              _upsertNodeInMemory(cleared);
+            }
+          }
+        }
+        final resolvedVer = (respPack?.currentVersion.trim().isNotEmpty ?? false)
+            ? respPack!.currentVersion.trim()
+            : previousVersion;
+        final cleanVer = formatCleanWorkVersion(resolvedVer);
+        final msg = remoteResult.message.trim().isNotEmpty
+            ? remoteResult.message.trim()
+            : (remoteResult.alreadyUpToDate
+                  ? (cleanVer.isNotEmpty ? '服务器已是最新版本 ($cleanVer)' : '服务器已是最新版本')
+                  : '当前无需重启切换');
+        final outcome = WorkUpgradeOutcome(
+          status: remoteResult.alreadyUpToDate
+              ? WorkUpgradeOutcomeStatus.alreadyUpToDate
+              : WorkUpgradeOutcomeStatus.skippedRestart,
+          version: resolvedVer,
+          message: msg,
+          packStatus: respPack ?? _packStatusByNode[nodeId],
+        );
+        _lastUpgradeOutcomeByNode[nodeId] = outcome;
+        _remoteRestartSignaled.remove(nodeId);
+        _preUpgradeVersions.remove(nodeId);
+        if (!_disposed) {
+          _updateProgressByNode[nodeId] = WorkUpdateProgress(
+            stage: 'updated',
+            progress: 1.0,
+            version: resolvedVer,
+            message: msg,
+          );
+          _scheduleUpdateDismiss(nodeId);
+          notifyListeners();
+        }
+        return outcome;
       }
 
       final expectedVer = (updatedStatus?.currentVersion.trim().isNotEmpty ?? false)
@@ -1969,7 +2189,12 @@ class WorkAppState extends ChangeNotifier {
                   _normalizeVer(liveCaps.packVersion) == _normalizeVer(expectedVer));
           if (switched) {
             await _completeNodeUpgrade(nodeId, liveCaps: liveCaps, fallbackStatus: updatedStatus);
-            return;
+            return _lastUpgradeOutcomeByNode[nodeId] ??
+                WorkUpgradeOutcome(
+                  status: WorkUpgradeOutcomeStatus.upgraded,
+                  version: liveCaps.packVersion,
+                  packStatus: _packStatusByNode[nodeId],
+                );
           }
           if (!sawRestartSignal &&
               !_remoteRestartSignaled.contains(nodeId) &&
@@ -1983,7 +2208,10 @@ class WorkAppState extends ChangeNotifier {
         }
       }
 
-      if (_disposed) return;
+      if (_disposed) {
+        return _lastUpgradeOutcomeByNode[nodeId] ??
+            WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.skippedRestart, version: expectedVer);
+      }
       _updateProgressByNode[nodeId] = WorkUpdateProgress(
         stage: 'restarting',
         progress: 0.96,
@@ -1992,13 +2220,27 @@ class WorkAppState extends ChangeNotifier {
       );
       notifyListeners();
 
+      final serviceUnit = _findNode(nodeId)?.deployAgent.systemdUnit ?? 'mewhub-watchdog.service';
       const maxAttempts = 30;
       var shouldResetTransport = sawRestartSignal || _remoteRestartSignaled.contains(nodeId);
       for (var attempt = 0; attempt < maxAttempts; attempt++) {
-        if (_disposed) return;
+        if (_disposed) {
+          return _lastUpgradeOutcomeByNode[nodeId] ??
+              WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.skippedRestart, version: expectedVer);
+        }
         await Future<void>.delayed(Duration(milliseconds: attempt == 0 ? 1200 : 1500));
-        if (_disposed) return;
-        if (_updateProgressByNode[nodeId]?.isSuccess == true) return;
+        if (_disposed) {
+          return _lastUpgradeOutcomeByNode[nodeId] ??
+              WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.skippedRestart, version: expectedVer);
+        }
+        if (_updateProgressByNode[nodeId]?.isSuccess == true) {
+          return _lastUpgradeOutcomeByNode[nodeId] ??
+              WorkUpgradeOutcome(
+                status: WorkUpgradeOutcomeStatus.upgraded,
+                version: _updateProgressByNode[nodeId]?.version ?? expectedVer,
+                packStatus: _packStatusByNode[nodeId],
+              );
+        }
 
         if (shouldResetTransport) {
           await _resetConnectingNode(nodeId);
@@ -2017,8 +2259,18 @@ class WorkAppState extends ChangeNotifier {
           shouldResetTransport = true;
           continue;
         }
-        if (_disposed) return;
-        if (_updateProgressByNode[nodeId]?.isSuccess == true) return;
+        if (_disposed) {
+          return _lastUpgradeOutcomeByNode[nodeId] ??
+              WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.skippedRestart, version: expectedVer);
+        }
+        if (_updateProgressByNode[nodeId]?.isSuccess == true) {
+          return _lastUpgradeOutcomeByNode[nodeId] ??
+              WorkUpgradeOutcome(
+                status: WorkUpgradeOutcomeStatus.upgraded,
+                version: _updateProgressByNode[nodeId]?.version ?? expectedVer,
+                packStatus: _packStatusByNode[nodeId],
+              );
+        }
 
         final liveTransport = _transports[nodeId];
         if (liveTransport == null) {
@@ -2036,7 +2288,12 @@ class WorkAppState extends ChangeNotifier {
                   _normalizeVer(liveCaps.packVersion) == _normalizeVer(expectedVer));
           if (switched) {
             await _completeNodeUpgrade(nodeId, liveCaps: liveCaps, fallbackStatus: updatedStatus);
-            return;
+            return _lastUpgradeOutcomeByNode[nodeId] ??
+                WorkUpgradeOutcome(
+                  status: WorkUpgradeOutcomeStatus.upgraded,
+                  version: liveCaps.packVersion,
+                  packStatus: _packStatusByNode[nodeId],
+                );
           }
           if (!sawRestartSignal &&
               !_remoteRestartSignaled.contains(nodeId) &&
@@ -2045,14 +2302,21 @@ class WorkAppState extends ChangeNotifier {
               compareWorkSemver(liveCaps.packVersion, expectedVer) < 0) {
             unchangedLiveCount++;
             if (unchangedLiveCount >= 6) {
+              final err = '新版本已下载就绪，但旧版服务端不会自动重启，请在服务器执行 systemctl restart $serviceUnit 或重新运行安装脚本以完成切换';
+              final outcome = WorkUpgradeOutcome(
+                status: WorkUpgradeOutcomeStatus.failed,
+                version: expectedVer,
+                error: err,
+              );
+              _lastUpgradeOutcomeByNode[nodeId] = outcome;
               _updateProgressByNode[nodeId] = WorkUpdateProgress(
                 stage: 'failed',
                 progress: 1.0,
                 version: expectedVer,
-                error: '新版本已下载就绪，但旧版服务端不会自动重启，请在服务器执行 systemctl restart mewhub-watchdog 或重新运行安装脚本以完成切换',
+                error: err,
               );
               notifyListeners();
-              return;
+              return outcome;
             }
           }
           shouldResetTransport = true;
@@ -2062,15 +2326,29 @@ class WorkAppState extends ChangeNotifier {
         }
       }
 
-      if (_disposed) return;
-      if (_updateProgressByNode[nodeId]?.isSuccess == true) return;
+      if (_disposed) {
+        return _lastUpgradeOutcomeByNode[nodeId] ??
+            WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.skippedRestart, version: expectedVer);
+      }
+      if (_updateProgressByNode[nodeId]?.isSuccess == true) {
+        return _lastUpgradeOutcomeByNode[nodeId] ??
+            WorkUpgradeOutcome(
+              status: WorkUpgradeOutcomeStatus.upgraded,
+              version: _updateProgressByNode[nodeId]?.version ?? expectedVer,
+              packStatus: _packStatusByNode[nodeId],
+            );
+      }
+      final err = '新版本已下载就绪，但等待服务器重启超时，请检查 $serviceUnit 服务状态';
+      final outcome = WorkUpgradeOutcome(status: WorkUpgradeOutcomeStatus.failed, version: expectedVer, error: err);
+      _lastUpgradeOutcomeByNode[nodeId] = outcome;
       _updateProgressByNode[nodeId] = WorkUpdateProgress(
         stage: 'failed',
         progress: 1.0,
         version: expectedVer,
-        error: '新版本已下载就绪，但等待服务器重启超时，请检查 mewhub-watchdog 服务状态',
+        error: err,
       );
       notifyListeners();
+      return outcome;
     } finally {
       _activeManualUpgrades.remove(nodeId);
     }
@@ -2353,7 +2631,9 @@ class WorkAppState extends ChangeNotifier {
       reasoningEffort: remote.reasoningEffort,
       executionTier: remote.executionTier,
       modelRef: canonicalWorkModelRef(store.value, remote.modelRef),
-      engineId: remote.engineId.isNotEmpty ? remote.engineId : (local?.engineId ?? 'codex-appserver'),
+      engineId: remote.engineId.isNotEmpty
+          ? remote.engineId
+          : (local?.engineId ?? _findNode(nodeId)?.codingEngine.id ?? 'codex-appserver'),
       // CRITICAL CURSOR INVARIANT: never advance lastAckedSeq ahead of local SQLite events.
       lastAckedSeq: localMaxSeq,
       unreadApprovals: localMaxSeq > 0 ? (local?.unreadApprovals ?? remote.unreadApprovals) : remote.unreadApprovals,
@@ -2402,38 +2682,8 @@ class WorkAppState extends ChangeNotifier {
 
     // 1. Refresh capabilities & online metadata.
     try {
-      final caps = await transport.fetchCapabilities().timeout(const Duration(seconds: 5));
-      final node = _findNode(nodeId);
-      if (node != null && !_disposed) {
-        if (_activeNodeId == nodeId && caps.workspaces.isNotEmpty) {
-          _activeWorkspaces = caps.workspaces;
-        }
-        if (caps.packStatus != null) {
-          _packStatusByNode[nodeId] = caps.packStatus!;
-        }
-        final resolvedAvailable = caps.packStatus != null
-            ? (caps.packStatus!.hasUpdate ? caps.packStatus!.availableVersion : null)
-            : caps.availablePackVersion;
-        final updated = node.copyWith(
-          online: true,
-          packVersion: caps.packVersion.isNotEmpty
-              ? caps.packVersion
-              : (caps.packStatus != null && caps.packStatus!.currentVersion.isNotEmpty
-                    ? caps.packStatus!.currentVersion
-                    : node.packVersion),
-          codexVersion: caps.codexVersion.isNotEmpty ? caps.codexVersion : node.codexVersion,
-          protocolVersion: caps.protocolVersion,
-          securityTier: caps.securityTier,
-          vaultMode: caps.vaultMode,
-          availablePackVersion: resolvedAvailable,
-          defaultWorkspace: node.defaultWorkspace.isEmpty && caps.workspaces.isNotEmpty
-              ? (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path)
-              : node.defaultWorkspace,
-          lastSeenAt: DateTime.now(),
-        );
-        await db.saveWorkNode(updated);
-        _upsertNodeInMemory(updated);
-        notifyListeners();
+      final caps = await refreshNodeCapabilities(nodeId);
+      if (caps != null && !_disposed) {
         final activeProgress = _updateProgressByNode[nodeId];
         if (activeProgress != null && !activeProgress.isTerminal) {
           final liveVer = caps.packVersion.trim().isNotEmpty

@@ -688,7 +688,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(work.upgradeCallCount, 1);
-      expect(work.lastUpgradeForce, isTrue);
+      expect(work.lastUpgradeForce, isFalse);
 
       // Switch to Scratch tab: also renders upgrade card on 404
       await tester.tap(find.text('无项目缓存'));
@@ -754,7 +754,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('metrics-upgrade-node-btn')));
     await tester.pumpAndSettle();
     expect(work.upgradeCallCount, 1);
-    expect(work.lastUpgradeForce, isTrue);
+    expect(work.lastUpgradeForce, isFalse);
   });
 
   testWidgets('WorkNodeDetailPage elevates version management, removes budgets, and renders clean terminal progress', (
@@ -817,6 +817,8 @@ void main() {
     await tester.pump();
     expect(find.byKey(const ValueKey('node-detail-check-update-btn')), findsOneWidget);
     expect(find.byKey(const ValueKey('node-detail-remote-upgrade-btn')), findsOneWidget);
+    expect(find.text('发现新版本 v2.2.0'), findsOneWidget);
+    expect(find.text('立即更新至 v2.2.0'), findsOneWidget);
     expect(find.text('v2.1.0'), findsWidgets);
     expect(find.text('v2.2.0'), findsWidgets);
     expect(find.text('v2.1.0.0'), findsNothing);
@@ -826,9 +828,23 @@ void main() {
     expect(find.text('100%'), findsOneWidget);
     expect(find.byIcon(Icons.check_circle_rounded), findsOneWidget);
 
+    // During rate-limit cooldown, re-check stays disabled so the user cannot bypass backoff (P1 #8).
+    final cooledBtn = tester.widget<OutlinedButton>(find.byKey(const ValueKey('node-detail-check-update-btn')));
+    expect(cooledBtn.onPressed, isNull);
+    expect(find.textContaining('限流冷却'), findsWidgets);
+
+    // Once cooldown clears, re-check is enabled and triggers checkNodeUpdate.
+    work.initialPackStatus = work.initialPackStatus!.copyWith(rateLimitedUntilMs: 0);
+    work.notifyListeners();
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('node-detail-check-update-btn')));
     await tester.pumpAndSettle();
     expect(work.checkUpdateCallCount, 1);
+
+    // Restore cooldown state to verify the rate-limit banner caption below.
+    work.initialPackStatus = work.initialPackStatus!.copyWith(rateLimitedUntilMs: futureCooldown);
+    work.notifyListeners();
+    await tester.pumpAndSettle();
 
     await tester.scrollUntilVisible(
       find.byKey(const ValueKey('node-detail-version-mismatch-banner')),
@@ -849,12 +865,12 @@ void main() {
       scrollable: mainScrollable,
     );
     await tester.pump();
-    expect(find.text('Codex 策略与默认档位'), findsOneWidget);
+    expect(find.text('Codex CLI 策略与默认档位'), findsOneWidget);
     expect(find.byKey(const ValueKey('node-detail-turn-budget-field')), findsNothing);
     expect(find.byKey(const ValueKey('node-detail-daily-budget-field')), findsNothing);
     expect(find.byType(SegmentedButton<WorkExecutionTier>), findsNothing);
     expect(find.byKey(const ValueKey('node-detail-coding-engines-tile')), findsOneWidget);
-    expect(find.text('Codex'), findsWidgets);
+    expect(find.text('Codex CLI · 当前实例'), findsOneWidget);
     expect(find.textContaining('Claude Code'), findsOneWidget);
 
     // Open effort dropdown and verify no "思考强度" text and 6 unified options exist

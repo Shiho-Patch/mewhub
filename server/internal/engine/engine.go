@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -665,4 +666,326 @@ func SanitizeTOMLKey(s string) string {
 
 func sanitizeTOMLKey(s string) string {
 	return SanitizeTOMLKey(s)
+}
+
+var claudeSemverRE = regexp.MustCompile(`(?i)\bv?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z._-]+)?)`)
+
+var scrubbedEnvKeys = map[string]struct{}{
+	"OPENAI_API_KEY":                 {},
+	"OPENAI_AUTH_TOKEN":              {},
+	"OPENAI_BASE_URL":                {},
+	"ANTHROPIC_API_KEY":              {},
+	"ANTHROPIC_AUTH_TOKEN":           {},
+	"ANTHROPIC_BASE_URL":             {},
+	"ANTHROPIC_FOUNDRY_API_KEY":      {},
+	"ANTHROPIC_BEDROCK_BASE_URL":     {},
+	"ANTHROPIC_VERTEX_PROJECT_ID":    {},
+	"ANTHROPIC_MODEL":                {},
+	"ANTHROPIC_SMALL_FAST_MODEL":     {},
+	"ANTHROPIC_DEFAULT_HAIKU_MODEL":  {},
+	"ANTHROPIC_DEFAULT_SONNET_MODEL": {},
+	"ANTHROPIC_DEFAULT_OPUS_MODEL":   {},
+	"CLAUDE_CODE_OAUTH_TOKEN":        {},
+	"CLAUDE_CODE_USE_BEDROCK":        {},
+	"CLAUDE_CODE_USE_VERTEX":         {},
+	"CLAUDE_CODE_USE_FOUNDRY":        {},
+	"CLAUDE_CONFIG_DIR":              {},
+	"MAX_THINKING_TOKENS":            {},
+	"IS_SANDBOX":                     {},
+	"GEMINI_API_KEY":                 {},
+	"GOOGLE_API_KEY":                 {},
+	"GOOGLE_GENERATIVE_AI_API_KEY":   {},
+	"GOOGLE_APPLICATION_CREDENTIALS": {},
+	"AZURE_OPENAI_API_KEY":           {},
+	"OPENROUTER_API_KEY":             {},
+	"DEEPSEEK_API_KEY":               {},
+	"XAI_API_KEY":                    {},
+	"MISTRAL_API_KEY":                {},
+	"GROQ_API_KEY":                   {},
+	"TOGETHER_API_KEY":               {},
+	"COHERE_API_KEY":                 {},
+	"PERPLEXITY_API_KEY":             {},
+	"FIREWORKS_API_KEY":              {},
+	"DASHSCOPE_API_KEY":              {},
+	"MOONSHOT_API_KEY":               {},
+	"ZHIPU_API_KEY":                  {},
+	"MINIMAX_API_KEY":                {},
+	"CODEX_HOME":                     {},
+	"CODEX_CLI_PATH":                 {},
+	"MEWHUB_SESSION_TOKEN":           {},
+	"NO_PROXY":                       {},
+}
+
+// ScrubSubprocessEnv strips real upstream API keys, auth tokens, and conflicting
+// proxy/runtime overrides from environ so engine subprocesses can only authenticate
+// via the local zero-leak Vault Bridge.
+func ScrubSubprocessEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, kv := range environ {
+		eq := strings.IndexByte(kv, '=')
+		if eq <= 0 {
+			continue
+		}
+		upperKey := strings.ToUpper(kv[:eq])
+		if _, drop := scrubbedEnvKeys[upperKey]; drop {
+			continue
+		}
+		if strings.HasPrefix(upperKey, "ANTHROPIC_") && (strings.HasSuffix(upperKey, "_API_KEY") || strings.HasSuffix(upperKey, "_AUTH_TOKEN")) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func currentUserHomeDir() string {
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return strings.TrimSpace(h)
+	}
+	return ""
+}
+
+// ResolveClaudeBinary locates an existing, non-directory Claude Code CLI binary
+// across explicit overrides, MewHub release dirs, system node dirs, user dirs, and PATH.
+func ResolveClaudeBinary(explicit, mewhubHome string) string {
+	isUsable := func(cand string) bool {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			return false
+		}
+		info, err := os.Stat(cand)
+		return err == nil && !info.IsDir()
+	}
+
+	if exp := strings.TrimSpace(explicit); exp != "" {
+		if isUsable(exp) {
+			return exp
+		}
+		if !strings.ContainsAny(exp, `/\`) {
+			if looked, err := exec.LookPath(exp); err == nil && isUsable(looked) {
+				return looked
+			}
+		}
+	}
+
+	mh := strings.TrimSpace(mewhubHome)
+	if mh == "" {
+		mh = strings.TrimSpace(os.Getenv("MEWHUB_HOME"))
+	}
+
+	var candidates []string
+	if mh != "" {
+		candidates = append(candidates,
+			filepath.Join(mh, "current", "bin", "claude"),
+			filepath.Join(mh, "bin", "claude"),
+		)
+	}
+	candidates = append(candidates,
+		"/usr/local/bin/claude",
+		"/usr/local/node/bin/claude",
+	)
+	if home := currentUserHomeDir(); home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin", "claude"),
+			filepath.Join(home, ".local", "opt", "node", "bin", "claude"),
+			filepath.Join(home, ".claude", "local", "claude"),
+		)
+	}
+
+	for _, cand := range candidates {
+		if isUsable(cand) {
+			return cand
+		}
+	}
+	if looked, err := exec.LookPath("claude"); err == nil && isUsable(looked) {
+		return looked
+	}
+	return ""
+}
+
+// DetectClaudeVersion runs `<claudeBin> --version` with a 3-second timeout and
+// extracts a clean version token (e.g. "2.1.76 (Claude Code)" -> "2.1.76").
+func DetectClaudeVersion(ctx context.Context, claudeBin string) string {
+	claudeBin = strings.TrimSpace(claudeBin)
+	if claudeBin == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, claudeBin, "--version")
+	baseEnv := ScrubSubprocessEnv(os.Environ())
+	cmd.Env = replaceOrAppendPath(baseEnv, claudeAugmentedPath(baseEnv))
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return extractClaudeVersionToken(string(out))
+}
+
+func extractClaudeVersionToken(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if m := claudeSemverRE.FindStringSubmatch(line); len(m) == 2 {
+			return m[1]
+		}
+	}
+	return ""
+}
+
+// NormalizeClaudePermissionMode maps MewHub approval policies to Claude Code --permission-mode values.
+func NormalizeClaudePermissionMode(policy string) string {
+	if sandbox.IsFullBypassPolicy(policy) {
+		return "bypassPermissions"
+	}
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "plan":
+		return "plan"
+	case "sandbox_auto":
+		return "acceptEdits"
+	case "ask", "":
+		return "default"
+	default:
+		return "default"
+	}
+}
+
+func buildClaudeBaseURL(proxyAddr, providerID string) string {
+	addr := strings.TrimRight(strings.TrimSpace(proxyAddr), "/")
+	if addr == "" {
+		addr = "127.0.0.1:41901"
+	}
+	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
+		addr = "http://" + addr
+	}
+
+	prov := strings.Trim(strings.TrimSpace(providerID), "/")
+	if prov == "" {
+		prov = "default"
+	}
+	prov = strings.TrimSuffix(prov, "/v1")
+	prov = strings.TrimRight(prov, "/")
+	if prov == "" {
+		prov = "default"
+	}
+	return fmt.Sprintf("%s/p/%s", addr, prov)
+}
+
+func claudeThinkingTokens(effort string) string {
+	switch NormalizeReasoningEffort(effort) {
+	case "minimal", "low":
+		return "4096"
+	case "medium":
+		return "10000"
+	case "high":
+		return "20000"
+	case "xhigh", "max", "ultra":
+		return "31999"
+	default:
+		return ""
+	}
+}
+
+func claudeAugmentedPath(env []string) string {
+	existing := ""
+	for _, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
+			existing = kv[eq+1:]
+			break
+		}
+	}
+	dirs := []string{
+		"/usr/local/node/bin",
+		"/usr/local/go/bin",
+		"/usr/local/bin",
+	}
+	if home := currentUserHomeDir(); home != "" {
+		for _, cand := range []string{
+			filepath.Join(home, ".local", "opt", "node", "bin"),
+			filepath.Join(home, ".local", "bin"),
+		} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				dirs = append(dirs, cand)
+			}
+		}
+	}
+	dirs = append(dirs, standardToolchainPathDirs()...)
+	return appendPathEntries(existing, dirs...)
+}
+
+func replaceOrAppendPath(env []string, newPath string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	if newPath != "" {
+		out = append(out, "PATH="+newPath)
+	}
+	return out
+}
+
+// BuildClaudeSubprocessEnv builds a zero-leak environment for Claude Code CLI subprocesses
+// routed through the local loopback Vault Bridge using SessionToken via ANTHROPIC_API_KEY.
+func BuildClaudeSubprocessEnv(cfg LaunchConfig, claudeConfigDir, modelOverride, effortOverride, policyOverride string) []string {
+	env := ScrubSubprocessEnv(os.Environ())
+	if len(cfg.ExtraEnv) > 0 {
+		env = append(env, ScrubSubprocessEnv(cfg.ExtraEnv)...)
+	}
+	env = replaceOrAppendPath(env, claudeAugmentedPath(env))
+
+	effectiveModel := strings.TrimSpace(modelOverride)
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(cfg.ModelID)
+	}
+	effectiveEffort := strings.TrimSpace(effortOverride)
+	if effectiveEffort == "" {
+		effectiveEffort = strings.TrimSpace(cfg.ReasoningEffort)
+	}
+	effectivePolicy := strings.TrimSpace(policyOverride)
+	if effectivePolicy == "" {
+		effectivePolicy = strings.TrimSpace(cfg.ApprovalPolicy)
+	}
+
+	env = append(env,
+		"ANTHROPIC_BASE_URL="+buildClaudeBaseURL(cfg.ProxyAddr, cfg.ProviderID),
+		"ANTHROPIC_API_KEY="+cfg.SessionToken,
+		"MEWHUB_SESSION_TOKEN="+cfg.SessionToken,
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+		"DISABLE_TELEMETRY=1",
+		"DISABLE_ERROR_REPORTING=1",
+		"DISABLE_AUTOUPDATER=1",
+		"NO_PROXY=127.0.0.1,localhost,::1",
+		"no_proxy=127.0.0.1,localhost,::1",
+	)
+	if strings.TrimSpace(claudeConfigDir) != "" {
+		env = append(env, "CLAUDE_CONFIG_DIR="+claudeConfigDir)
+	}
+	if effectiveModel != "" {
+		env = append(env,
+			"ANTHROPIC_MODEL="+effectiveModel,
+			"ANTHROPIC_SMALL_FAST_MODEL="+effectiveModel,
+			"ANTHROPIC_DEFAULT_HAIKU_MODEL="+effectiveModel,
+			"ANTHROPIC_DEFAULT_SONNET_MODEL="+effectiveModel,
+			"ANTHROPIC_DEFAULT_OPUS_MODEL="+effectiveModel,
+		)
+	}
+	if tokens := claudeThinkingTokens(effectiveEffort); tokens != "" {
+		env = append(env, "MAX_THINKING_TOKENS="+tokens)
+	}
+	if sandbox.IsFullBypassPolicy(effectivePolicy) {
+		env = append(env, "IS_SANDBOX=1")
+	}
+	return env
 }

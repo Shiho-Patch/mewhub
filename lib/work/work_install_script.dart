@@ -1,3 +1,5 @@
+import 'work_models.dart';
+
 /// Constants and command builders for deploying the MewHub Work Daemon
 /// (`mewhubd`) on a remote Linux/macOS/WSL2 server directly from the in-app
 /// setup screen.
@@ -30,24 +32,31 @@ const workMirrorPresets = <WorkMirrorPreset>[
 /// When [mirrorPrefix] is provided (e.g. `'https://ghfast.top/'`), both the
 /// bootstrap script download URL and `--mirror` flag passed to `install-work.sh`
 /// automatically apply the mirror prefix.
+///
+/// For backward compatibility with existing scripts and tests, `--agent codex`
+/// is omitted unless [includeAgentFlag] is `true`. When [agent] is
+/// [WorkDeployAgent.claude], `--agent claude` is always emitted and [port]
+/// defaults to `8445`.
 String buildInstallCommand({
-  int port = 8443,
+  WorkDeployAgent agent = WorkDeployAgent.codex,
+  int? port,
   String? domain,
   String? mirrorPrefix,
   bool withDocker = false,
   bool withDevTools = false,
   String? channel,
   bool nonInteractive = false,
+  bool includeAgentFlag = false,
 }) {
   final normalizedMirror = _normalizeMirrorPrefix(mirrorPrefix);
   final scriptUrl = normalizedMirror.isEmpty ? installScriptUrl : '$normalizedMirror$installScriptUrl';
+  final effectivePort = (port != null && port > 0) ? port : agent.defaultPort;
 
   final args = <String>[];
-  if (port > 0 && port != 8443) {
-    args.add('--port $port');
-  } else {
-    args.add('--port ${port > 0 ? port : 8443}');
+  if (agent == WorkDeployAgent.claude || includeAgentFlag) {
+    args.add('--agent ${agent.wire}');
   }
+  args.add('--port $effectivePort');
 
   final cleanDomain = domain?.trim() ?? '';
   if (cleanDomain.isNotEmpty) {
@@ -76,15 +85,19 @@ String buildInstallCommand({
 /// Builds an offline / air-gapped installation command using a pre-downloaded
 /// `MewHub-WorkPack-*.tar.gz` bundle uploaded to the server.
 String buildOfflineInstallCommand({
+  WorkDeployAgent agent = WorkDeployAgent.codex,
   String bundlePath = './MewHub-WorkPack.tar.gz',
-  int port = 8443,
+  int? port,
   String? domain,
   bool withDocker = false,
   bool withDevTools = false,
+  bool includeAgentFlag = false,
 }) {
+  final effectivePort = (port != null && port > 0) ? port : agent.defaultPort;
   final args = <String>[
+    if (agent == WorkDeployAgent.claude || includeAgentFlag) '--agent ${agent.wire}',
     '--bundle ${_shellQuote(bundlePath.trim().isEmpty ? './MewHub-WorkPack.tar.gz' : bundlePath.trim())}',
-    '--port ${port > 0 ? port : 8443}',
+    '--port $effectivePort',
   ];
   final cleanDomain = domain?.trim() ?? '';
   if (cleanDomain.isNotEmpty) {
@@ -96,23 +109,49 @@ String buildOfflineInstallCommand({
 }
 
 /// Concise embedded deployment summary displayed inside the App setup sheet.
-String buildSetupGuideSummary({bool zh = true}) {
+String buildSetupGuideSummary({bool zh = true, WorkDeployAgent? agent}) {
+  final agentLabelZh = agent == null ? 'Codex CLI 与 Claude Code' : agent.displayName;
+  final agentLabelEn = agent == null ? 'Codex CLI & Claude Code' : agent.displayName;
+  final portHintZh = agent == null ? '（Codex CLI 默认 :8443，Claude Code 默认 :8445）' : '（默认端口 :${agent.defaultPort}）';
+  final portHintEn = agent == null
+      ? ' (Codex CLI defaults to :8443, Claude Code defaults to :8445)'
+      : ' (default port :${agent.defaultPort})';
   if (zh) {
-    return '''1. 在你的 Linux / macOS / WSL2 服务器 SSH 终端中粘贴并运行上方一键安装命令。
-2. 安装脚本会自动补齐依赖并从 GitHub Release 下载统一拓展包（内置 mewhubd 与 Codex CLI）。
+    return '''1. 在你的 Linux / macOS / WSL2 服务器 SSH 终端中粘贴并运行上方一键安装命令$portHintZh。
+2. 安装脚本会自动补齐依赖并从 GitHub Release 下载统一拓展包（内置 mewhubd 与 $agentLabelZh）。
 3. 安装完成后，终端会输出「服务器地址」「访问密钥（mew_live_...）」「证书短指纹」以及配对二维码。
 4. 在本页面点击「扫码配对」或手动填写地址与密钥，核对证书指纹后即可安全连接并选择性同步本地模型配置。
 5. 如需防火墙放行、Nginx/Caddy 反代、Docker 隔离、国内镜像或离线升级说明，请点击打开 GitHub 完整教程。''';
   }
-  return '''1. Paste and run the one-line install command above in your Linux / macOS / WSL2 server SSH terminal.
-2. The script automatically installs missing tools and fetches the unified GitHub Release WorkPack (mewhubd + Codex CLI).
+  return '''1. Paste and run the one-line install command above in your Linux / macOS / WSL2 server SSH terminal$portHintEn.
+2. The script automatically installs missing tools and fetches the unified GitHub Release WorkPack (mewhubd + $agentLabelEn).
 3. Once finished, the terminal prints the server address, high-entropy access secret (mew_live_...), short TLS fingerprint, and pairing QR code.
 4. Scan the QR code here or enter the address and secret manually, verify the certificate fingerprint, and choose which local providers to sync.
 5. Open the GitHub tutorial for firewall rules, reverse proxies, Docker isolation, mirror acceleration, and offline updates.''';
 }
 
 /// Common `mewhubctl` server management commands for quick copy inside the app.
-String buildManagementCommandsCheatSheet() => '''# View daemon status & connection info
+String buildManagementCommandsCheatSheet({WorkDeployAgent agent = WorkDeployAgent.codex}) {
+  if (agent == WorkDeployAgent.claude) {
+    return '''# Alias: mewhubctl-claude is equivalent to: mewhubctl --agent claude
+# View Claude Code daemon status & connection info
+mewhubctl --agent claude status
+
+# Print Claude Code pairing QR code & access info again
+mewhubctl --agent claude pair
+
+# Run environment diagnostics (git, bwrap, AppArmor, Node/Claude, RAM/disk)
+mewhubctl --agent claude doctor
+
+# Upgrade or roll back the remote WorkPack
+mewhubctl --agent claude upgrade
+mewhubctl --agent claude rollback
+
+# Rotate access secret or list/revoke paired devices
+mewhubctl --agent claude key rotate
+mewhubctl --agent claude devices list''';
+  }
+  return '''# View daemon status & connection info
 mewhubctl status
 
 # Print pairing QR code & access info again
@@ -128,6 +167,7 @@ mewhubctl rollback
 # Rotate access secret or list/revoke paired devices
 mewhubctl key rotate
 mewhubctl devices list''';
+}
 
 String _normalizeMirrorPrefix(String? raw) {
   final trimmed = raw?.trim() ?? '';

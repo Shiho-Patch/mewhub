@@ -255,9 +255,39 @@ class _DataManagementPageState extends State<DataManagementPage> with SingleTick
     if (_upgradingRemote) return;
     setState(() => _upgradingRemote = true);
     try {
-      await work.triggerNodeUpgrade(nodeId, force: true);
+      await work.triggerNodeUpgrade(nodeId, force: false);
       if (!mounted) return;
-      toast(context, t('已下发远端热更任务，完成后正在刷新存储状态', 'Remote upgrade started'));
+      final outcome = work.lastUpgradeOutcomeFor(nodeId);
+      if (outcome?.status == WorkUpgradeOutcomeStatus.alreadyUpToDate) {
+        final cleanVer = formatCleanWorkVersion(outcome?.version ?? '');
+        toast(
+          context,
+          cleanVer.isNotEmpty
+              ? t('当前服务端已是最新版本 ($cleanVer)', 'Server is already up to date ($cleanVer)')
+              : t('当前服务端已是最新版本', 'Server is already up to date'),
+        );
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.skippedRestart) {
+        toast(context, outcome!.message.isNotEmpty ? outcome.message : t('当前无需重启切换', 'No restart needed'));
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.failed) {
+        toast(
+          context,
+          t(
+            '触发热更失败：${outcome!.error.isNotEmpty ? outcome.error : outcome.message}',
+            'Remote upgrade failed: ${outcome.error.isNotEmpty ? outcome.error : outcome.message}',
+          ),
+          error: true,
+        );
+      } else if (outcome?.status == WorkUpgradeOutcomeStatus.upgraded) {
+        final cleanVer = formatCleanWorkVersion(outcome?.version ?? '');
+        toast(
+          context,
+          cleanVer.isNotEmpty
+              ? t('服务器已更新至 $cleanVer，正在刷新存储状态', 'Server updated to $cleanVer — refreshing storage')
+              : t('服务器已完成更新，正在刷新存储状态', 'Server update completed — refreshing storage'),
+        );
+      } else {
+        toast(context, t('已下发远端热更任务，完成后正在刷新存储状态', 'Remote upgrade started'));
+      }
       await _loadRemote();
     } catch (e) {
       if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);

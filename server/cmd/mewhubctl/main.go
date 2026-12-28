@@ -21,6 +21,7 @@ import (
 
 	"github.com/mizaawa/mewhub/server/internal/auth"
 	"github.com/mizaawa/mewhub/server/internal/config"
+	"github.com/mizaawa/mewhub/server/internal/engine"
 	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/sandbox"
 	"github.com/mizaawa/mewhub/server/internal/tlsutil"
@@ -28,19 +29,29 @@ import (
 )
 
 var (
-	version      = "2.3.2"
-	codexVersion = "0.180.0"
+	version         = "2.4.0"
+	codexVersion    = "0.180.0"
+	globalAgentFlag = ""
 )
 
 func main() {
-	if len(os.Args) < 2 {
+	globalHome, globalAgent, topArgs, err := parseLeadingGlobalFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	if globalHome != "" {
+		_ = os.Setenv("MEWHUB_HOME", globalHome)
+	}
+	globalAgentFlag = globalAgent
+
+	if len(topArgs) < 1 {
 		printUsage()
 		os.Exit(1)
 	}
 
-	sub := os.Args[1]
-	args := os.Args[2:]
-	var err error
+	sub := topArgs[0]
+	args := topArgs[1:]
 
 	switch sub {
 	case "install":
@@ -81,30 +92,147 @@ func printUsage() {
 	fmt.Println(`MewHub Work Mode CLI (mewhubctl)
 
 Usage:
-  mewhubctl install --apply [--home DIR] [--port 8443] [--domain HOST] [--channel stable] [--with-docker] [--behind-proxy] [--workspace DIR]
-  mewhubctl status   [--home DIR]
-  mewhubctl doctor   [--home DIR]
-  mewhubctl pair     [--home DIR] [--rotate]
-  mewhubctl key      show|rotate [--home DIR]
-  mewhubctl devices  list|revoke <device_id> [--home DIR]
-  mewhubctl upgrade  [--home DIR] [--mirror URL] [--channel stable]
-  mewhubctl rollback [--home DIR]
-  mewhubctl attach   <session_id> [--home DIR]
-  mewhubctl version`)
+  mewhubctl [--home DIR] [--agent codex|claude] <command> [flags]
+
+Commands:
+  install --apply [--agent codex|claude] [--home DIR] [--port 8443|8445] [--domain HOST] [--channel stable] [--with-docker] [--behind-proxy] [--workspace DIR]
+  status   [--agent codex|claude] [--home DIR]
+  doctor   [--agent codex|claude] [--home DIR]
+  pair     [--agent codex|claude] [--home DIR] [--rotate]
+  key      show|rotate [--agent codex|claude] [--home DIR]
+  devices  list|revoke <device_id> [--agent codex|claude] [--home DIR]
+  upgrade  [--agent codex|claude] [--home DIR] [--mirror URL] [--channel stable]
+  rollback [--agent codex|claude] [--home DIR]
+  attach   <session_id> [--agent codex|claude] [--home DIR] [--exec]
+  version`)
+}
+
+func parseAgentKindStrict(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "codex", "codex-cli", "codex_cli":
+		return config.AgentKindCodex, nil
+	case "claude", "claude-code", "claude_code":
+		return config.AgentKindClaude, nil
+	default:
+		return "", fmt.Errorf("invalid --agent value %q (expected codex or claude)", raw)
+	}
+}
+
+func parseLeadingGlobalFlags(args []string) (home, agent string, rest []string, err error) {
+	i := 0
+	for i < len(args) {
+		a := args[i]
+		if a == "--agent" || a == "-agent" {
+			if i+1 >= len(args) {
+				return "", "", nil, fmt.Errorf("missing value for %s (expected codex or claude)", a)
+			}
+			parsed, pErr := parseAgentKindStrict(args[i+1])
+			if pErr != nil {
+				return "", "", nil, pErr
+			}
+			agent = parsed
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--agent=") || strings.HasPrefix(a, "-agent=") {
+			_, val, _ := strings.Cut(a, "=")
+			parsed, pErr := parseAgentKindStrict(val)
+			if pErr != nil {
+				return "", "", nil, pErr
+			}
+			agent = parsed
+			i++
+			continue
+		}
+		if a == "--home" || a == "-home" {
+			if i+1 >= len(args) {
+				return "", "", nil, fmt.Errorf("missing value for %s (expected directory path)", a)
+			}
+			val := strings.TrimSpace(args[i+1])
+			if val == "" {
+				return "", "", nil, fmt.Errorf("empty value for %s (expected directory path)", a)
+			}
+			home = val
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(a, "--home=") || strings.HasPrefix(a, "-home=") {
+			flagName, val, _ := strings.Cut(a, "=")
+			val = strings.TrimSpace(val)
+			if val == "" {
+				return "", "", nil, fmt.Errorf("empty value for %s (expected directory path)", flagName)
+			}
+			home = val
+			i++
+			continue
+		}
+		break
+	}
+	return home, agent, args[i:], nil
+}
+
+func agentDisplayLabel(agentKind string) string {
+	if config.NormalizeAgentKind(agentKind) == config.AgentKindClaude {
+		return "Claude Code"
+	}
+	return "Codex CLI"
+}
+
+func effectiveAgentKind(cfg *config.ServerConfig, agentFlag string) string {
+	if strings.TrimSpace(agentFlag) != "" {
+		return config.NormalizeAgentKind(agentFlag)
+	}
+	if cfg != nil {
+		if strings.TrimSpace(cfg.AgentKind) != "" {
+			return config.NormalizeAgentKind(cfg.AgentKind)
+		}
+		if strings.EqualFold(strings.TrimSpace(cfg.DefaultEngine), engine.EngineClaudeCode) {
+			return config.AgentKindClaude
+		}
+	}
+	return config.AgentKindCodex
+}
+
+func resolveDefaultCodexFallbackPaths(paths config.Paths, agentFlag, goos string, euid int, optRoot string) config.Paths {
+	if config.NormalizeAgentKind(agentFlag) != config.AgentKindCodex || goos != "linux" || euid != 0 {
+		return paths
+	}
+	if filepath.Clean(paths.HomeDir) != filepath.Clean(optRoot) {
+		return paths
+	}
+	if _, err := os.Stat(paths.ConfigFile); err == nil {
+		return paths
+	}
+	optDataCfg := filepath.Join(optRoot, "data", "config.json")
+	if _, err := os.Stat(optDataCfg); err == nil {
+		return config.ResolvePathsForAgent(optRoot, agentFlag, goos, euid)
+	}
+	return paths
+}
+
+func resolveWithHomeAndAgent(homeFlag, agentFlag string) config.Paths {
+	trimmedHome := strings.TrimSpace(homeFlag)
+	if trimmedHome != "" {
+		return config.ResolvePathsForAgent(trimmedHome, agentFlag, runtime.GOOS, os.Geteuid())
+	}
+	envHome := strings.TrimSpace(os.Getenv("MEWHUB_HOME"))
+	if envHome != "" {
+		return config.ResolvePathsForAgent(envHome, agentFlag, runtime.GOOS, os.Geteuid())
+	}
+	paths := config.ResolvePathsForAgent("", agentFlag, runtime.GOOS, os.Geteuid())
+	return resolveDefaultCodexFallbackPaths(paths, agentFlag, runtime.GOOS, os.Geteuid(), "/opt/mewhub")
 }
 
 func resolveWithHomeFlag(homeFlag string) config.Paths {
-	if strings.TrimSpace(homeFlag) != "" {
-		_ = os.Setenv("MEWHUB_HOME", homeFlag)
-	}
-	return config.ResolvePaths()
+	return resolveWithHomeAndAgent(homeFlag, globalAgentFlag)
 }
 
 func cmdInstall(args []string) error {
-	fs := flag.NewFlagSet("install", flag.ExitOnError)
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	apply := fs.Bool("apply", false, "Apply configuration, generate secret/TLS, install service, and print connection card")
 	homeFlag := fs.String("home", "", "Installation home directory (MEWHUB_HOME)")
-	port := fs.Int("port", 8443, "HTTPS listen port")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime to install (codex|claude)")
+	port := fs.Int("port", config.DefaultCodexListenPort, "HTTPS listen port (defaults to 8443 for codex, 8445 for claude)")
 	domain := fs.String("domain", "", "Optional public domain name")
 	channel := fs.String("channel", "stable", "WorkPack update channel (stable|beta|nightly)")
 	withDocker := fs.Bool("with-docker", false, "Render docker-compose.work.yml")
@@ -112,13 +240,45 @@ func cmdInstall(args []string) error {
 	nonInteractive := fs.Bool("non-interactive", false, "Non-interactive installation mode")
 	workspaceDir := fs.String("workspace", "", "Default project workspace directory")
 	rotateKey := fs.Bool("rotate-key", false, "Force rotating access secret if already configured")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	_ = nonInteractive
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	portVisited := false
+	agentVisited := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "port":
+			portVisited = true
+		case "agent":
+			agentVisited = true
+		}
+	})
+
+	kind := config.AgentKindCodex
+	explicitAgent := agentVisited || globalAgentFlag != ""
+	if strings.TrimSpace(*agentFlag) != "" {
+		parsed, err := parseAgentKindStrict(*agentFlag)
+		if err != nil {
+			return err
+		}
+		kind = parsed
+	} else if strings.TrimSpace(*homeFlag) != "" || strings.TrimSpace(os.Getenv("MEWHUB_HOME")) != "" {
+		probePaths := resolveWithHomeAndAgent(*homeFlag, "")
+		if existingCfg, err := config.Load(probePaths.ConfigFile); err == nil && !explicitAgent {
+			kind = effectiveAgentKind(existingCfg, "")
+		}
+	}
+
+	if !portVisited {
+		*port = config.DefaultPortForAgentKind(kind)
+	}
+
+	paths := resolveWithHomeAndAgent(*homeFlag, kind)
 	if !*apply {
-		fmt.Printf("Dry-run install plan:\n  HomeDir:  %s\n  DataDir:  %s\n  Port:     %d\n  Domain:   %s\n  Channel:  %s\nRe-run with --apply to execute.\n",
-			paths.HomeDir, paths.DataDir, *port, *domain, *channel)
+		fmt.Printf("Dry-run install plan:\n  Agent:    %s\n  HomeDir:  %s\n  DataDir:  %s\n  Port:     %d\n  Domain:   %s\n  Channel:  %s\nRe-run with --apply to execute.\n",
+			agentDisplayLabel(kind), paths.HomeDir, paths.DataDir, *port, *domain, *channel)
 		return nil
 	}
 
@@ -126,13 +286,25 @@ func cmdInstall(args []string) error {
 		return err
 	}
 
+	isFresh := false
 	cfg, err := config.Load(paths.ConfigFile)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			return err
 		}
+		isFresh = true
 		cfg = config.DefaultConfig()
 	}
+	if isFresh && kind == config.AgentKindClaude {
+		hostname, _ := os.Hostname()
+		hostname = strings.TrimSpace(hostname)
+		if hostname == "" {
+			hostname = "mewhub-node"
+		}
+		cfg.NodeName = hostname + " (Claude Code)"
+	}
+	cfg.AgentKind = kind
+	cfg.DefaultEngine = config.DefaultEngineForAgentKind(kind)
 	if err := config.EnsureNodeKeys(cfg); err != nil {
 		return err
 	}
@@ -216,12 +388,29 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 	if len(cfg.Workspaces) > 0 {
 		wsDir = cfg.Workspaces[0].Path
 	}
+	agentKind := effectiveAgentKind(cfg, "")
+	slug := config.ServiceSlugForInstance(paths.HomeDir, agentKind)
+	unitName := "mewhub-watchdog.service"
+	launchdLabel := "com.mizaawa.mewhubd"
+	containerName := "mewhub-work"
+	if slug != "" {
+		unitName = "mewhub-watchdog-" + slug + ".service"
+		launchdLabel = "com.mizaawa.mewhubd." + slug
+		containerName = "mewhub-work-" + slug
+	}
+	agentLabel := agentDisplayLabel(agentKind)
+	safePort := config.WatchdogSafePortForListenPort(cfg.ListenPort)
+
 	data := map[string]any{
-		"HomeDir":      paths.HomeDir,
-		"DataDir":      paths.DataDir,
-		"Port":         cfg.ListenPort,
-		"ServiceUser":  svcUser,
-		"WorkspaceDir": wsDir,
+		"HomeDir":       paths.HomeDir,
+		"DataDir":       paths.DataDir,
+		"Port":          cfg.ListenPort,
+		"SafePort":      safePort,
+		"ServiceUser":   svcUser,
+		"WorkspaceDir":  wsDir,
+		"AgentLabel":    agentLabel,
+		"LaunchdLabel":  launchdLabel,
+		"ContainerName": containerName,
 	}
 
 	if withDocker {
@@ -243,14 +432,14 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 		}
 		var unitPath string
 		if isRoot {
-			unitPath = "/etc/systemd/system/mewhub-watchdog.service"
+			unitPath = filepath.Join("/etc/systemd/system", unitName)
 		} else {
 			home, _ := os.UserHomeDir()
 			unitDir := filepath.Join(home, ".config", "systemd", "user")
 			if err := os.MkdirAll(unitDir, 0o755); err != nil {
 				return "could not create systemd user dir: " + err.Error()
 			}
-			unitPath = filepath.Join(unitDir, "mewhub-watchdog.service")
+			unitPath = filepath.Join(unitDir, unitName)
 		}
 		if err := os.WriteFile(unitPath, []byte(rendered), 0o644); err != nil {
 			return "could not write systemd unit: " + err.Error()
@@ -261,10 +450,10 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 				if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
 					return fmt.Sprintf("systemd unit written to %s, but systemctl daemon-reload failed (%v: %s)", unitPath, err, strings.TrimSpace(string(out)))
 				}
-				if out, err := exec.Command("systemctl", "enable", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+				if out, err := exec.Command("systemctl", "enable", unitName).CombinedOutput(); err != nil {
 					return fmt.Sprintf("systemd unit written to %s, but systemctl enable failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 				}
-				if out, err := exec.Command("systemctl", "restart", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+				if out, err := exec.Command("systemctl", "restart", unitName).CombinedOutput(); err != nil {
 					return fmt.Sprintf("systemd unit written to %s, but systemctl restart failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 				}
 				return "systemd service active (" + unitPath + ")"
@@ -272,10 +461,10 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 			if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
 				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user daemon-reload failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 			}
-			if out, err := exec.Command("systemctl", "--user", "enable", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+			if out, err := exec.Command("systemctl", "--user", "enable", unitName).CombinedOutput(); err != nil {
 				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user enable failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 			}
-			if out, err := exec.Command("systemctl", "--user", "restart", "mewhub-watchdog.service").CombinedOutput(); err != nil {
+			if out, err := exec.Command("systemctl", "--user", "restart", unitName).CombinedOutput(); err != nil {
 				return fmt.Sprintf("systemd user unit written to %s, but systemctl --user restart failed (%v: %s); start manually with mewhub-watchdog --home %s", unitPath, err, strings.TrimSpace(string(out)), paths.HomeDir)
 			}
 			return "systemd user service active (" + unitPath + ")"
@@ -287,7 +476,7 @@ func installServiceTemplates(paths config.Paths, cfg *config.ServerConfig, withD
 		plistDir := filepath.Join(home, "Library", "LaunchAgents")
 		_ = os.MkdirAll(plistDir, 0o755)
 		_ = os.MkdirAll(filepath.Join(paths.HomeDir, "logs"), 0o755)
-		plistPath := filepath.Join(plistDir, "com.mizaawa.mewhubd.plist")
+		plistPath := filepath.Join(plistDir, launchdLabel+".plist")
 		tmpl := loadTemplateOrFallback(paths, "com.mizaawa.mewhubd.plist.tmpl", defaultLaunchdPlistTmpl)
 		rendered, err := renderTemplate(tmpl, data)
 		if err != nil {
@@ -355,6 +544,12 @@ func printConnectionCard(cfg *config.ServerConfig, tlsRes *tlsutil.Result, plain
 		shortCode = tlsRes.ShortCode
 	}
 
+	agentKind := effectiveAgentKind(cfg, "")
+	engineID := strings.TrimSpace(cfg.DefaultEngine)
+	if engineID == "" {
+		engineID = config.DefaultEngineForAgentKind(agentKind)
+	}
+
 	pairURI, err := auth.BuildPairURI(auth.PairPayload{
 		V:            1,
 		NodeID:       cfg.NodeID,
@@ -367,6 +562,8 @@ func printConnectionCard(cfg *config.ServerConfig, tlsRes *tlsutil.Result, plain
 		CertPinShort: shortCode,
 		E2EEPub:      cfg.NodeX25519Pub,
 		AccessSecret: plainSecret,
+		AgentKind:    agentKind,
+		EngineID:     engineID,
 	})
 	if err != nil {
 		return err
@@ -377,6 +574,7 @@ func printConnectionCard(cfg *config.ServerConfig, tlsRes *tlsutil.Result, plain
 	fmt.Printf("║ %-64s ║\n", fmt.Sprintf("MewHub v%s Remote Work Node — Connection Card", version))
 	fmt.Println("╠" + line + "╣")
 	fmt.Printf("║ Node Name : %-52s ║\n", truncateCard(cfg.NodeName, 52))
+	fmt.Printf("║ Agent     : %-52s ║\n", agentDisplayLabel(agentKind))
 	fmt.Printf("║ Endpoint  : %-52s ║\n", truncateCard(endpointURL, 52))
 	if shortCode != "" {
 		fmt.Printf("║ TLS Pin   : %-52s ║\n", shortCode)
@@ -400,16 +598,47 @@ func printConnectionCard(cfg *config.ServerConfig, tlsRes *tlsutil.Result, plain
 	return nil
 }
 
-func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
-	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	_ = fs.Parse(args)
+func detectCodexCLIVersion(paths config.Paths) string {
+	codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
+	if _, err := os.Stat(codexBin); err != nil {
+		codexBin, _ = exec.LookPath("codex")
+	}
+	if codexBin == "" {
+		return codexVersion
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, codexBin, "--version").CombinedOutput()
+	if err != nil {
+		return codexVersion
+	}
+	if v := strings.TrimSpace(string(out)); v != "" {
+		return v
+	}
+	return codexVersion
+}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*agentFlag) != "" {
+		parsed, err := parseAgentKindStrict(*agentFlag)
+		if err != nil {
+			return err
+		}
+		*agentFlag = parsed
+	}
+
+	paths := resolveWithHomeAndAgent(*homeFlag, *agentFlag)
 	cfg, err := config.Load(paths.ConfigFile)
 	if err != nil {
 		return fmt.Errorf("load config %s: %w", paths.ConfigFile, err)
 	}
+	agentKind := effectiveAgentKind(cfg, *agentFlag)
 
 	scheme := "https"
 	if cfg.BehindProxy {
@@ -430,6 +659,19 @@ func cmdStatus(args []string) error {
 	}
 
 	upd := updater.NewManager(paths.HomeDir, version, codexVersion, cfg.UpdateChannel, "", nil, nil)
+	activeCLIVer := ""
+	claudeVer := ""
+	if agentKind == config.AgentKindClaude {
+		claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		claudeVer = engine.DetectClaudeVersion(ctx, claudeBin)
+		cancel()
+		activeCLIVer = claudeVer
+		upd.SetAgentRuntimeInfo(config.AgentKindClaude, claudeVer, claudeVer)
+	} else {
+		activeCLIVer = detectCodexCLIVersion(paths)
+		upd.SetAgentRuntimeInfo(config.AgentKindCodex, activeCLIVer, "")
+	}
 	pst := upd.Status()
 
 	var devCount, sessCount int
@@ -450,6 +692,11 @@ func cmdStatus(args []string) error {
 
 	fmt.Printf("Node Name     : %s\n", cfg.NodeName)
 	fmt.Printf("Node ID       : %s\n", cfg.NodeID)
+	if activeCLIVer != "" {
+		fmt.Printf("Agent         : %s (%s)\n", agentDisplayLabel(agentKind), activeCLIVer)
+	} else {
+		fmt.Printf("Agent         : %s\n", agentDisplayLabel(agentKind))
+	}
 	fmt.Printf("Daemon        : %s\n", daemonStatus)
 	fmt.Printf("Listen        : %s (behind_proxy=%v)\n", cfg.ListenAddress(), cfg.BehindProxy)
 	fmt.Printf("WorkPack      : %s (channel=%s, state=%s, tentative=%v)\n", pst.CurrentVersion, pst.Channel, pst.State, pst.Tentative)
@@ -461,15 +708,29 @@ func cmdStatus(args []string) error {
 }
 
 func cmdDoctor(args []string) error {
-	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	_ = fs.Parse(args)
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*agentFlag) != "" {
+		parsed, err := parseAgentKindStrict(*agentFlag)
+		if err != nil {
+			return err
+		}
+		*agentFlag = parsed
+	}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, *agentFlag)
+	cfg, cfgErr := config.Load(paths.ConfigFile)
+	agentKind := effectiveAgentKind(cfg, *agentFlag)
+
 	fmt.Println("MewHub Work Mode Doctor")
 	fmt.Println(strings.Repeat("-", 56))
 	fmt.Printf("OS / Arch     : %s/%s\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("MEWHUB_HOME   : %s\n", paths.HomeDir)
+	fmt.Printf("Agent         : %s\n", agentDisplayLabel(agentKind))
 
 	// 1. Git
 	if out, err := exec.Command("git", "--version").CombinedOutput(); err == nil {
@@ -478,30 +739,51 @@ func cmdDoctor(args []string) error {
 		fmt.Printf("[WARN] git      : not found (%v)\n", err)
 	}
 
-	// 2. Codex CLI
-	codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
-	if _, err := os.Stat(codexBin); err != nil {
-		codexBin, _ = exec.LookPath("codex")
-	}
-	if codexBin != "" {
-		realCodex := codexBin
-		if eval, err := filepath.EvalSymlinks(codexBin); err == nil && eval != "" {
-			realCodex = eval
-		}
-		out, err := exec.Command(realCodex, "--version").CombinedOutput()
-		if err == nil {
-			fmt.Printf("[OK]   codex    : %s (%s)\n", codexBin, strings.TrimSpace(string(out)))
+	// 2. Active Agent CLI
+	if agentKind == config.AgentKindClaude {
+		if nodeOut, err := exec.Command("node", "--version").CombinedOutput(); err == nil {
+			fmt.Printf("[OK]   node     : %s\n", strings.TrimSpace(string(nodeOut)))
 		} else {
-			fmt.Printf("[WARN] codex    : found at %s but --version failed (%v)\n", codexBin, err)
+			fmt.Printf("[WARN] node     : not found (%v) — Claude Code CLI requires Node.js 18+\n", err)
 		}
-		hostPath := filepath.Join(filepath.Dir(realCodex), "codex-code-mode-host")
-		if info, err := os.Stat(hostPath); err == nil && !info.IsDir() {
-			fmt.Printf("[OK]   codex-host: %s\n", hostPath)
+		claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
+		if claudeBin != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ver := engine.DetectClaudeVersion(ctx, claudeBin)
+			cancel()
+			if ver != "" {
+				fmt.Printf("[OK]   claude   : %s (%s)\n", claudeBin, ver)
+			} else {
+				fmt.Printf("[WARN] claude   : found at %s but --version returned empty output\n", claudeBin)
+			}
 		} else {
-			fmt.Printf("[WARN] codex-host: missing codex-code-mode-host next to %s (tool execution requires it; run mewhubctl update)\n", realCodex)
+			fmt.Println("[WARN] claude   : not found in $MEWHUB_HOME/current/bin/claude, $MEWHUB_HOME/bin/claude, or PATH")
 		}
 	} else {
-		fmt.Println("[WARN] codex    : not found in $MEWHUB_HOME/current/bin/codex or PATH")
+		codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
+		if _, err := os.Stat(codexBin); err != nil {
+			codexBin, _ = exec.LookPath("codex")
+		}
+		if codexBin != "" {
+			realCodex := codexBin
+			if eval, err := filepath.EvalSymlinks(codexBin); err == nil && eval != "" {
+				realCodex = eval
+			}
+			out, err := exec.Command(realCodex, "--version").CombinedOutput()
+			if err == nil {
+				fmt.Printf("[OK]   codex    : %s (%s)\n", codexBin, strings.TrimSpace(string(out)))
+			} else {
+				fmt.Printf("[WARN] codex    : found at %s but --version failed (%v)\n", codexBin, err)
+			}
+			hostPath := filepath.Join(filepath.Dir(realCodex), "codex-code-mode-host")
+			if info, err := os.Stat(hostPath); err == nil && !info.IsDir() {
+				fmt.Printf("[OK]   codex-host: %s\n", hostPath)
+			} else {
+				fmt.Printf("[WARN] codex-host: missing codex-code-mode-host next to %s (tool execution requires it; run mewhubctl update)\n", realCodex)
+			}
+		} else {
+			fmt.Println("[WARN] codex    : not found in $MEWHUB_HOME/current/bin/codex or PATH")
+		}
 	}
 
 	// 3. Sandbox / bwrap / Ubuntu 24.04 AppArmor
@@ -543,7 +825,7 @@ func cmdDoctor(args []string) error {
 	}
 
 	// 6. Config & TLS
-	if cfg, err := config.Load(paths.ConfigFile); err == nil {
+	if cfgErr == nil {
 		fmt.Printf("[OK]   config   : %s (node_id=%s)\n", paths.ConfigFile, cfg.NodeID)
 		if tlsRes, err := tlsutil.Prepare(tlsutil.Options{
 			CertsDir:       paths.CertsDir,
@@ -556,19 +838,33 @@ func cmdDoctor(args []string) error {
 			fmt.Printf("[OK]   tls      : SPKI %s (self_signed=%v)\n", tlsRes.ShortCode, tlsRes.SelfSigned)
 		}
 	} else {
-		fmt.Printf("[WARN] config   : %v (run 'mewhubctl install --apply')\n", err)
+		fmt.Printf("[WARN] config   : %v (run 'mewhubctl install --apply')\n", cfgErr)
 	}
 
 	return nil
 }
 
-func cmdPair(args []string) error {
-	fs := flag.NewFlagSet("pair", flag.ExitOnError)
-	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	rotate := fs.Bool("rotate", false, "Rotate access secret and embed the new secret in the pairing QR")
-	_ = fs.Parse(args)
+func normalizeOptionalAgentFlag(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	return parseAgentKindStrict(raw)
+}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+func cmdPair(args []string) error {
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
+	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	rotate := fs.Bool("rotate", false, "Rotate access secret and embed the new secret in the pairing QR")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
+
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	cfg, err := config.Load(paths.ConfigFile)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -600,14 +896,21 @@ func cmdPair(args []string) error {
 
 func cmdKey(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mewhubctl key show|rotate [--home DIR]")
+		return fmt.Errorf("usage: mewhubctl key show|rotate [--agent codex|claude] [--home DIR]")
 	}
 	action := args[0]
-	fs := flag.NewFlagSet("key", flag.ExitOnError)
+	fs := flag.NewFlagSet("key", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	_ = fs.Parse(args[1:])
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	cfg, err := config.Load(paths.ConfigFile)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -646,14 +949,21 @@ func cmdKey(args []string) error {
 
 func cmdDevices(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mewhubctl devices list|revoke <device_id> [--home DIR]")
+		return fmt.Errorf("usage: mewhubctl devices list|revoke <device_id> [--agent codex|claude] [--home DIR]")
 	}
 	action := args[0]
-	fs := flag.NewFlagSet("devices", flag.ExitOnError)
+	fs := flag.NewFlagSet("devices", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	_ = fs.Parse(args[1:])
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	cfg, err := config.Load(paths.ConfigFile)
 	if err != nil {
 		cfg = config.DefaultConfig()
@@ -708,13 +1018,20 @@ func cmdDevices(args []string) error {
 }
 
 func cmdUpgrade(args []string) error {
-	fs := flag.NewFlagSet("upgrade", flag.ExitOnError)
+	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
 	mirror := fs.String("mirror", "", "Optional GitHub mirror prefix URL")
 	channel := fs.String("channel", "", "Override update channel")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	cfg, _ := config.Load(paths.ConfigFile)
 	ch := *channel
 	if ch == "" && cfg != nil {
@@ -728,8 +1045,13 @@ func cmdUpgrade(args []string) error {
 		mir = cfg.MirrorPrefix
 	}
 	pubKey := ""
+	listenPort := 0
 	if cfg != nil {
 		pubKey = cfg.PinnedUpdatePubKey
+		listenPort = cfg.ListenPort
+	}
+	if listenPort <= 0 {
+		listenPort = config.DefaultPortForAgentKind(effectiveAgentKind(cfg, agent))
 	}
 
 	upd := updater.NewManager(paths.HomeDir, version, codexVersion, ch, pubKey, func(ev updater.ProgressEvent) {
@@ -746,17 +1068,18 @@ func cmdUpgrade(args []string) error {
 	if err := upd.ApplyFromManifest(ctx, *manifest, "", mir); err != nil {
 		return fmt.Errorf("apply upgrade: %w", err)
 	}
-	if err := notifyWatchdogRestart(); err == nil {
-		fmt.Printf("Switched to %s in TENTATIVE mode and signaled mewhub-watchdog to restart.\n", manifest.PackVersion)
+	if err := notifyWatchdogRestart(listenPort); err == nil {
+		fmt.Printf("Switched to %s in TENTATIVE mode and signaled mewhub-watchdog (port %d) to restart.\n", manifest.PackVersion, config.WatchdogSafePortForListenPort(listenPort))
 	} else {
 		fmt.Printf("Switched to %s in TENTATIVE mode. Restart mewhub-watchdog/mewhubd to activate (watchdog notify: %v).\n", manifest.PackVersion, err)
 	}
 	return nil
 }
 
-func notifyWatchdogRestart() error {
+func notifyWatchdogRestart(listenPort int) error {
+	safePort := config.WatchdogSafePortForListenPort(listenPort)
 	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Post("http://127.0.0.1:8444/restart", "application/json", nil)
+	resp, err := client.Post(fmt.Sprintf("http://127.0.0.1:%d/restart", safePort), "application/json", nil)
 	if err != nil {
 		return err
 	}
@@ -768,11 +1091,18 @@ func notifyWatchdogRestart() error {
 }
 
 func cmdRollback(args []string) error {
-	fs := flag.NewFlagSet("rollback", flag.ExitOnError)
+	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	_ = fs.Parse(args)
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
 
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	upd := updater.NewManager(paths.HomeDir, version, codexVersion, "stable", "", nil, nil)
 	restored, err := upd.Rollback()
 	if err != nil {
@@ -783,17 +1113,24 @@ func cmdRollback(args []string) error {
 }
 
 func cmdAttach(args []string) error {
-	fs := flag.NewFlagSet("attach", flag.ExitOnError)
+	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	execCodex := fs.Bool("exec", false, "Directly launch codex resume <thread_id> in the session workspace")
-	_ = fs.Parse(args)
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	execAgent := fs.Bool("exec", false, "Directly launch agent CLI resume (<codex resume> or <claude --resume>) in the session workspace")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	agent, err := normalizeOptionalAgentFlag(*agentFlag)
+	if err != nil {
+		return err
+	}
 
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return fmt.Errorf("usage: mewhubctl attach <session_id> [--home DIR] [--exec]")
+		return fmt.Errorf("usage: mewhubctl attach <session_id> [--agent codex|claude] [--home DIR] [--exec]")
 	}
 	sid := rest[0]
-	paths := resolveWithHomeFlag(*homeFlag)
+	paths := resolveWithHomeAndAgent(*homeFlag, agent)
 	cfg, _ := config.Load(paths.ConfigFile)
 	nodeID := ""
 	if cfg != nil {
@@ -826,12 +1163,26 @@ func cmdAttach(args []string) error {
 		}
 	}
 
-	if *execCodex && sess.ThreadID != "" {
-		codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
-		if _, err := os.Stat(codexBin); err != nil {
-			codexBin = "codex"
+	if sess.EngineID == engine.EngineClaudeCode && sess.ThreadID != "" && !*execAgent {
+		fmt.Printf("\nClaude Code session: run 'mewhubctl --agent claude attach %s --exec' or 'claude --resume %s' to attach interactively.\n", sess.SessionID, sess.ThreadID)
+		return nil
+	}
+
+	if *execAgent && sess.ThreadID != "" {
+		var cmd *exec.Cmd
+		if sess.EngineID == engine.EngineClaudeCode {
+			claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
+			if claudeBin == "" {
+				claudeBin = "claude"
+			}
+			cmd = exec.Command(claudeBin, "--resume", sess.ThreadID)
+		} else {
+			codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
+			if _, err := os.Stat(codexBin); err != nil {
+				codexBin = "codex"
+			}
+			cmd = exec.Command(codexBin, "resume", sess.ThreadID)
 		}
-		cmd := exec.Command(codexBin, "resume", sess.ThreadID)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -934,7 +1285,7 @@ func truncateCard(s string, maxLen int) string {
 }
 
 const defaultSystemdWatchdogTmpl = `[Unit]
-Description=MewHub Work Mode Safe-Mode Watchdog (mewhub-watchdog)
+Description=MewHub Work Mode Safe-Mode Watchdog - {{.AgentLabel}} (mewhub-watchdog)
 After=network-online.target
 Wants=network-online.target
 
@@ -944,7 +1295,7 @@ User={{.ServiceUser}}
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
 Environment="PATH=/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
+ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}} --safe-addr 127.0.0.1:{{.SafePort}}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -955,7 +1306,7 @@ WantedBy=multi-user.target
 `
 
 const defaultSystemdUserWatchdogTmpl = `[Unit]
-Description=MewHub Work Mode Safe-Mode Watchdog (mewhub-watchdog)
+Description=MewHub Work Mode Safe-Mode Watchdog - {{.AgentLabel}} (mewhub-watchdog)
 After=network-online.target
 Wants=network-online.target
 
@@ -964,7 +1315,7 @@ Type=simple
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
 Environment="PATH=%h/.local/opt/go/bin:%h/.local/opt/node/bin:%h/.local/bin:/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
+ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}} --safe-addr 127.0.0.1:{{.SafePort}}
 Restart=always
 RestartSec=2
 
@@ -976,13 +1327,20 @@ const defaultLaunchdPlistTmpl = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.mizaawa.mewhubd</string>
+  <key>Label</key><string>{{.LaunchdLabel}}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{{.HomeDir}}/current/bin/mewhub-watchdog</string>
     <string>--home</string>
     <string>{{.HomeDir}}</string>
+    <string>--safe-addr</string>
+    <string>127.0.0.1:{{.SafePort}}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MEWHUB_HOME</key><string>{{.HomeDir}}</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/go/bin:/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict>
@@ -990,7 +1348,8 @@ const defaultLaunchdPlistTmpl = `<?xml version="1.0" encoding="UTF-8"?>
 `
 
 const defaultDockerComposeTmpl = `services:
-  mewhub-work:
+  {{.ContainerName}}:
+    container_name: {{.ContainerName}}
     image: debian:bookworm-slim
     restart: unless-stopped
     ports:
@@ -998,5 +1357,5 @@ const defaultDockerComposeTmpl = `services:
     volumes:
       - "{{.HomeDir}}:/opt/mewhub"
       - "{{.WorkspaceDir}}:/workspace"
-    command: ["/opt/mewhub/current/bin/mewhub-watchdog", "--home", "/opt/mewhub"]
+    command: ["/opt/mewhub/current/bin/mewhub-watchdog", "--home", "/opt/mewhub", "--safe-addr", "127.0.0.1:{{.SafePort}}"]
 `

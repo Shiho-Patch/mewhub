@@ -3,8 +3,10 @@ import 'dart:convert';
 
 import 'package:dartssh2/dartssh2.dart';
 
+import '../core/i18n.dart';
 import '../core/util.dart';
 import 'work_install_script.dart';
+import 'work_models.dart';
 
 /// Authentication mechanism used when connecting to a remote server over SSH2.
 enum WorkSshAuthMode { password, privateKey }
@@ -33,14 +35,17 @@ class WorkSshDeployConfig {
     this.password = '',
     this.privateKeyPem = '',
     this.passphrase = '',
-    this.listenPort = 8443,
+    this.agent = WorkDeployAgent.codex,
+    int? listenPort,
     this.domain = '',
     this.mirrorPrefix = '',
     this.withDocker = false,
     this.withDevTools = false,
     this.channel = 'stable',
     this.nodeName = '',
-  });
+  }) : listenPort = (listenPort != null && listenPort > 0)
+           ? listenPort
+           : (agent == WorkDeployAgent.claude ? 8445 : 8443);
 
   final String host;
   final int sshPort;
@@ -49,6 +54,7 @@ class WorkSshDeployConfig {
   final String password;
   final String privateKeyPem;
   final String passphrase;
+  final WorkDeployAgent agent;
   final int listenPort;
   final String domain;
   final String mirrorPrefix;
@@ -56,6 +62,8 @@ class WorkSshDeployConfig {
   final bool withDevTools;
   final String channel;
   final String nodeName;
+
+  int get effectiveListenPort => listenPort > 0 ? listenPort : agent.defaultPort;
 }
 
 /// Streaming progress snapshot emitted by [WorkSshDeployer.deploy].
@@ -269,6 +277,16 @@ class WorkSshDeployer {
       error: error,
     );
 
+    final effectiveUser = config.username.trim().isEmpty ? 'root' : config.username.trim();
+    if (effectiveUser != 'root') {
+      appendLine(
+        t(
+          '[mewhub-ssh] 提示：当前以非 root 用户 "$effectiveUser" 连接；可能需要免密 sudo（NOPASSWD）或改用 root 登录。',
+          '[mewhub-ssh] Warning: connecting as non-root user "$effectiveUser"; passwordless sudo (NOPASSWD) or root login may be required.',
+        ),
+      );
+    }
+
     yield snapshot();
 
     final adapter = _adapterFactory();
@@ -358,9 +376,15 @@ class WorkSshDeployer {
       }
 
       if (exitCode != 0) {
-        final msg = 'Installer exited with code $exitCode';
+        final msg = formatActionableError(
+          'Installer exited with code $exitCode',
+          exitCode: exitCode,
+          recentLogs: logLines,
+          username: effectiveUser,
+          sshPort: config.sshPort,
+        );
         stage = WorkSshDeployStage.failed;
-        statusText = msg;
+        statusText = 'Installer exited with code $exitCode';
         yield snapshot(error: msg);
         return;
       }
@@ -368,13 +392,10 @@ class WorkSshDeployer {
       if (extractedPairUri == null) {
         stage = WorkSshDeployStage.extractingPairing;
         progress = 0.88;
-        statusText = 'Fetching pairing URI via mewhubctl pair...';
+        statusText = 'Fetching pairing URI for ${config.agent.displayName}...';
         yield snapshot();
 
-        final pairCmd =
-            'command -v mewhubctl >/dev/null 2>&1 && mewhubctl pair || '
-            '([ -x /opt/mewhub/current/bin/mewhubctl ] && /opt/mewhub/current/bin/mewhubctl pair) || '
-            '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" pair)';
+        final pairCmd = buildPairCommand(agent: config.agent);
         final pairOutput = await _executeAndCollect(adapter, config, pairCmd);
         for (final line in const LineSplitter().convert(pairOutput)) {
           appendLine(line);
@@ -409,7 +430,7 @@ class WorkSshDeployer {
         yield snapshot();
         return;
       }
-      final errText = e.toString();
+      final errText = formatActionableError(e, recentLogs: logLines, username: effectiveUser, sshPort: config.sshPort);
       stage = WorkSshDeployStage.failed;
       statusText = 'Deployment failed';
       yield snapshot(error: errText);
@@ -430,13 +451,82 @@ class WorkSshDeployer {
     }
   }
 
+  /// Queries remote daemon status for the specified [agent] instance.
+  Future<String> fetchStatus(WorkSshDeployConfig config, {WorkDeployAgent? agent}) =>
+      runQuickCommand(config, buildStatusCommand(agent: agent ?? config.agent));
+
+  /// Runs remote environment diagnostics (`mewhubctl doctor`) for [agent].
+  Future<String> runDoctor(WorkSshDeployConfig config, {WorkDeployAgent? agent}) =>
+      runQuickCommand(config, buildDoctorCommand(agent: agent ?? config.agent));
+
+  /// Tails remote systemd journal logs for [agent]'s watchdog unit.
+  Future<String> fetchLogs(WorkSshDeployConfig config, {WorkDeployAgent? agent, int lines = 80}) =>
+      runQuickCommand(config, buildLogsCommand(agent: agent ?? config.agent, lines: lines));
+
+  /// Restarts the remote systemd service for [agent].
+  Future<String> restartService(WorkSshDeployConfig config, {WorkDeployAgent? agent}) =>
+      runQuickCommand(config, buildRestartCommand(agent: agent ?? config.agent));
+
+  /// Builds a pairing URI lookup command isolated to [agent] so deploying
+  /// Claude Code (`:8445`) never reads Codex CLI (`:8443`)'s pairing card.
+  static String buildPairCommand({WorkDeployAgent agent = WorkDeployAgent.codex}) {
+    final flag = agent.wire;
+    final home = agent.defaultHomeRoot;
+    if (agent == WorkDeployAgent.claude) {
+      return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag pair) || '
+          '(command -v mewhubctl-claude >/dev/null 2>&1 && mewhubctl-claude pair) || '
+          '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag pair) || '
+          '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag pair)';
+    }
+    return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag pair) || '
+        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag pair) || '
+        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl pair) || '
+        '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag pair)';
+  }
+
+  /// Builds an agent-scoped `mewhubctl <subcommand>` command with home-root fallback.
+  static String _buildCtlCommand(String subcommand, {WorkDeployAgent agent = WorkDeployAgent.codex}) {
+    final flag = agent.wire;
+    final home = agent.defaultHomeRoot;
+    if (agent == WorkDeployAgent.claude) {
+      return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag $subcommand) || '
+          '(command -v mewhubctl-claude >/dev/null 2>&1 && mewhubctl-claude $subcommand) || '
+          '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag $subcommand) || '
+          '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag $subcommand)';
+    }
+    return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag $subcommand) || '
+        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag $subcommand) || '
+        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl $subcommand) || '
+        '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag $subcommand)';
+  }
+
+  /// Builds a remote `status` command targeting [agent].
+  static String buildStatusCommand({WorkDeployAgent agent = WorkDeployAgent.codex}) =>
+      _buildCtlCommand('status', agent: agent);
+
+  /// Builds a remote `doctor` command targeting [agent].
+  static String buildDoctorCommand({WorkDeployAgent agent = WorkDeployAgent.codex}) =>
+      _buildCtlCommand('doctor', agent: agent);
+
+  /// Builds a `journalctl` log tail command targeting [agent]'s systemd unit.
+  static String buildLogsCommand({WorkDeployAgent agent = WorkDeployAgent.codex, int lines = 80}) {
+    final safeLines = lines.clamp(10, 1000);
+    return 'journalctl -u ${agent.systemdUnit} -n $safeLines --no-pager';
+  }
+
+  /// Builds a `systemctl restart` command targeting [agent]'s systemd unit.
+  static String buildRestartCommand({WorkDeployAgent agent = WorkDeployAgent.codex}) =>
+      'systemctl restart ${agent.systemdUnit}';
+
   /// Builds the remote shell installer command, adding a mirror download fallback
   /// when no explicit [WorkSshDeployConfig.mirrorPrefix] was configured.
   static String buildDeployCommand(WorkSshDeployConfig config) {
     final rawMirror = config.mirrorPrefix.trim();
     final normalizedMirror = rawMirror.isEmpty ? '' : (rawMirror.endsWith('/') ? rawMirror : '$rawMirror/');
+    final port = config.effectiveListenPort;
     final args = <String>[
-      '--port ${config.listenPort > 0 ? config.listenPort : 8443}',
+      '--agent ${config.agent.wire}',
+      '--port $port',
       if (config.domain.trim().isNotEmpty) '--domain ${_shellQuote(config.domain.trim())}',
       if (normalizedMirror.isNotEmpty) '--mirror ${_shellQuote(normalizedMirror)}',
       if (config.channel.trim().isNotEmpty && config.channel.trim().toLowerCase() != 'stable')
@@ -540,6 +630,101 @@ class WorkSshDeployer {
       }
     }
     return (stage: currentStage, progress: currentProgress, statusText: truncate(line, 96));
+  }
+
+  /// Maps raw SSH or installer failures (plus recent log lines) to crisp,
+  /// actionable localized guidance while preserving the original error detail.
+  static String formatActionableError(
+    Object error, {
+    int? exitCode,
+    List<String> recentLogs = const [],
+    String username = 'root',
+    int sshPort = 22,
+  }) {
+    final raw = error.toString().trim();
+    final tail = recentLogs.length > 40 ? recentLogs.sublist(recentLogs.length - 40) : recentLogs;
+    final combined = <String>[raw, ...tail].join('\n').toLowerCase();
+    final effectiveUser = username.trim().isEmpty ? 'root' : username.trim();
+    final isNonRoot = effectiveUser != 'root';
+
+    String? hint;
+    if (combined.contains('authentication failed') ||
+        combined.contains('auth fail') ||
+        combined.contains('all authentication methods failed') ||
+        combined.contains('sshauth') ||
+        combined.contains('permission denied (publickey') ||
+        combined.contains('permission denied (password') ||
+        combined.contains('bad password') ||
+        combined.contains('invalid passphrase') ||
+        combined.contains('incorrect passphrase') ||
+        combined.contains('sshkeypair') ||
+        combined.contains('private key pem')) {
+      hint = t(
+        'SSH 认证失败：请检查用户名、密码或私钥（及私钥口令）是否正确，并确认服务器允许该认证方式。',
+        'SSH authentication failed: check the username, password, or private key (and passphrase), and confirm the server allows that auth method.',
+      );
+    } else if (combined.contains('connection refused') ||
+        combined.contains('econnrefused') ||
+        combined.contains('failed host lookup') ||
+        combined.contains('no route to host') ||
+        combined.contains('network is unreachable') ||
+        combined.contains('ehostunreach') ||
+        combined.contains('enetunreach') ||
+        (combined.contains('socketexception') && (combined.contains('timed out') || combined.contains('timeout'))) ||
+        combined.contains('timeoutexception') ||
+        (exitCode == null && (combined.contains('timed out') || combined.contains('connection reset')))) {
+      hint = t(
+        '无法连接到 SSH 端口 ($sshPort)：请检查服务器地址、端口、防火墙/安全组规则及 sshd 服务状态。',
+        'Unable to reach SSH port ($sshPort): check the host address, SSH port, firewall/security group rules, and sshd status.',
+      );
+    } else if ((combined.contains('npm') ||
+            combined.contains('registry.npmjs') ||
+            combined.contains('@openai/codex') ||
+            combined.contains('@anthropic-ai/claude-code')) &&
+        (combined.contains('etimedout') ||
+            combined.contains('timed out') ||
+            combined.contains('timeout') ||
+            combined.contains('econnreset') ||
+            combined.contains('enotfound') ||
+            combined.contains('eai_again') ||
+            combined.contains('network') ||
+            combined.contains('fetch failed') ||
+            combined.contains('err! code'))) {
+      hint = t(
+        'npm 安装超时或网络异常：请尝试配置加速镜像前缀、重试安装，或改用离线安装包部署。',
+        'npm install timed out or hit a network error: try setting a mirror prefix, retrying, or deploying with an offline bundle.',
+      );
+    } else if (combined.contains('sudo:') ||
+        combined.contains('a password is required') ||
+        combined.contains('a terminal is required') ||
+        combined.contains('not in the sudoers') ||
+        combined.contains('no askpass program') ||
+        combined.contains('must be run as root') ||
+        (isNonRoot && (combined.contains('permission denied') || combined.contains('operation not permitted')))) {
+      hint = t(
+        '非 root 用户 "$effectiveUser" 权限不足：非交互 SSH 需要免密 sudo（NOPASSWD），请配置后重试或改用 root 登录。',
+        'Insufficient privileges for non-root user "$effectiveUser": non-interactive SSH requires passwordless sudo (NOPASSWD). Configure NOPASSWD sudo or use root.',
+      );
+    } else if (combined.contains('curl:') ||
+        combined.contains('failed to download') ||
+        combined.contains('could not resolve host') ||
+        combined.contains('connection timed out')) {
+      hint = t(
+        '下载安装脚本或资源失败：请检查服务器出站网络，或填写镜像前缀 / 改用离线安装包。',
+        'Failed to download installer or bundle: check outbound network access, set a mirror prefix, or use an offline bundle.',
+      );
+    } else if (exitCode != null && isNonRoot) {
+      hint = t(
+        '提示：当前以非 root 用户 "$effectiveUser" 运行，请确认已配置免密 sudo（NOPASSWD）或改用 root 重试。',
+        'Hint: running as non-root user "$effectiveUser". Ensure passwordless sudo (NOPASSWD) is configured or retry as root.',
+      );
+    }
+
+    final base = raw.isNotEmpty
+        ? raw
+        : (exitCode != null ? 'Installer exited with code $exitCode' : 'Deployment failed');
+    if (hint == null) return base;
+    return '$base\n$hint';
   }
 
   static String _shellQuote(String value) {

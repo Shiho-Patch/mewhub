@@ -170,31 +170,31 @@ class WorkCodingEngine {
 
   static const WorkCodingEngine codex = WorkCodingEngine(
     id: 'codex-appserver',
-    shortName: 'Codex',
+    shortName: 'Codex CLI',
     displayName: 'Codex CLI',
     available: true,
     comingSoon: false,
-    descZh: '内置 OpenAI Codex 编程智能体',
-    descEn: 'Built-in OpenAI Codex coding agent',
+    descZh: '内置 OpenAI Codex CLI 编程智能体',
+    descEn: 'Built-in OpenAI Codex CLI coding agent',
   );
 
   static const WorkCodingEngine claudeCode = WorkCodingEngine(
     id: 'claude-code',
     shortName: 'Claude Code',
     displayName: 'Claude Code',
-    available: false,
-    comingSoon: true,
-    descZh: '预留内置 Anthropic Claude Code 入口',
-    descEn: 'Reserved slot for Anthropic Claude Code',
+    available: true,
+    comingSoon: false,
+    descZh: '内置 Anthropic Claude Code 编程智能体',
+    descEn: 'Built-in Anthropic Claude Code coding agent',
   );
 
   static WorkCodingEngine resolve(String? engineId) {
     final trimmed = engineId?.trim() ?? '';
     final lower = trimmed.toLowerCase();
-    if (lower.isEmpty || lower == 'codex-appserver' || lower == 'codex-exec') {
+    if (lower.isEmpty || lower == 'codex' || lower == 'codex-appserver' || lower == 'codex-exec') {
       return codex;
     }
-    if (lower == 'claude-code') {
+    if (lower == 'claude-code' || lower == 'claude' || lower == 'claude_code') {
       return claudeCode;
     }
     return WorkCodingEngine(
@@ -211,6 +211,77 @@ class WorkCodingEngine {
 
 /// Ordered registry of built-in coding engines.
 const List<WorkCodingEngine> kWorkBuiltInCodingEngines = [WorkCodingEngine.codex, WorkCodingEngine.claudeCode];
+
+/// Remote daemon deployment profile selecting Codex CLI (`:8443`) vs Claude Code (`:8445`).
+enum WorkDeployAgent {
+  codex(
+    wire: 'codex',
+    engineId: 'codex-appserver',
+    defaultPort: 8443,
+    safePort: 8444,
+    defaultHomeRoot: '/opt/mewhub',
+    systemdUnit: 'mewhub-watchdog.service',
+    launchdLabel: 'com.mizaawa.mewhubd',
+    displayName: 'Codex CLI',
+  ),
+  claude(
+    wire: 'claude',
+    engineId: 'claude-code',
+    defaultPort: 8445,
+    safePort: 8446,
+    defaultHomeRoot: '/opt/mewhub-claude',
+    systemdUnit: 'mewhub-watchdog-claude.service',
+    launchdLabel: 'com.mizaawa.mewhubd.claude',
+    displayName: 'Claude Code',
+  );
+
+  const WorkDeployAgent({
+    required this.wire,
+    required this.engineId,
+    required this.defaultPort,
+    required this.safePort,
+    required this.defaultHomeRoot,
+    required this.systemdUnit,
+    required this.launchdLabel,
+    required this.displayName,
+  });
+
+  final String wire;
+  final String engineId;
+  final int defaultPort;
+  final int safePort;
+  final String defaultHomeRoot;
+  final String systemdUnit;
+  final String launchdLabel;
+  final String displayName;
+
+  static WorkDeployAgent fromWire(Object? raw, [WorkDeployAgent fallback = WorkDeployAgent.codex]) {
+    final s = asStr(raw).trim().toLowerCase();
+    return switch (s) {
+      'claude' || 'claude-code' || 'claude_code' || 'claudecode' => WorkDeployAgent.claude,
+      'codex' || 'codex-appserver' || 'codex_appserver' || 'codex-exec' => WorkDeployAgent.codex,
+      _ => fallback,
+    };
+  }
+
+  static WorkDeployAgent fromEngineId(String? engineId) {
+    final s = engineId?.trim().toLowerCase() ?? '';
+    if (s == 'claude-code' || s == 'claude' || s == 'claude_code' || s.contains('claude')) {
+      return WorkDeployAgent.claude;
+    }
+    return WorkDeployAgent.codex;
+  }
+
+  static WorkDeployAgent fromPort(int port, [WorkDeployAgent fallback = WorkDeployAgent.codex]) {
+    if (port == WorkDeployAgent.claude.defaultPort || port == WorkDeployAgent.claude.safePort) {
+      return WorkDeployAgent.claude;
+    }
+    if (port == WorkDeployAgent.codex.defaultPort || port == WorkDeployAgent.codex.safePort) {
+      return WorkDeployAgent.codex;
+    }
+    return fallback;
+  }
+}
 
 /// User decision responding to a remote approval request.
 enum WorkApprovalDecision {
@@ -425,6 +496,9 @@ class WorkNode {
     this.defaultReasoningEffort = WorkReasoningEffort.high,
     this.defaultExecutionTier = WorkExecutionTier.standard,
     this.defaultEngineId = 'codex-appserver',
+    this.agentKind = '',
+    this.claudeVersion = '',
+    this.agentCliVersion = '',
     this.budgetTurnUsd = 0.0,
     this.budgetDailyUsd = 0.0,
     this.webhookOverride,
@@ -456,6 +530,9 @@ class WorkNode {
   final WorkReasoningEffort defaultReasoningEffort;
   final WorkExecutionTier defaultExecutionTier;
   final String defaultEngineId;
+  final String agentKind;
+  final String claudeVersion;
+  final String agentCliVersion;
   final double budgetTurnUsd;
   final double budgetDailyUsd;
   final WorkWebhookConfig? webhookOverride;
@@ -466,11 +543,53 @@ class WorkNode {
   /// Optional local proxy ID from `AppSettings.proxies`, `'direct'` to force direct, or `''` for auto.
   final String clientProxyId;
 
+  /// Effective daemon deployment agent profile (`codex` vs `claude`).
+  WorkDeployAgent get deployAgent {
+    if (agentKind.trim().isNotEmpty) {
+      return WorkDeployAgent.fromWire(agentKind);
+    }
+    final engine = defaultEngineId.trim().toLowerCase();
+    if (engine == 'claude-code' || engine == 'claude' || engine == 'claude_code') {
+      return WorkDeployAgent.claude;
+    }
+    if (port == WorkDeployAgent.claude.defaultPort || port == WorkDeployAgent.claude.safePort) {
+      return WorkDeployAgent.claude;
+    }
+    return WorkDeployAgent.codex;
+  }
+
+  /// Resolved coding engine descriptor for this node.
+  WorkCodingEngine get codingEngine {
+    final trimmed = defaultEngineId.trim();
+    if (trimmed.isNotEmpty && trimmed.toLowerCase() != 'codex-appserver') {
+      return WorkCodingEngine.resolve(trimmed);
+    }
+    return WorkCodingEngine.resolve(deployAgent.engineId);
+  }
+
+  /// Active agent CLI version string (`claudeVersion` for Claude Code, `codexVersion` for Codex CLI).
+  String get activeAgentCliVersion {
+    final explicit = agentCliVersion.trim();
+    if (explicit.isNotEmpty) return explicit;
+    return deployAgent == WorkDeployAgent.claude ? claudeVersion.trim() : codexVersion.trim();
+  }
+
+  /// Compact `host:port` label used to distinguish co-located nodes on the same IP.
+  String get endpointLabel {
+    final cleanHost = address.trim();
+    if (cleanHost.isEmpty) return ':$port';
+    if (cleanHost.contains(':') && !cleanHost.startsWith('[')) {
+      return '[$cleanHost]:$port';
+    }
+    return '$cleanHost:$port';
+  }
+
   bool get hasPackUpdate {
     final avail = availablePackVersion?.trim() ?? '';
     if (avail.isEmpty) return false;
     final current = packVersion.trim();
     if (current.isEmpty) return true;
+    if (_parseWorkSemver(avail) == null || _parseWorkSemver(current) == null) return false;
     return compareWorkSemver(avail, current) > 0;
   }
 
@@ -506,6 +625,9 @@ class WorkNode {
     WorkReasoningEffort? defaultReasoningEffort,
     WorkExecutionTier? defaultExecutionTier,
     String? defaultEngineId,
+    String? agentKind,
+    String? claudeVersion,
+    String? agentCliVersion,
     double? budgetTurnUsd,
     double? budgetDailyUsd,
     Object? webhookOverride = _keep,
@@ -536,6 +658,9 @@ class WorkNode {
     defaultReasoningEffort: defaultReasoningEffort ?? this.defaultReasoningEffort,
     defaultExecutionTier: defaultExecutionTier ?? this.defaultExecutionTier,
     defaultEngineId: defaultEngineId ?? this.defaultEngineId,
+    agentKind: agentKind ?? this.agentKind,
+    claudeVersion: claudeVersion ?? this.claudeVersion,
+    agentCliVersion: agentCliVersion ?? this.agentCliVersion,
     budgetTurnUsd: budgetTurnUsd ?? this.budgetTurnUsd,
     budgetDailyUsd: budgetDailyUsd ?? this.budgetDailyUsd,
     webhookOverride: identical(webhookOverride, _keep) ? this.webhookOverride : webhookOverride as WorkWebhookConfig?,
@@ -551,15 +676,19 @@ class WorkNode {
       for (final entry in rawOverrides.entries) entry.key: WorkProviderOverride.fromJson(asMap(entry.value)),
     };
     final rawWebhook = asMapOrNull(j['webhookOverride'] ?? j['webhook_override']);
-    final rawEngineId = asStr(
-      j['defaultEngineId'] ?? j['default_engine_id'] ?? j['engine_id'],
-      'codex-appserver',
-    ).trim();
+    final rawAgentKind = asStr(j['agentKind'] ?? j['agent_kind']).trim();
+    final rawEngineId = asStr(j['defaultEngineId'] ?? j['default_engine_id'] ?? j['engine_id']).trim();
+    final port = asInt(j['port'], 8443);
+    final resolvedEngineId = rawEngineId.isNotEmpty
+        ? rawEngineId
+        : (rawAgentKind.isNotEmpty
+              ? WorkDeployAgent.fromWire(rawAgentKind).engineId
+              : WorkDeployAgent.fromPort(port).engineId);
     return WorkNode(
       id: asStrOrNull(j['id']),
       name: asStr(j['name'], 'Work Node'),
       address: asStr(j['address']),
-      port: asInt(j['port'], 8443),
+      port: port,
       useTls: asBool(j['useTls'] ?? j['use_tls'], true),
       spkiPin: asStr(j['spkiPin'] ?? j['spki_pin']),
       securityTier: WorkSecurityTier.fromWire(j['securityTier'] ?? j['security_tier']),
@@ -577,7 +706,10 @@ class WorkNode {
         j['defaultReasoningEffort'] ?? j['default_reasoning_effort'],
       ),
       defaultExecutionTier: WorkExecutionTier.fromWire(j['defaultExecutionTier'] ?? j['default_execution_tier']),
-      defaultEngineId: rawEngineId.isEmpty ? 'codex-appserver' : rawEngineId,
+      defaultEngineId: resolvedEngineId,
+      agentKind: rawAgentKind,
+      claudeVersion: asStr(j['claudeVersion'] ?? j['claude_version']),
+      agentCliVersion: asStr(j['agentCliVersion'] ?? j['agent_cli_version']),
       budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 0.0),
       budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 0.0),
       webhookOverride: rawWebhook == null ? null : WorkWebhookConfig.fromJson(rawWebhook),
@@ -609,6 +741,9 @@ class WorkNode {
     'defaultReasoningEffort': defaultReasoningEffort.wire,
     'defaultExecutionTier': defaultExecutionTier.wire,
     'defaultEngineId': defaultEngineId,
+    if (agentKind.isNotEmpty) 'agentKind': agentKind,
+    if (claudeVersion.isNotEmpty) 'claudeVersion': claudeVersion,
+    if (agentCliVersion.isNotEmpty) 'agentCliVersion': agentCliVersion,
     'budgetTurnUsd': budgetTurnUsd,
     'budgetDailyUsd': budgetDailyUsd,
     'webhookOverride': webhookOverride?.toJson(withSecrets: withSecrets),
@@ -1872,6 +2007,9 @@ class WorkPackStatus {
     this.currentVersion = '',
     this.previousVersion = '',
     this.codexVersion = '',
+    this.agentKind = '',
+    this.claudeVersion = '',
+    this.agentCliVersion = '',
     this.channel = 'stable',
     this.packSerial = 0,
     this.protocolVersion = 1,
@@ -1894,6 +2032,9 @@ class WorkPackStatus {
   final String currentVersion;
   final String previousVersion;
   final String codexVersion;
+  final String agentKind;
+  final String claudeVersion;
+  final String agentCliVersion;
   final String channel;
   final int packSerial;
   final int protocolVersion;
@@ -1912,12 +2053,27 @@ class WorkPackStatus {
   final String lastCheckStatus;
   final WorkUpdatePolicy? policy;
 
+  /// True once the daemon has performed at least one remote manifest check.
+  bool get hasBeenChecked =>
+      lastCheckAtMs > 0 || lastCheckStatus.trim().isNotEmpty || availableVersion.trim().isNotEmpty;
+
+  /// Active coding-agent CLI version reported for this daemon instance.
+  String get effectiveAgentCliVersion {
+    final explicit = agentCliVersion.trim();
+    if (explicit.isNotEmpty) return explicit;
+    if (WorkDeployAgent.fromWire(agentKind) == WorkDeployAgent.claude) {
+      return claudeVersion.trim();
+    }
+    return codexVersion.trim();
+  }
+
   bool get hasUpdate {
     if (updateAvailable) return true;
     final avail = availableVersion.trim();
     if (avail.isEmpty) return false;
     final current = currentVersion.trim();
     if (current.isEmpty) return true;
+    if (_parseWorkSemver(avail) == null || _parseWorkSemver(current) == null) return false;
     return compareWorkSemver(avail, current) > 0;
   }
 
@@ -1925,6 +2081,9 @@ class WorkPackStatus {
     String? currentVersion,
     String? previousVersion,
     String? codexVersion,
+    String? agentKind,
+    String? claudeVersion,
+    String? agentCliVersion,
     String? channel,
     int? packSerial,
     int? protocolVersion,
@@ -1946,6 +2105,9 @@ class WorkPackStatus {
     currentVersion: currentVersion ?? this.currentVersion,
     previousVersion: previousVersion ?? this.previousVersion,
     codexVersion: codexVersion ?? this.codexVersion,
+    agentKind: agentKind ?? this.agentKind,
+    claudeVersion: claudeVersion ?? this.claudeVersion,
+    agentCliVersion: agentCliVersion ?? this.agentCliVersion,
     channel: channel ?? this.channel,
     packSerial: packSerial ?? this.packSerial,
     protocolVersion: protocolVersion ?? this.protocolVersion,
@@ -1971,12 +2133,19 @@ class WorkPackStatus {
     final hasExplicitUpdateFlag = j.containsKey('update_available') || j.containsKey('updateAvailable');
     final parsedUpdateAvailable = hasExplicitUpdateFlag
         ? asBool(j['update_available'] ?? j['updateAvailable'])
-        : (available.trim().isNotEmpty && current.trim().isNotEmpty && compareWorkSemver(available, current) > 0);
+        : (available.trim().isNotEmpty &&
+              current.trim().isNotEmpty &&
+              _parseWorkSemver(available) != null &&
+              _parseWorkSemver(current) != null &&
+              compareWorkSemver(available, current) > 0);
     final rawPolicy = asMapOrNull(j['policy']);
     return WorkPackStatus(
       currentVersion: current,
       previousVersion: asStr(j['previous_version'] ?? j['previousVersion']),
       codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
+      agentKind: asStr(j['agent_kind'] ?? j['agentKind']),
+      claudeVersion: asStr(j['claude_version'] ?? j['claudeVersion']),
+      agentCliVersion: asStr(j['agent_cli_version'] ?? j['agentCliVersion']),
       channel: asStr(j['channel'], 'stable'),
       packSerial: asInt(j['pack_serial'] ?? j['packSerial']),
       protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
@@ -2003,6 +2172,9 @@ class WorkPackStatus {
     'current_version': currentVersion,
     'previous_version': previousVersion,
     'codex_version': codexVersion,
+    if (agentKind.isNotEmpty) 'agent_kind': agentKind,
+    if (claudeVersion.isNotEmpty) 'claude_version': claudeVersion,
+    if (agentCliVersion.isNotEmpty) 'agent_cli_version': agentCliVersion,
     'channel': channel,
     'pack_serial': packSerial,
     'protocol_version': protocolVersion,
@@ -2040,6 +2212,8 @@ class WorkVersionAssessment {
     required this.serverVersion,
     this.cloudVersion = '',
     this.minAppVersion = '',
+    this.lastCheckAtMs = 0,
+    this.hasExplicitCheck = false,
   });
 
   final WorkVersionMismatchKind kind;
@@ -2047,31 +2221,51 @@ class WorkVersionAssessment {
   final String serverVersion;
   final String cloudVersion;
   final String minAppVersion;
+  final int lastCheckAtMs;
+  final bool hasExplicitCheck;
+
+  /// True once the daemon has checked remote release metadata at least once.
+  bool get hasBeenChecked => hasExplicitCheck || lastCheckAtMs > 0 || cloudVersion.trim().isNotEmpty;
+
+  /// True when versions match locally but no remote update check has run yet.
+  bool get isUnchecked =>
+      kind == WorkVersionMismatchKind.unknown || (!hasBeenChecked && kind == WorkVersionMismatchKind.upToDate);
+
+  /// True when a real update is available from either client mismatch or cloud release.
+  bool get hasActualUpdate =>
+      kind == WorkVersionMismatchKind.serverOutdatedForClient || kind == WorkVersionMismatchKind.cloudUpdateAvailable;
 
   bool get hasMismatch => kind != WorkVersionMismatchKind.upToDate && kind != WorkVersionMismatchKind.unknown;
 
-  bool get canUpgradeServer =>
-      kind == WorkVersionMismatchKind.serverOutdatedForClient || kind == WorkVersionMismatchKind.cloudUpdateAvailable;
+  bool get canUpgradeServer => hasActualUpdate;
 
   String get summaryZh => switch (kind) {
-    WorkVersionMismatchKind.upToDate => '服务端与客户端版本已对齐 ($serverVersion)',
+    WorkVersionMismatchKind.upToDate =>
+      hasBeenChecked ? '服务端与客户端版本已对齐 ($serverVersion)' : '版本已对齐 ($serverVersion)，尚未检测云端更新',
     WorkVersionMismatchKind.serverOutdatedForClient => '服务端版本较旧 ($serverVersion < $clientVersion)，建议一键升级',
     WorkVersionMismatchKind.cloudUpdateAvailable => '云端发现新版本 ($cloudVersion，当前 $serverVersion)',
     WorkVersionMismatchKind.clientOutdatedForServer =>
-      minAppVersion.trim().isNotEmpty && compareWorkSemver(clientVersion, minAppVersion) < 0
+      _parseWorkSemver(minAppVersion) != null &&
+              _parseWorkSemver(clientVersion) != null &&
+              compareWorkSemver(clientVersion, minAppVersion) < 0
           ? '客户端版本过低 ($clientVersion)，服务端最低要求 $minAppVersion'
           : '客户端版本较旧 ($clientVersion < $serverVersion)，建议升级应用',
     WorkVersionMismatchKind.unknown => '未知服务端版本',
   };
 
   String get summaryEn => switch (kind) {
-    WorkVersionMismatchKind.upToDate => 'Server and client are up to date ($serverVersion)',
+    WorkVersionMismatchKind.upToDate =>
+      hasBeenChecked
+          ? 'Server and client are up to date ($serverVersion)'
+          : 'Matches client ($serverVersion); cloud updates not checked yet',
     WorkVersionMismatchKind.serverOutdatedForClient =>
       'Server is outdated ($serverVersion < $clientVersion); upgrade recommended',
     WorkVersionMismatchKind.cloudUpdateAvailable =>
       'New cloud version available ($cloudVersion, current $serverVersion)',
     WorkVersionMismatchKind.clientOutdatedForServer =>
-      minAppVersion.trim().isNotEmpty && compareWorkSemver(clientVersion, minAppVersion) < 0
+      _parseWorkSemver(minAppVersion) != null &&
+              _parseWorkSemver(clientVersion) != null &&
+              compareWorkSemver(clientVersion, minAppVersion) < 0
           ? 'Client version $clientVersion is below minimum required $minAppVersion'
           : 'Client is outdated ($clientVersion < $serverVersion); please update the app',
     WorkVersionMismatchKind.unknown => 'Server version unknown',
@@ -2079,13 +2273,15 @@ class WorkVersionAssessment {
 }
 
 final _digitsOnlyPattern = RegExp(r'^\d+$');
+final _workSemverPrefixPattern = RegExp(r'^v?\d+(\.\d+)*', caseSensitive: false);
+final _workSemverCorePattern = RegExp(r'^\d+(\.\d+)*(?:[-+].*)?$');
 
 /// Compares two semantic version strings while normalizing leading `v`/`V`,
 /// ignoring `+build` metadata, padding 3-part vs 4-part cores with `0`
 /// (so `'2.2.0'` equals `'2.2.0.0'`), and ordering prereleases before release.
 int compareWorkSemver(String a, String b) {
-  final pa = _parseWorkSemver(a);
-  final pb = _parseWorkSemver(b);
+  final pa = _parseWorkSemver(a) ?? const (core: <int>[0], prerelease: <String>[]);
+  final pb = _parseWorkSemver(b) ?? const (core: <int>[0], prerelease: <String>[]);
 
   var maxLen = pa.core.length > pb.core.length ? pa.core.length : pb.core.length;
   if (maxLen < 3) maxLen = 3;
@@ -2123,8 +2319,12 @@ int compareWorkSemver(String a, String b) {
   return 0;
 }
 
-({List<int> core, List<String> prerelease}) _parseWorkSemver(String raw) {
-  var s = raw.trim();
+({List<int> core, List<String> prerelease})? _parseWorkSemver(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || !_workSemverPrefixPattern.hasMatch(trimmed)) {
+    return null;
+  }
+  var s = trimmed;
   if (s.startsWith('v') || s.startsWith('V')) {
     s = s.substring(1);
   }
@@ -2139,7 +2339,13 @@ int compareWorkSemver(String a, String b) {
     corePart = s.substring(0, dashIdx);
     prePart = s.substring(dashIdx + 1);
   }
-  final core = corePart.isEmpty ? <int>[0] : corePart.split('.').map((seg) => int.tryParse(seg.trim()) ?? 0).toList();
+  if (corePart.isEmpty) return null;
+  final core = <int>[];
+  for (final seg in corePart.split('.')) {
+    final parsed = int.tryParse(seg.trim());
+    if (parsed == null) return null;
+    core.add(parsed);
+  }
   final prerelease = prePart.isEmpty ? const <String>[] : prePart.split('.');
   return (core: core, prerelease: prerelease);
 }
@@ -2150,55 +2356,81 @@ WorkVersionAssessment evaluateNodeVersionStatus({
   required String serverVersion,
   String cloudVersion = '',
   String minAppVersion = '',
+  int lastCheckAtMs = 0,
+  bool hasBeenChecked = false,
 }) {
   final client = clientVersion.trim();
   final server = serverVersion.trim();
   final cloud = cloudVersion.trim();
   final minApp = minAppVersion.trim();
 
-  if (server.isEmpty) {
+  if (server.isEmpty || _parseWorkSemver(server) == null) {
     return WorkVersionAssessment(
       kind: WorkVersionMismatchKind.unknown,
       clientVersion: client,
       serverVersion: server,
       cloudVersion: cloud,
       minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
     );
   }
-  if (minApp.isNotEmpty && compareWorkSemver(client, minApp) < 0) {
+  final hasValidClient = _parseWorkSemver(client) != null;
+  final hasValidMinApp = _parseWorkSemver(minApp) != null;
+  final hasValidCloud = _parseWorkSemver(cloud) != null;
+  if (hasValidMinApp && hasValidClient && compareWorkSemver(client, minApp) < 0) {
     return WorkVersionAssessment(
       kind: WorkVersionMismatchKind.clientOutdatedForServer,
       clientVersion: client,
       serverVersion: server,
       cloudVersion: cloud,
       minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
     );
   }
-  if (compareWorkSemver(server, client) < 0) {
+  if (hasValidClient && compareWorkSemver(server, client) < 0) {
     return WorkVersionAssessment(
       kind: WorkVersionMismatchKind.serverOutdatedForClient,
       clientVersion: client,
       serverVersion: server,
       cloudVersion: cloud,
       minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
     );
   }
-  if (cloud.isNotEmpty && compareWorkSemver(cloud, server) > 0) {
+  if (hasValidCloud && compareWorkSemver(cloud, server) > 0) {
     return WorkVersionAssessment(
       kind: WorkVersionMismatchKind.cloudUpdateAvailable,
       clientVersion: client,
       serverVersion: server,
       cloudVersion: cloud,
       minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
     );
   }
-  if (compareWorkSemver(server, client) > 0) {
+  if (hasValidClient && compareWorkSemver(server, client) > 0) {
     return WorkVersionAssessment(
       kind: WorkVersionMismatchKind.clientOutdatedForServer,
       clientVersion: client,
       serverVersion: server,
       cloudVersion: cloud,
       minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
+    );
+  }
+  if (!hasValidClient) {
+    return WorkVersionAssessment(
+      kind: WorkVersionMismatchKind.unknown,
+      clientVersion: client,
+      serverVersion: server,
+      cloudVersion: cloud,
+      minAppVersion: minApp,
+      lastCheckAtMs: lastCheckAtMs,
+      hasExplicitCheck: hasBeenChecked,
     );
   }
   return WorkVersionAssessment(
@@ -2207,21 +2439,28 @@ WorkVersionAssessment evaluateNodeVersionStatus({
     serverVersion: server,
     cloudVersion: cloud,
     minAppVersion: minApp,
+    lastCheckAtMs: lastCheckAtMs,
+    hasExplicitCheck: hasBeenChecked,
   );
 }
 
 final _fourPartTrailingZeroPattern = RegExp(r'^(\d+\.\d+\.\d+)\.0$');
 
-/// Formats a raw version string with a single leading `v` and strips a
+/// Formats a semver version string with a single leading `v` and strips a
 /// trailing `.0` only on 4-part `x.y.z.0` versions (e.g. `'2.2.0.0'` -> `'v2.2.0'`).
+/// Non-semver strings (e.g. `'source-abc1234'`) are returned trimmed without prefixing `v`.
 String formatCleanWorkVersion(String raw) {
-  var s = raw.trim();
-  if (s.isEmpty) return '';
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return '';
+  var s = trimmed;
   while (s.startsWith('v') || s.startsWith('V')) {
     s = s.substring(1);
   }
   s = s.trim();
   if (s.isEmpty) return '';
+  if (!_workSemverCorePattern.hasMatch(s)) {
+    return trimmed;
+  }
   final match = _fourPartTrailingZeroPattern.firstMatch(s);
   if (match != null) {
     s = match.group(1)!;
@@ -2256,6 +2495,52 @@ class WorkUpdateProgress {
     version: asStr(j['version']),
     error: asStr(j['error']),
   );
+}
+
+/// Parsed response returned by `POST /api/v1/admin/upgrade`.
+class WorkRemoteUpgradeResult {
+  const WorkRemoteUpgradeResult({
+    this.ok = true,
+    this.alreadyUpToDate = false,
+    this.restarting = true,
+    this.message = '',
+    this.packStatus,
+    this.raw = const {},
+  });
+
+  final bool ok;
+  final bool alreadyUpToDate;
+  final bool restarting;
+  final String message;
+  final WorkPackStatus? packStatus;
+  final Map<String, dynamic> raw;
+
+  /// True when the daemon reported no restart is needed (already up to date or deferred).
+  bool get skippedRestart => alreadyUpToDate || !restarting;
+}
+
+/// Terminal outcome category for [WorkAppState.triggerNodeUpgradeDetailed].
+enum WorkUpgradeOutcomeStatus { upgraded, alreadyUpToDate, skippedRestart, failed }
+
+/// Structured outcome recorded after attempting a remote WorkPack upgrade.
+class WorkUpgradeOutcome {
+  const WorkUpgradeOutcome({
+    required this.status,
+    this.version = '',
+    this.message = '',
+    this.error = '',
+    this.packStatus,
+  });
+
+  final WorkUpgradeOutcomeStatus status;
+  final String version;
+  final String message;
+  final String error;
+  final WorkPackStatus? packStatus;
+
+  bool get didRestartAndUpgrade => status == WorkUpgradeOutcomeStatus.upgraded;
+  bool get skippedRestart =>
+      status == WorkUpgradeOutcomeStatus.alreadyUpToDate || status == WorkUpgradeOutcomeStatus.skippedRestart;
 }
 
 /// Multi-device secret sync conflict surfaced for explicit user resolution.
@@ -2777,6 +3062,10 @@ class WorkNodeCapabilities {
     this.nodeName = '',
     this.packVersion = '',
     this.codexVersion = '',
+    this.agentKind = '',
+    this.defaultEngineId = '',
+    this.claudeVersion = '',
+    this.agentCliVersion = '',
     this.protocolVersion = 1,
     this.securityTier = WorkSecurityTier.tierB,
     this.vaultMode = 'machine_sealed',
@@ -2796,6 +3085,10 @@ class WorkNodeCapabilities {
   final String nodeName;
   final String packVersion;
   final String codexVersion;
+  final String agentKind;
+  final String defaultEngineId;
+  final String claudeVersion;
+  final String agentCliVersion;
   final int protocolVersion;
   final WorkSecurityTier securityTier;
   final String vaultMode;
@@ -2810,6 +3103,62 @@ class WorkNodeCapabilities {
   final WorkPackStatus? packStatus;
   final List<WorkWorkspaceInfo> workspaces;
 
+  /// Effective deploy agent profile derived from explicit fields, packStatus, or engine list.
+  WorkDeployAgent get effectiveDeployAgent {
+    if (agentKind.trim().isNotEmpty) {
+      return WorkDeployAgent.fromWire(agentKind);
+    }
+    if (defaultEngineId.trim().isNotEmpty) {
+      return WorkDeployAgent.fromEngineId(defaultEngineId);
+    }
+    if (packStatus != null && packStatus!.agentKind.trim().isNotEmpty) {
+      return WorkDeployAgent.fromWire(packStatus!.agentKind);
+    }
+    if (engines.contains('claude-code') && !engines.contains('codex-appserver')) {
+      return WorkDeployAgent.claude;
+    }
+    return WorkDeployAgent.codex;
+  }
+
+  /// Resolved default coding engine for this node.
+  WorkCodingEngine get effectiveEngine {
+    if (defaultEngineId.trim().isNotEmpty) {
+      return WorkCodingEngine.resolve(defaultEngineId);
+    }
+    if (agentKind.trim().isNotEmpty) {
+      return WorkCodingEngine.resolve(WorkDeployAgent.fromWire(agentKind).engineId);
+    }
+    if (packStatus != null && packStatus!.agentKind.trim().isNotEmpty) {
+      return WorkCodingEngine.resolve(WorkDeployAgent.fromWire(packStatus!.agentKind).engineId);
+    }
+    if (engines.length == 1) {
+      return WorkCodingEngine.resolve(engines.first);
+    }
+    return WorkCodingEngine.codex;
+  }
+
+  /// Active coding-agent CLI version string for this daemon instance.
+  String get effectiveAgentCliVersion {
+    final explicit = agentCliVersion.trim();
+    if (explicit.isNotEmpty) return explicit;
+    if (effectiveDeployAgent == WorkDeployAgent.claude) {
+      if (claudeVersion.trim().isNotEmpty) return claudeVersion.trim();
+      if (packStatus != null && packStatus!.claudeVersion.trim().isNotEmpty) {
+        return packStatus!.claudeVersion.trim();
+      }
+      if (packStatus != null && packStatus!.agentCliVersion.trim().isNotEmpty) {
+        return packStatus!.agentCliVersion.trim();
+      }
+      return '';
+    }
+    if (codexVersion.trim().isNotEmpty) return codexVersion.trim();
+    final pack = packStatus;
+    if (pack != null && WorkDeployAgent.fromWire(pack.agentKind) == WorkDeployAgent.codex) {
+      return pack.effectiveAgentCliVersion;
+    }
+    return '';
+  }
+
   factory WorkNodeCapabilities.fromJson(Map<String, dynamic> j) {
     final rawPack = asMapOrNull(j['pack_status'] ?? j['packStatus']);
     return WorkNodeCapabilities(
@@ -2817,6 +3166,10 @@ class WorkNodeCapabilities {
       nodeName: asStr(j['node_name'] ?? j['nodeName']),
       packVersion: asStr(j['pack_version'] ?? j['packVersion']),
       codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
+      agentKind: asStr(j['agent_kind'] ?? j['agentKind']),
+      defaultEngineId: asStr(j['default_engine_id'] ?? j['defaultEngineId'] ?? j['engine_id']),
+      claudeVersion: asStr(j['claude_version'] ?? j['claudeVersion']),
+      agentCliVersion: asStr(j['agent_cli_version'] ?? j['agentCliVersion']),
       protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
       securityTier: WorkSecurityTier.fromWire(j['security_tier'] ?? j['securityTier']),
       vaultMode: asStr(j['vault_mode'] ?? j['vaultMode'], 'machine_sealed'),

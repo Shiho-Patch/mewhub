@@ -3,19 +3,23 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.mizaawa.mewhubd</string>
+  <string>{{if .LaunchdLabel}}{{.LaunchdLabel}}{{else}}com.mizaawa.mewhubd{{end}}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{{.HomeDir}}/current/bin/mewhub-watchdog</string>
     <string>--home</string>
     <string>{{.HomeDir}}</string>
-  </array>
+{{if .SafePort}}    <string>--safe-addr</string>
+    <string>127.0.0.1:{{.SafePort}}</string>
+{{end}}  </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>MEWHUB_HOME</key>
     <string>{{.HomeDir}}</string>
     <key>NO_PROXY</key>
     <string>127.0.0.1,localhost,::1</string>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/go/bin:/usr/local/node/bin:/usr/local/bin:/usr/bin:/bin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

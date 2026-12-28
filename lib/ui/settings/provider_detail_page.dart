@@ -693,7 +693,10 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
             leading: const IconBadge(Icons.terminal_rounded),
             title: Text(t('前往配置远端工作节点 →', 'Set up remote work nodes →')),
             subtitle: Text(
-              t('连接公网服务器后，改完接口和密钥可一键加密同步给远端 Codex', 'Connect a server to E2EE-sync this provider to remote Codex'),
+              t(
+                '连接公网服务器后，改完接口和密钥可一键加密同步给远端 Codex CLI / Claude Code',
+                'Connect a server to E2EE-sync this provider to remote Codex CLI / Claude Code',
+              ),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),

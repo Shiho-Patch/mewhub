@@ -14,6 +14,215 @@ import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
 import 'work_install_guide_card.dart';
 
+/// Accessible accent tint distinguishing Codex CLI and Claude Code instances
+/// in both light and dark themes (WCAG AA >= 4.8:1).
+Color workDeployAgentColor(BuildContext context, WorkDeployAgent agent) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  return switch (agent) {
+    WorkDeployAgent.codex => dark ? const Color(0xFF7CA6FF) : const Color(0xFF2F5FD0),
+    WorkDeployAgent.claude => dark ? const Color(0xFFEA9C6B) : const Color(0xFF9E4A1B),
+  };
+}
+
+/// Normalizes a pasted SSH host input by stripping URL scheme, userinfo,
+/// trailing path, optional `:port`, and IPv6 brackets while preserving bare
+/// IPv6 addresses.
+String normalizeWorkSshHost(String raw) {
+  var value = raw.trim();
+  if (value.isEmpty) return '';
+  if (value.contains('://')) {
+    final parsed = Uri.tryParse(value);
+    if (parsed != null && parsed.host.isNotEmpty) {
+      value = parsed.host;
+    }
+  } else {
+    final slashIdx = value.indexOf('/');
+    if (slashIdx >= 0) {
+      value = value.substring(0, slashIdx);
+    }
+    final atIdx = value.lastIndexOf('@');
+    if (atIdx >= 0 && atIdx < value.length - 1) {
+      value = value.substring(atIdx + 1);
+    }
+    if (value.startsWith('[')) {
+      final closeIdx = value.indexOf(']');
+      if (closeIdx > 1) {
+        value = value.substring(1, closeIdx);
+      }
+    } else {
+      final firstColon = value.indexOf(':');
+      final lastColon = value.lastIndexOf(':');
+      if (firstColon > 0 && firstColon == lastColon) {
+        final maybePort = value.substring(lastColon + 1);
+        if (RegExp(r'^\d+$').hasMatch(maybePort)) {
+          value = value.substring(0, lastColon);
+        }
+      }
+    }
+  }
+  if (value.startsWith('[') && value.endsWith(']') && value.length > 2) {
+    value = value.substring(1, value.length - 1);
+  }
+  return value.trim();
+}
+
+/// Copyable inline error container using [SelectableText] so users can inspect
+/// and share SSH/installer diagnostics.
+class WorkDeployErrorBox extends StatelessWidget {
+  const WorkDeployErrorBox({super.key, required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+      decoration: BoxDecoration(color: scheme.errorContainer.withValues(alpha: 0.55), borderRadius: MewRadius.rSm),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: SelectableText(
+                message,
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.error, height: 1.38),
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: t('复制错误信息', 'Copy error'),
+            visualDensity: VisualDensity.compact,
+            icon: Icon(Icons.copy_rounded, size: 16, color: scheme.error),
+            onPressed: () => unawaited(copyText(context, message)),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Returns a bilingual warning when [port] collides with the opposite agent's
+/// default public port or local watchdog port, or `null` when safe.
+String? workDeployPortConflictWarning(WorkDeployAgent agent, int port) {
+  if (agent == WorkDeployAgent.claude && (port == 8443 || port == 8444)) {
+    return t(
+      '端口 $port 已被 Codex CLI（:8443）及其本地守护进程（127.0.0.1:8444）默认占用，可能导致冲突。建议改用 :8445。',
+      'Port $port is reserved by Codex CLI (:8443) and its local watchdog (127.0.0.1:8444). Use :8445 instead.',
+    );
+  }
+  if (agent == WorkDeployAgent.codex && (port == 8445 || port == 8446)) {
+    return t(
+      '端口 $port 已被 Claude Code（:8445）及其本地守护进程（127.0.0.1:8446）默认占用，可能导致冲突。建议改用 :8443。',
+      'Port $port is reserved by Claude Code (:8445) and its local watchdog (127.0.0.1:8446). Use :8443 instead.',
+    );
+  }
+  return null;
+}
+
+/// Canonical 6-stage SSH deployment checklist definitions.
+List<(WorkSshDeployStage, String, String)> workSshDeployStages() => const [
+  (WorkSshDeployStage.connecting, '连接服务器与认证', 'Connect & authenticate'),
+  (WorkSshDeployStage.probing, '环境探测与架构识别', 'Probe OS & architecture'),
+  (WorkSshDeployStage.installingDeps, '安装系统依赖与沙箱', 'Install dependencies & sandbox'),
+  (WorkSshDeployStage.downloadingPack, '下载并校验 WorkPack', 'Download & verify WorkPack'),
+  (WorkSshDeployStage.configuringService, '配置并启动守护进程', 'Configure & start daemon'),
+  (WorkSshDeployStage.autoPairing, '提取配对并自动连接', 'Extract pairing & connect'),
+];
+
+/// Maps a [WorkSshDeployStage] onto its 0..6 checklist progression index.
+int workSshDeployStageRank(WorkSshDeployStage stage) => switch (stage) {
+  WorkSshDeployStage.connecting => 0,
+  WorkSshDeployStage.probing => 1,
+  WorkSshDeployStage.installingDeps => 2,
+  WorkSshDeployStage.downloadingPack => 3,
+  WorkSshDeployStage.configuringService => 4,
+  WorkSshDeployStage.extractingPairing || WorkSshDeployStage.autoPairing => 5,
+  WorkSshDeployStage.completed => 6,
+  WorkSshDeployStage.failed || WorkSshDeployStage.cancelled => 0,
+};
+
+/// Color-coded pill badge labeling a [WorkDeployAgent] instance.
+class WorkDeployAgentBadge extends StatelessWidget {
+  const WorkDeployAgentBadge({super.key, required this.agent, this.compact = false, this.showPort = false});
+
+  final WorkDeployAgent agent;
+  final bool compact;
+  final bool showPort;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = workDeployAgentColor(context, agent);
+    final label = showPort ? '${agent.displayName} :${agent.defaultPort}' : agent.displayName;
+    return MewPillBadge(
+      label: label,
+      icon: agent == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded,
+      color: color,
+      compact: compact,
+    );
+  }
+}
+
+/// Inline amber warning banner with an optional 1-tap fix action.
+class WorkDeployWarningBanner extends StatelessWidget {
+  const WorkDeployWarningBanner({super.key, required this.message, this.fixLabel, this.onFix});
+
+  final String message;
+  final String? fixLabel;
+  final VoidCallback? onFix;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final mew = MewThemeColors.of(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: mew.warning.withValues(alpha: 0.14),
+        borderRadius: MewRadius.rSm,
+        border: Border.all(color: mew.warning.withValues(alpha: 0.45)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.warning_amber_rounded, size: 18, color: mew.warning),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  message,
+                  style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurface, height: 1.38),
+                ),
+                if (fixLabel != null && onFix != null) ...[
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: TextButton.icon(
+                      style: TextButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                        minimumSize: const Size(0, 30),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        foregroundColor: mew.warning,
+                      ),
+                      onPressed: onFix,
+                      icon: const Icon(Icons.auto_fix_high_rounded, size: 15),
+                      label: Text(fixLabel!),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 /// Opens the SSH Auto-Deploy modal sheet.
 ///
 /// When [autoStart] is true and [initialConfig] is already populated, the sheet
@@ -22,6 +231,10 @@ import 'work_install_guide_card.dart';
 Future<WorkNode?> showWorkSshDeploySheet(
   BuildContext context, {
   WorkSshDeployConfig? initialConfig,
+  WorkDeployAgent initialAgent = WorkDeployAgent.codex,
+  String? initialHost,
+  int? initialPort,
+  String? initialUser,
   bool autoStart = false,
   WorkSshDeployer Function()? deployerFactory,
 }) {
@@ -34,6 +247,10 @@ Future<WorkNode?> showWorkSshDeploySheet(
     showDragHandle: true,
     builder: (_) => _WorkSshDeploySheet(
       initialConfig: initialConfig,
+      initialAgent: initialAgent,
+      initialHost: initialHost,
+      initialPort: initialPort,
+      initialUser: initialUser,
       autoStart: autoStart && initialConfig != null,
       deployerFactory: deployerFactory,
     ),
@@ -41,10 +258,11 @@ Future<WorkNode?> showWorkSshDeploySheet(
 }
 
 /// Opens a quick SSH maintenance sheet for an existing [WorkNode] with 1-tap
-/// status, doctor, journal log, and service restart commands.
+/// status, doctor, journal log, and service restart commands scoped to [agent].
 Future<void> showWorkSshMaintenanceSheet(
   BuildContext context,
   WorkNode node, {
+  WorkDeployAgent agent = WorkDeployAgent.codex,
   WorkSshDeployer Function()? deployerFactory,
 }) {
   FocusManager.instance.primaryFocus?.unfocus();
@@ -53,7 +271,7 @@ Future<void> showWorkSshMaintenanceSheet(
     isScrollControlled: true,
     useSafeArea: true,
     showDragHandle: true,
-    builder: (_) => _WorkSshMaintenanceSheet(node: node, deployerFactory: deployerFactory),
+    builder: (_) => _WorkSshMaintenanceSheet(node: node, agent: agent, deployerFactory: deployerFactory),
   );
 }
 
@@ -82,9 +300,21 @@ Future<String?> pickSshPrivateKeyPem(BuildContext context) async {
 }
 
 class _WorkSshDeploySheet extends StatefulWidget {
-  const _WorkSshDeploySheet({this.initialConfig, this.autoStart = false, this.deployerFactory});
+  const _WorkSshDeploySheet({
+    this.initialConfig,
+    this.initialAgent = WorkDeployAgent.codex,
+    this.initialHost,
+    this.initialPort,
+    this.initialUser,
+    this.autoStart = false,
+    this.deployerFactory,
+  });
 
   final WorkSshDeployConfig? initialConfig;
+  final WorkDeployAgent initialAgent;
+  final String? initialHost;
+  final int? initialPort;
+  final String? initialUser;
   final bool autoStart;
   final WorkSshDeployer Function()? deployerFactory;
 
@@ -104,7 +334,9 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   final TextEditingController _domainCtrl = TextEditingController();
   final ScrollController _logScrollCtrl = ScrollController();
 
-  WorkSshAuthMode _authMode = WorkSshAuthMode.privateKey;
+  WorkDeployAgent _agent = WorkDeployAgent.codex;
+  bool _portManuallyEdited = false;
+  WorkSshAuthMode _authMode = WorkSshAuthMode.password;
   bool _obscurePassword = true;
   bool _obscurePassphrase = true;
   bool _withDocker = false;
@@ -117,7 +349,13 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   StreamSubscription<WorkSshDeployProgress>? _deploySub;
   WorkSshDeployProgress? _progress;
   WorkNode? _pairedNode;
+  String? _pairWarning;
+  WorkDeployAgent? _runAgent;
+  int? _runPort;
+  String? _runHost;
+  int? _runSshPort;
   bool _deploying = false;
+  bool _cancelling = false;
   bool _autoStarted = false;
 
   @override
@@ -125,6 +363,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     super.initState();
     final init = widget.initialConfig;
     if (init != null) {
+      _agent = init.agent;
       _hostCtrl.text = init.host;
       _sshPortCtrl.text = '${init.sshPort}';
       _userCtrl.text = init.username;
@@ -133,12 +372,26 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
       _keyCtrl.text = init.privateKeyPem;
       _passphraseCtrl.text = init.passphrase;
       _passwordCtrl.text = init.password;
-      _listenPortCtrl.text = '${init.listenPort}';
+      final port = init.effectiveListenPort;
+      _listenPortCtrl.text = '$port';
+      _portManuallyEdited = port != init.agent.defaultPort;
       _domainCtrl.text = init.domain;
       _mirrorPrefix = _normalizeMirror(init.mirrorPrefix);
       _mirrorHydrated = true;
       _withDocker = init.withDocker;
       _withDevTools = init.withDevTools;
+    } else {
+      _agent = widget.initialAgent;
+      _listenPortCtrl.text = '${_agent.defaultPort}';
+      if (widget.initialHost != null && widget.initialHost!.trim().isNotEmpty) {
+        _hostCtrl.text = widget.initialHost!.trim();
+      }
+      if (widget.initialPort != null && widget.initialPort! > 0 && widget.initialPort! <= 65535) {
+        _sshPortCtrl.text = '${widget.initialPort}';
+      }
+      if (widget.initialUser != null && widget.initialUser!.trim().isNotEmpty) {
+        _userCtrl.text = widget.initialUser!.trim();
+      }
     }
   }
 
@@ -217,19 +470,40 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     toast(context, t('已导入 SSH 私钥文件', 'Imported SSH private key'));
   }
 
+  int get _effectiveListenPort {
+    final parsed = int.tryParse(_listenPortCtrl.text.trim());
+    if (parsed == null || parsed < 1 || parsed > 65535) return _agent.defaultPort;
+    return parsed;
+  }
+
+  String? get _portWarning => workDeployPortConflictWarning(_agent, _effectiveListenPort);
+
+  void _selectAgent(WorkDeployAgent next) {
+    if (next == _agent) return;
+    setState(() {
+      _agent = next;
+      if (!_portManuallyEdited) {
+        _listenPortCtrl.text = '${next.defaultPort}';
+      }
+      _formError = null;
+    });
+  }
+
   WorkSshDeployConfig? _buildValidatedConfig() {
-    final host = _hostCtrl.text.trim();
+    final host = normalizeWorkSshHost(_hostCtrl.text);
     if (host.isEmpty) {
       setState(() => _formError = t('请填写服务器 IP 或域名', 'Enter server IP or hostname'));
       return null;
+    }
+    if (host != _hostCtrl.text.trim()) {
+      _hostCtrl.text = host;
     }
     final sshPort = int.tryParse(_sshPortCtrl.text.trim());
     if (sshPort == null || sshPort < 1 || sshPort > 65535) {
       setState(() => _formError = t('SSH 端口须在 1–65535 之间', 'SSH port must be 1–65535'));
       return null;
     }
-    final listenPort = int.tryParse(_listenPortCtrl.text.trim()) ?? 8443;
-    final safeListenPort = (listenPort >= 1 && listenPort <= 65535) ? listenPort : 8443;
+    final safeListenPort = _effectiveListenPort;
     final username = _userCtrl.text.trim().isEmpty ? 'root' : _userCtrl.text.trim();
 
     if (_authMode == WorkSshAuthMode.privateKey) {
@@ -251,6 +525,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
       password: _authMode == WorkSshAuthMode.password ? _passwordCtrl.text : '',
       privateKeyPem: _authMode == WorkSshAuthMode.privateKey ? _keyCtrl.text.trim() : '',
       passphrase: _authMode == WorkSshAuthMode.privateKey ? _passphraseCtrl.text : '',
+      agent: _agent,
       listenPort: safeListenPort,
       domain: _domainCtrl.text.trim(),
       mirrorPrefix: _mirrorPrefix,
@@ -265,14 +540,25 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     unawaited(_deploySub?.cancel());
     final deployer = widget.deployerFactory?.call() ?? WorkSshDeployer();
     final work = maybeReadWorkState(context);
+    final runAgent = config.agent;
+    final runPort = config.effectiveListenPort;
+    final runHost = normalizeWorkSshHost(config.host);
+    final runSshPort = config.sshPort;
+
     setState(() {
       _deployer = deployer;
       _deploying = true;
+      _cancelling = false;
+      _runAgent = runAgent;
+      _runPort = runPort;
+      _runHost = runHost;
+      _runSshPort = runSshPort;
       _pairedNode = null;
+      _pairWarning = null;
       _progress = WorkSshDeployProgress(
         stage: WorkSshDeployStage.connecting,
         progress: 0.05,
-        statusText: t('正在连接 ${config.host}:${config.sshPort}…', 'Connecting to ${config.host}:${config.sshPort}…'),
+        statusText: t('正在连接 $runHost:$runSshPort…', 'Connecting to $runHost:$runSshPort…'),
       );
     });
 
@@ -280,9 +566,21 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
       config,
       onPairUriReady: (uri, nameOverride) async {
         if (work == null) return;
-        final result = await work.connectFromPairUri(uri, nameOverride: nameOverride);
-        if (result.node != null) {
-          _pairedNode = result.node;
+        try {
+          final result = await work.connectFromPairUri(uri, nameOverride: nameOverride);
+          if (result.node != null) {
+            _pairedNode = result.node;
+          } else if (result.requiresTofuConfirmation) {
+            _pairWarning = t(
+              '服务端已部署，但检测到证书指纹变动，请前往「连接已有节点」手动核对指纹并确认连接。',
+              'Server deployed, but TLS fingerprint confirmation is required — open Connect Node to verify and pair.',
+            );
+          }
+        } catch (e) {
+          _pairWarning = t(
+            '服务端已部署完成，但自动配对失败（无需重装）：$e',
+            'Server deployed, but auto-pairing failed (no reinstall needed): $e',
+          );
         }
       },
     );
@@ -294,6 +592,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
           _progress = snap;
           if (snap.isTerminal) {
             _deploying = false;
+            _cancelling = false;
           }
         });
         _scrollLogsToBottom();
@@ -302,8 +601,16 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
           toast(
             context,
             _pairedNode != null
-                ? t('部署完成并已自动连接「${_pairedNode!.name}」', 'Deployed & paired "${_pairedNode!.name}"')
-                : t('部署完成！请查看输出日志确认配对信息', 'Deployment complete'),
+                ? t(
+                    '${runAgent.displayName} 部署完成并已自动连接「${_pairedNode!.name}」',
+                    '${runAgent.displayName} deployed & paired "${_pairedNode!.name}"',
+                  )
+                : _pairWarning != null
+                ? t(
+                    '${runAgent.displayName} 已部署完成，请手动完成配对',
+                    '${runAgent.displayName} deployed — please complete pairing manually',
+                  )
+                : t('${runAgent.displayName} 部署完成！请查看输出日志确认配对信息', '${runAgent.displayName} deployment complete'),
           );
         } else if (snap.stage == WorkSshDeployStage.failed) {
           toast(
@@ -317,6 +624,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
         if (!mounted) return;
         setState(() {
           _deploying = false;
+          _cancelling = false;
           _progress = WorkSshDeployProgress(
             stage: WorkSshDeployStage.failed,
             progress: _progress?.progress ?? 0,
@@ -327,16 +635,26 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
         });
       },
       onDone: () {
-        if (mounted && _deploying) {
-          setState(() => _deploying = false);
+        if (mounted && (_deploying || _cancelling)) {
+          setState(() {
+            _deploying = false;
+            _cancelling = false;
+          });
         }
       },
     );
   }
 
   void _cancelDeploy() {
+    if (_cancelling) return;
+    setState(() => _cancelling = true);
     _deployer?.cancel();
-    setState(() => _deploying = false);
+    if (_deploySub == null) {
+      setState(() {
+        _deploying = false;
+        _cancelling = false;
+      });
+    }
   }
 
   void _scrollLogsToBottom() {
@@ -378,6 +696,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   Widget _buildConfigForm(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final agentColor = workDeployAgentColor(context, _agent);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -386,7 +705,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
           padding: const EdgeInsets.fromLTRB(20, 0, 12, 10),
           child: Row(
             children: [
-              IconBadge(Icons.rocket_launch_rounded, color: scheme.primary, size: 38),
+              IconBadge(Icons.rocket_launch_rounded, color: agentColor, size: 38),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
@@ -397,7 +716,12 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                       style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     Text(
-                      t('自动安装 mewhubd + Codex CLI 并免扫码配对', 'Installs mewhubd & Codex CLI, then auto-pairs'),
+                      t(
+                        '自动安装 mewhubd + ${_agent.displayName} 并免扫码配对',
+                        'Installs mewhubd & ${_agent.displayName}, then auto-pairs',
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                     ),
                   ],
@@ -416,6 +740,47 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(20, 14, 20, 20),
             children: [
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final compact = constraints.maxWidth < 360;
+                  return SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<WorkDeployAgent>(
+                      key: const ValueKey('ssh-sheet-agent-selector'),
+                      showSelectedIcon: false,
+                      segments: [
+                        for (final a in WorkDeployAgent.values)
+                          ButtonSegment<WorkDeployAgent>(
+                            value: a,
+                            label: compact
+                                ? Padding(
+                                    padding: const EdgeInsets.symmetric(vertical: 2),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          a.displayName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                        ),
+                                        Text(
+                                          ':${a.defaultPort}',
+                                          style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace'),
+                                        ),
+                                      ],
+                                    ),
+                                  )
+                                : Text('${a.displayName} :${a.defaultPort}', maxLines: 1),
+                          ),
+                      ],
+                      selected: {_agent},
+                      onSelectionChanged: (sel) => _selectAgent(sel.first),
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 12),
               Row(
                 children: [
                   Expanded(
@@ -488,14 +853,14 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                   showSelectedIcon: false,
                   segments: [
                     ButtonSegment(
-                      value: WorkSshAuthMode.privateKey,
-                      icon: const Icon(Icons.key_rounded, size: 16),
-                      label: Text(t('SSH 密钥', 'SSH Key')),
-                    ),
-                    ButtonSegment(
                       value: WorkSshAuthMode.password,
                       icon: const Icon(Icons.password_rounded, size: 16),
-                      label: Text(t('密码', 'Password')),
+                      label: Text(t('密码', 'Password'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                    ButtonSegment(
+                      value: WorkSshAuthMode.privateKey,
+                      icon: const Icon(Icons.key_rounded, size: 16),
+                      label: Text(t('SSH 私钥', 'SSH Key'), maxLines: 1, overflow: TextOverflow.ellipsis),
                     ),
                   ],
                   selected: {_authMode},
@@ -573,13 +938,21 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
               Row(
                 children: [
                   SizedBox(
-                    width: 108,
+                    width: 112,
                     child: TextField(
                       key: const ValueKey('ssh-sheet-listen-port-field'),
                       controller: _listenPortCtrl,
                       keyboardType: TextInputType.number,
                       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                      decoration: InputDecoration(isDense: true, labelText: t('服务端口', 'Port'), hintText: '8443'),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        labelText: t('服务端口', 'Port'),
+                        hintText: '${_agent.defaultPort}',
+                      ),
+                      onChanged: (raw) => setState(() {
+                        final parsed = int.tryParse(raw.trim());
+                        _portManuallyEdited = parsed != null && parsed != _agent.defaultPort;
+                      }),
                     ),
                   ),
                   const SizedBox(width: 10),
@@ -597,6 +970,33 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                   ),
                 ],
               ),
+              if (_portManuallyEdited && _effectiveListenPort != _agent.defaultPort) ...[
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: ActionChip(
+                    key: const ValueKey('ssh-sheet-reset-port-btn'),
+                    visualDensity: VisualDensity.compact,
+                    avatar: const Icon(Icons.restore_rounded, size: 15),
+                    label: Text(t('恢复默认端口 (:${_agent.defaultPort})', 'Reset default (:${_agent.defaultPort})')),
+                    onPressed: () => setState(() {
+                      _portManuallyEdited = false;
+                      _listenPortCtrl.text = '${_agent.defaultPort}';
+                    }),
+                  ),
+                ),
+              ],
+              if (_portWarning != null) ...[
+                const SizedBox(height: 8),
+                WorkDeployWarningBanner(
+                  message: _portWarning!,
+                  fixLabel: t('改用 :${_agent.defaultPort}', 'Use :${_agent.defaultPort}'),
+                  onFix: () => setState(() {
+                    _portManuallyEdited = false;
+                    _listenPortCtrl.text = '${_agent.defaultPort}';
+                  }),
+                ),
+              ],
               const SizedBox(height: 10),
               MewDropdownField<String>(
                 key: const ValueKey('ssh-sheet-mirror-field'),
@@ -649,7 +1049,14 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                     if (cfg != null) _startDeploy(cfg);
                   },
                   icon: const Icon(Icons.rocket_launch_rounded, size: 18),
-                  label: Text(t('连接服务器并一键自动部署', 'Connect & Auto-Deploy')),
+                  label: Text(
+                    t(
+                      '一键部署 ${_agent.displayName} (:$_effectiveListenPort)',
+                      'Deploy ${_agent.displayName} (:$_effectiveListenPort)',
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ),
             ],
@@ -668,19 +1075,16 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     final isFailed = snap.stage == WorkSshDeployStage.failed;
     final isCancelled = snap.stage == WorkSshDeployStage.cancelled;
     final pct = (snap.progress * 100).round().clamp(0, 100);
+    final runAgent = _runAgent ?? _agent;
+    final runPort = _runPort ?? _effectiveListenPort;
+    final runHost = _runHost ?? normalizeWorkSshHost(_hostCtrl.text);
+    final runSshPort = _runSshPort ?? (int.tryParse(_sshPortCtrl.text.trim()) ?? 22);
+    final otherAgent = runAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
 
     final statusColor = isDone ? mew.success : (isFailed ? scheme.error : (isCancelled ? mew.warning : scheme.primary));
 
-    final stages = <(WorkSshDeployStage, String, String)>[
-      (WorkSshDeployStage.connecting, '连接服务器与认证', 'Connect & authenticate'),
-      (WorkSshDeployStage.probing, '环境探测与架构识别', 'Probe OS & architecture'),
-      (WorkSshDeployStage.installingDeps, '安装系统依赖与沙箱', 'Install dependencies & sandbox'),
-      (WorkSshDeployStage.downloadingPack, '下载并校验 WorkPack', 'Download & verify WorkPack'),
-      (WorkSshDeployStage.configuringService, '配置并启动守护进程', 'Configure & start daemon'),
-      (WorkSshDeployStage.autoPairing, '提取配对并自动连接', 'Extract pairing & connect'),
-    ];
-
-    final currentRank = _stageRank(snap.stage);
+    final stages = workSshDeployStages();
+    final currentRank = workSshDeployStageRank(snap.stage);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -701,16 +1105,23 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                   children: [
                     Text(
                       isDone
-                          ? t('自动部署已完成', 'Deployment Complete')
+                          ? t('${runAgent.displayName} 部署已完成', '${runAgent.displayName} Deployed')
                           : isFailed
                           ? t('自动部署失败', 'Deployment Failed')
                           : isCancelled
                           ? t('部署已取消', 'Deployment Cancelled')
-                          : t('正在自动部署云电脑…', 'Deploying Cloud Server…'),
+                          : _cancelling
+                          ? t('正在取消…', 'Cancelling…')
+                          : t(
+                              '正在部署 ${runAgent.displayName} (:$runPort)…',
+                              'Deploying ${runAgent.displayName} (:$runPort)…',
+                            ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                     ),
                     Text(
-                      '${_hostCtrl.text.trim()}:${_sshPortCtrl.text.trim()}',
+                      '$runHost:$runSshPort · ${runAgent.systemdUnit}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.bodySmall?.copyWith(
@@ -764,7 +1175,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                     children: [
                       for (var i = 0; i < stages.length; i++) ...[
                         if (i > 0) const SizedBox(height: 7),
-                        _DeployStageRow(
+                        WorkDeployStageRow(
                           label: t(stages[i].$2, stages[i].$3),
                           completed: isDone || currentRank > i,
                           active: !isDone && !isFailed && !isCancelled && currentRank == i,
@@ -784,36 +1195,62 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                       border: Border.all(color: mew.success.withValues(alpha: 0.35)),
                     ),
                     child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Icon(Icons.verified_rounded, color: mew.success, size: 20),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Text(
-                            t(
-                              '已自动完成配对并设为当前云电脑：「${_pairedNode!.name}」',
-                              'Auto-paired & activated "${_pairedNode!.name}"',
-                            ),
-                            style: theme.textTheme.bodySmall?.copyWith(color: mew.success, fontWeight: FontWeight.w700),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                t(
+                                  '已自动完成配对并设为当前云电脑：「${_pairedNode!.name}」',
+                                  'Auto-paired & activated "${_pairedNode!.name}"',
+                                ),
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: mew.success,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  WorkDeployAgentBadge(agent: _pairedNode!.deployAgent, compact: true),
+                                  Text(
+                                    _pairedNode!.endpointLabel,
+                                    style: theme.textTheme.labelSmall?.copyWith(
+                                      fontFamily: 'monospace',
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
                           ),
                         ),
                       ],
                     ),
                   ),
                   const SizedBox(height: 10),
-                ],
-                if (isFailed && snap.error != null && snap.error!.isNotEmpty) ...[
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: scheme.errorContainer.withValues(alpha: 0.55),
-                      borderRadius: MewRadius.rSm,
-                    ),
-                    child: Text(snap.error!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
+                ] else if (isDone && _pairWarning != null) ...[
+                  WorkDeployWarningBanner(
+                    key: const ValueKey('ssh-deploy-pair-warning'),
+                    message: _pairWarning!,
+                    fixLabel: t('前往连接已有节点', 'Open Connect Node'),
+                    onFix: () => Navigator.of(context).pushNamed('/work/pair'),
                   ),
                   const SizedBox(height: 10),
                 ],
+                if (isFailed && snap.error != null && snap.error!.isNotEmpty) ...[
+                  WorkDeployErrorBox(message: snap.error!),
+                  const SizedBox(height: 10),
+                ],
                 // Live dark monospace terminal log
-                _DarkTerminalBox(
+                WorkDarkTerminalBox(
                   title: t('实时安装日志', 'Live install output'),
                   lines: snap.logLines,
                   scrollController: _logScrollCtrl,
@@ -828,67 +1265,97 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
         const Divider(height: 1),
         Padding(
           padding: const EdgeInsets.fromLTRB(20, 10, 20, 14),
-          child: Row(
-            children: [
-              if (_deploying)
-                Expanded(
+          child: _deploying
+              ? SizedBox(
+                  width: double.infinity,
                   child: OutlinedButton.icon(
                     key: const ValueKey('ssh-deploy-cancel-btn'),
-                    onPressed: _cancelDeploy,
-                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
-                    label: Text(t('取消部署', 'Cancel deploy')),
+                    onPressed: _cancelling ? null : _cancelDeploy,
+                    icon: _cancelling
+                        ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.stop_circle_outlined, size: 18),
+                    label: Text(_cancelling ? t('正在取消…', 'Cancelling…') : t('取消部署', 'Cancel deploy')),
                   ),
                 )
-              else if (isDone)
-                Expanded(
-                  child: FilledButton.icon(
-                    key: const ValueKey('ssh-deploy-done-btn'),
-                    onPressed: () => Navigator.of(context).pop(_pairedNode),
-                    icon: const Icon(Icons.check_rounded, size: 18),
-                    label: Text(t('完成', 'Done')),
-                  ),
+              : isDone
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    FilledButton.icon(
+                      key: const ValueKey('ssh-deploy-done-btn'),
+                      onPressed: () => Navigator.of(context).pop(_pairedNode),
+                      icon: const Icon(Icons.check_rounded, size: 18),
+                      label: Text(t('完成', 'Done')),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      key: const ValueKey('ssh-deploy-continue-other-agent-btn'),
+                      onPressed: () => setState(() {
+                        _agent = otherAgent;
+                        _portManuallyEdited = false;
+                        _listenPortCtrl.text = '${otherAgent.defaultPort}';
+                        _nodeNameCtrl.clear();
+                        _domainCtrl.clear();
+                        _progress = null;
+                        _pairedNode = null;
+                        _pairWarning = null;
+                        _runAgent = null;
+                        _runPort = null;
+                        _runHost = null;
+                        _runSshPort = null;
+                        _cancelling = false;
+                        _formError = null;
+                      }),
+                      icon: const Icon(Icons.add_circle_outline_rounded, size: 17),
+                      label: Text(
+                        t(
+                          '在此服务器继续部署 ${otherAgent.displayName} (:${otherAgent.defaultPort})',
+                          'Also deploy ${otherAgent.displayName} (:${otherAgent.defaultPort}) here',
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
                 )
-              else ...[
-                Expanded(
-                  child: OutlinedButton.icon(
-                    onPressed: () => setState(() => _progress = null),
-                    icon: const Icon(Icons.edit_outlined, size: 17),
-                    label: Text(t('修改参数', 'Edit config')),
-                  ),
+              : Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: () => setState(() => _progress = null),
+                        icon: const Icon(Icons.edit_outlined, size: 17),
+                        label: Text(t('修改参数', 'Edit config')),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () {
+                          final cfg = _buildValidatedConfig();
+                          if (cfg != null) _startDeploy(cfg);
+                        },
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: Text(t('重试部署', 'Retry')),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton.icon(
-                    onPressed: () {
-                      final cfg = _buildValidatedConfig();
-                      if (cfg != null) _startDeploy(cfg);
-                    },
-                    icon: const Icon(Icons.refresh_rounded, size: 18),
-                    label: Text(t('重试部署', 'Retry')),
-                  ),
-                ),
-              ],
-            ],
-          ),
         ),
       ],
     );
   }
-
-  static int _stageRank(WorkSshDeployStage stage) => switch (stage) {
-    WorkSshDeployStage.connecting => 0,
-    WorkSshDeployStage.probing => 1,
-    WorkSshDeployStage.installingDeps => 2,
-    WorkSshDeployStage.downloadingPack => 3,
-    WorkSshDeployStage.configuringService => 4,
-    WorkSshDeployStage.extractingPairing || WorkSshDeployStage.autoPairing => 5,
-    WorkSshDeployStage.completed => 6,
-    WorkSshDeployStage.failed || WorkSshDeployStage.cancelled => 0,
-  };
 }
 
-class _DeployStageRow extends StatelessWidget {
-  const _DeployStageRow({required this.label, required this.completed, required this.active, required this.failed});
+/// Single stage row in the 6-stage SSH deployment progress checklist.
+class WorkDeployStageRow extends StatelessWidget {
+  const WorkDeployStageRow({
+    super.key,
+    required this.label,
+    required this.completed,
+    required this.active,
+    required this.failed,
+  });
 
   final String label;
   final bool completed;
@@ -937,8 +1404,10 @@ class _DeployStageRow extends StatelessWidget {
   }
 }
 
-class _DarkTerminalBox extends StatelessWidget {
-  const _DarkTerminalBox({
+/// Dark monospace streaming terminal console with copy action.
+class WorkDarkTerminalBox extends StatelessWidget {
+  const WorkDarkTerminalBox({
+    super.key,
     required this.title,
     required this.lines,
     required this.onCopy,
@@ -1047,9 +1516,10 @@ class _DarkTerminalBox extends StatelessWidget {
 }
 
 class _WorkSshMaintenanceSheet extends StatefulWidget {
-  const _WorkSshMaintenanceSheet({required this.node, this.deployerFactory});
+  const _WorkSshMaintenanceSheet({required this.node, required this.agent, this.deployerFactory});
 
   final WorkNode node;
+  final WorkDeployAgent agent;
   final WorkSshDeployer Function()? deployerFactory;
 
   @override
@@ -1064,7 +1534,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
   final TextEditingController _passphraseCtrl = TextEditingController();
   final TextEditingController _passwordCtrl = TextEditingController();
 
-  WorkSshAuthMode _authMode = WorkSshAuthMode.privateKey;
+  WorkSshAuthMode _authMode = WorkSshAuthMode.password;
   bool _obscurePassword = true;
   bool _running = false;
   String? _activeLabel;
@@ -1092,9 +1562,13 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
     toast(context, t('已导入 SSH 私钥文件', 'Imported SSH private key'));
   }
 
-  Future<void> _runCommand(String label, String command) async {
+  Future<void> _runAction(
+    String label,
+    String displayCommand,
+    Future<String> Function(WorkSshDeployer deployer, WorkSshDeployConfig cfg) action,
+  ) async {
     if (_running) return;
-    final host = _hostCtrl.text.trim();
+    final host = normalizeWorkSshHost(_hostCtrl.text);
     if (host.isEmpty) {
       setState(() => _error = t('请先填写服务器地址', 'Enter server host first'));
       return;
@@ -1113,7 +1587,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
       _running = true;
       _activeLabel = label;
       _error = null;
-      _outputLines = ['\$ $command', t('正在执行…', 'Executing…')];
+      _outputLines = ['\$ $displayCommand', t('正在执行…', 'Executing…')];
     });
 
     final cfg = WorkSshDeployConfig(
@@ -1124,22 +1598,24 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
       password: _authMode == WorkSshAuthMode.password ? _passwordCtrl.text : '',
       privateKeyPem: _authMode == WorkSshAuthMode.privateKey ? _keyCtrl.text.trim() : '',
       passphrase: _authMode == WorkSshAuthMode.privateKey ? _passphraseCtrl.text : '',
+      agent: widget.agent,
+      listenPort: widget.node.port > 0 ? widget.node.port : widget.agent.defaultPort,
     );
 
     try {
       final deployer = widget.deployerFactory?.call() ?? WorkSshDeployer();
-      final out = await deployer.runQuickCommand(cfg, command);
+      final out = await action(deployer, cfg);
       if (!mounted) return;
       final cleaned = out.replaceAll(RegExp(r'\x1B\[[0-9;]*[A-Za-z]'), '');
       final lines = const LineSplitter().convert(cleaned).where((l) => l.trim().isNotEmpty).toList();
       setState(() {
-        _outputLines = ['\$ $command', if (lines.isEmpty) t('(无输出)', '(no output)') else ...lines];
+        _outputLines = ['\$ $displayCommand', if (lines.isEmpty) t('(无输出)', '(no output)') else ...lines];
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _error = '$e';
-        _outputLines = ['\$ $command', '[error] $e'];
+        _outputLines = ['\$ $displayCommand', '[error] $e'];
       });
     } finally {
       if (mounted) setState(() => _running = false);
@@ -1151,13 +1627,40 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final media = MediaQuery.of(context);
+    final agent = widget.agent;
+    final agentColor = workDeployAgentColor(context, agent);
 
-    final commands = <(String, IconData, String, String)>[
-      ('status', Icons.info_outline_rounded, t('服务状态', 'Status'), 'mewhubctl status'),
-      ('doctor', Icons.health_and_safety_outlined, t('环境诊断', 'Doctor'), 'mewhubctl doctor'),
-      ('logs', Icons.article_outlined, t('最近日志', 'Logs (60)'), 'journalctl -u mewhubd -n 60 --no-pager'),
-      ('restart', Icons.restart_alt_rounded, t('重启服务', 'Restart'), 'mewhubctl restart || systemctl restart mewhubd'),
-    ];
+    final commands =
+        <(String, IconData, String, String, Future<String> Function(WorkSshDeployer, WorkSshDeployConfig))>[
+          (
+            'status',
+            Icons.info_outline_rounded,
+            t('服务状态', 'Status'),
+            WorkSshDeployer.buildStatusCommand(agent: agent),
+            (deployer, cfg) => deployer.fetchStatus(cfg, agent: agent),
+          ),
+          (
+            'doctor',
+            Icons.health_and_safety_outlined,
+            t('环境诊断', 'Doctor'),
+            WorkSshDeployer.buildDoctorCommand(agent: agent),
+            (deployer, cfg) => deployer.runDoctor(cfg, agent: agent),
+          ),
+          (
+            'logs',
+            Icons.article_outlined,
+            t('最近日志', 'Logs (60)'),
+            WorkSshDeployer.buildLogsCommand(agent: agent, lines: 60),
+            (deployer, cfg) => deployer.fetchLogs(cfg, agent: agent, lines: 60),
+          ),
+          (
+            'restart',
+            Icons.restart_alt_rounded,
+            t('重启服务', 'Restart'),
+            WorkSshDeployer.buildRestartCommand(agent: agent),
+            (deployer, cfg) => deployer.restartService(cfg, agent: agent),
+          ),
+        ];
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: media.size.height * 0.88),
@@ -1170,7 +1673,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
               padding: const EdgeInsets.fromLTRB(20, 0, 12, 10),
               child: Row(
                 children: [
-                  IconBadge(Icons.terminal_rounded, color: scheme.primary, size: 38),
+                  IconBadge(Icons.terminal_rounded, color: agentColor, size: 38),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
@@ -1181,6 +1684,16 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${agent.displayName} · ${agent.systemdUnit}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: 'monospace',
+                            color: scheme.onSurfaceVariant,
+                          ),
                         ),
                         Text(
                           t('凭据仅驻留内存，不写入磁盘', 'Credentials stay in memory only'),
@@ -1204,6 +1717,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                         flex: 5,
                         child: TextField(
                           controller: _hostCtrl,
+                          enabled: !_running,
                           autocorrect: false,
                           decoration: InputDecoration(isDense: true, labelText: t('主机', 'Host')),
                         ),
@@ -1213,6 +1727,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                         flex: 2,
                         child: TextField(
                           controller: _portCtrl,
+                          enabled: !_running,
                           keyboardType: TextInputType.number,
                           inputFormatters: [FilteringTextInputFormatter.digitsOnly],
                           decoration: InputDecoration(isDense: true, labelText: t('端口', 'Port')),
@@ -1223,6 +1738,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                         flex: 3,
                         child: TextField(
                           controller: _userCtrl,
+                          enabled: !_running,
                           autocorrect: false,
                           decoration: InputDecoration(isDense: true, labelText: t('用户', 'User')),
                         ),
@@ -1235,17 +1751,18 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                     child: SegmentedButton<WorkSshAuthMode>(
                       showSelectedIcon: false,
                       segments: [
-                        ButtonSegment(value: WorkSshAuthMode.privateKey, label: Text(t('SSH 密钥', 'SSH Key'))),
                         ButtonSegment(value: WorkSshAuthMode.password, label: Text(t('密码', 'Password'))),
+                        ButtonSegment(value: WorkSshAuthMode.privateKey, label: Text(t('SSH 私钥', 'SSH Key'))),
                       ],
                       selected: {_authMode},
-                      onSelectionChanged: (sel) => setState(() => _authMode = sel.first),
+                      onSelectionChanged: _running ? null : (sel) => setState(() => _authMode = sel.first),
                     ),
                   ),
                   const SizedBox(height: 10),
                   if (_authMode == WorkSshAuthMode.privateKey) ...[
                     TextField(
                       controller: _keyCtrl,
+                      enabled: !_running,
                       maxLines: 3,
                       minLines: 2,
                       autocorrect: false,
@@ -1257,13 +1774,14 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                         suffixIcon: IconButton(
                           tooltip: t('从文件导入密钥', 'Import key file'),
                           icon: const Icon(Icons.upload_file_rounded, size: 19),
-                          onPressed: _importKey,
+                          onPressed: _running ? null : _importKey,
                         ),
                       ),
                     ),
                     const SizedBox(height: 8),
                     TextField(
                       controller: _passphraseCtrl,
+                      enabled: !_running,
                       obscureText: true,
                       autocorrect: false,
                       decoration: InputDecoration(isDense: true, labelText: t('口令（可选）', 'Passphrase (optional)')),
@@ -1271,6 +1789,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                   ] else
                     TextField(
                       controller: _passwordCtrl,
+                      enabled: !_running,
                       obscureText: _obscurePassword,
                       autocorrect: false,
                       decoration: InputDecoration(
@@ -1290,7 +1809,7 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                       for (final item in commands)
                         FilledButton.tonalIcon(
                           key: ValueKey('ssh-maint-${item.$1}-btn'),
-                          onPressed: _running ? null : () => _runCommand(item.$3, item.$4),
+                          onPressed: _running ? null : () => _runAction(item.$3, item.$4, item.$5),
                           icon: _running && _activeLabel == item.$3
                               ? const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2))
                               : Icon(item.$2, size: 16),
@@ -1298,12 +1817,9 @@ class _WorkSshMaintenanceSheetState extends State<_WorkSshMaintenanceSheet> {
                         ),
                     ],
                   ),
-                  if (_error != null) ...[
-                    const SizedBox(height: 8),
-                    Text(_error!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
-                  ],
+                  if (_error != null) ...[const SizedBox(height: 8), WorkDeployErrorBox(message: _error!)],
                   const SizedBox(height: 12),
-                  _DarkTerminalBox(
+                  WorkDarkTerminalBox(
                     title: _activeLabel ?? t('维护输出终端', 'Maintenance output'),
                     lines: _outputLines,
                     height: 220,

@@ -12,6 +12,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'work_server_deploy_page.dart';
 import 'work_ssh_deploy_sheet.dart';
 
 /// Safely watches [WorkAppState] when present in the widget tree, returning
@@ -94,23 +95,32 @@ class _QuickCtlCommand {
   final String labelEn;
 }
 
-const _quickCtlCommands = <_QuickCtlCommand>[
-  _QuickCtlCommand(command: 'mewhubctl status', labelZh: '查看服务状态与连接信息', labelEn: 'Daemon status & endpoint'),
-  _QuickCtlCommand(command: 'mewhubctl doctor', labelZh: '检查环境、沙箱与资源诊断', labelEn: 'Environment & sandbox diagnostics'),
-  _QuickCtlCommand(command: 'mewhubctl pair', labelZh: '重新打印配对二维码与指纹', labelEn: 'Show pairing QR & fingerprint'),
-  _QuickCtlCommand(command: 'mewhubctl key rotate', labelZh: '轮换公网访问密钥', labelEn: 'Rotate access secret'),
-  _QuickCtlCommand(command: 'mewhubctl upgrade', labelZh: '在线升级远端拓展包', labelEn: 'Upgrade remote WorkPack'),
-  _QuickCtlCommand(command: 'mewhubctl rollback', labelZh: '一键回滚上一版本', labelEn: 'Roll back previous version'),
-];
+List<_QuickCtlCommand> _quickCtlCommandsFor(WorkDeployAgent agent) {
+  final prefix = agent == WorkDeployAgent.claude ? 'mewhubctl --agent claude' : 'mewhubctl';
+  return [
+    _QuickCtlCommand(command: '$prefix status', labelZh: '查看服务状态与连接信息', labelEn: 'Daemon status & endpoint'),
+    _QuickCtlCommand(command: '$prefix doctor', labelZh: '检查环境、沙箱与资源诊断', labelEn: 'Environment & sandbox diagnostics'),
+    _QuickCtlCommand(command: '$prefix pair', labelZh: '重新打印配对二维码与指纹', labelEn: 'Show pairing QR & fingerprint'),
+    _QuickCtlCommand(command: '$prefix key rotate', labelZh: '轮换公网访问密钥', labelEn: 'Rotate access secret'),
+    _QuickCtlCommand(command: '$prefix upgrade', labelZh: '在线升级远端拓展包', labelEn: 'Upgrade remote WorkPack'),
+    _QuickCtlCommand(command: '$prefix rollback', labelZh: '一键回滚上一版本', labelEn: 'Roll back previous version'),
+  ];
+}
 
 /// In-app remote server deployment card featuring SSH One-Click Auto-Deploy
 /// as the primary flow, paired with a collapsible manual CLI fallback,
 /// management command cheat sheet, and GitHub documentation links.
 class WorkInstallGuideCard extends StatefulWidget {
-  const WorkInstallGuideCard({super.key, this.compact = false, this.initialMirrorPrefix});
+  const WorkInstallGuideCard({
+    super.key,
+    this.compact = false,
+    this.initialMirrorPrefix,
+    this.initialAgent = WorkDeployAgent.codex,
+  });
 
   final bool compact;
   final String? initialMirrorPrefix;
+  final WorkDeployAgent initialAgent;
 
   @override
   State<WorkInstallGuideCard> createState() => _WorkInstallGuideCardState();
@@ -127,6 +137,8 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
   final TextEditingController _portCtrl = TextEditingController(text: '8443');
   final TextEditingController _domainCtrl = TextEditingController();
 
+  late WorkDeployAgent _agent;
+  bool _portManuallyEdited = false;
   WorkSshAuthMode _authMode = WorkSshAuthMode.privateKey;
   bool _obscurePassword = true;
   bool _obscurePassphrase = true;
@@ -146,6 +158,8 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
   @override
   void initState() {
     super.initState();
+    _agent = widget.initialAgent;
+    _portCtrl.text = '${_agent.defaultPort}';
     _mirrorPrefix = _normalizeMirror(widget.initialMirrorPrefix ?? '');
     if (widget.initialMirrorPrefix != null) {
       _mirrorInitialized = true;
@@ -170,6 +184,12 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
     super.didUpdateWidget(oldWidget);
     if (widget.initialMirrorPrefix != oldWidget.initialMirrorPrefix && widget.initialMirrorPrefix != null) {
       _mirrorPrefix = _normalizeMirror(widget.initialMirrorPrefix!);
+    }
+    if (widget.initialAgent != oldWidget.initialAgent) {
+      _agent = widget.initialAgent;
+      if (!_portManuallyEdited) {
+        _portCtrl.text = '${_agent.defaultPort}';
+      }
     }
   }
 
@@ -196,11 +216,25 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
 
   int get _resolvedPort {
     final parsed = int.tryParse(_portCtrl.text.trim());
-    if (parsed == null || parsed < 1 || parsed > 65535) return 8443;
+    if (parsed == null || parsed < 1 || parsed > 65535) return _agent.defaultPort;
     return parsed;
   }
 
+  String? get _portWarning => workDeployPortConflictWarning(_agent, _resolvedPort);
+
+  void _selectAgent(WorkDeployAgent next) {
+    if (next == _agent) return;
+    setState(() {
+      _agent = next;
+      if (!_portManuallyEdited) {
+        _portCtrl.text = '${next.defaultPort}';
+      }
+      _sshError = null;
+    });
+  }
+
   String get _installCommand => buildInstallCommand(
+    agent: _agent,
     port: _resolvedPort,
     domain: _domainCtrl.text.trim().isEmpty ? null : _domainCtrl.text.trim(),
     mirrorPrefix: _mirrorPrefix.isEmpty ? null : _mirrorPrefix,
@@ -263,6 +297,7 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
       password: _authMode == WorkSshAuthMode.password ? _passwordCtrl.text : '',
       privateKeyPem: _authMode == WorkSshAuthMode.privateKey ? _keyCtrl.text.trim() : '',
       passphrase: _authMode == WorkSshAuthMode.privateKey ? _passphraseCtrl.text : '',
+      agent: _agent,
       listenPort: _resolvedPort,
       domain: _domainCtrl.text.trim(),
       mirrorPrefix: _mirrorPrefix,
@@ -270,7 +305,7 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
       withDevTools: _withDevTools,
       nodeName: _nodeNameCtrl.text.trim(),
     );
-    await showWorkSshDeploySheet(context, initialConfig: config, autoStart: true);
+    await showWorkSshDeploySheet(context, initialConfig: config, initialAgent: _agent, autoStart: true);
   }
 
   List<MewDropdownOption<String>> _mirrorOptions() {
@@ -344,8 +379,8 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                     const SizedBox(height: 3),
                     Text(
                       t(
-                        '填入服务器 SSH 凭据，自动安装 mewhubd 与 Codex CLI 并免扫码完成端到端配对。凭据仅驻留内存。',
-                        'Connect via SSH to auto-install mewhubd & Codex CLI and pair securely without scanning QR codes.',
+                        '填入服务器 SSH 凭据，自动安装 mewhubd 与 ${_agent.displayName} 并免扫码完成端到端配对。凭据仅驻留内存。',
+                        'Connect via SSH to auto-install mewhubd & ${_agent.displayName} and pair securely without scanning QR codes.',
                       ),
                       style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
                     ),
@@ -354,7 +389,28 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
               ),
             ],
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              for (final option in WorkDeployAgent.values)
+                ChoiceChip(
+                  key: ValueKey('install-agent-chip-${option.wire}'),
+                  visualDensity: VisualDensity.compact,
+                  selected: _agent == option,
+                  showCheckmark: false,
+                  avatar: Icon(
+                    option == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded,
+                    size: 15,
+                    color: _agent == option ? workDeployAgentColor(context, option) : scheme.onSurfaceVariant,
+                  ),
+                  label: Text('${option.displayName} :${option.defaultPort}'),
+                  onSelected: (_) => _selectAgent(option),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
 
           // SSH Host / Port / Username / Optional Node Name
           Row(
@@ -564,9 +620,12 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                                 decoration: InputDecoration(
                                   isDense: true,
                                   labelText: t('端口', 'Port'),
-                                  hintText: '8443',
+                                  hintText: '${_agent.defaultPort}',
                                 ),
-                                onChanged: (_) => setState(() {}),
+                                onChanged: (raw) => setState(() {
+                                  final parsed = int.tryParse(raw.trim());
+                                  _portManuallyEdited = parsed != null && parsed != _agent.defaultPort;
+                                }),
                               ),
                             ),
                             const SizedBox(width: 8),
@@ -585,6 +644,17 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                             ),
                           ],
                         ),
+                        if (_portWarning != null) ...[
+                          const SizedBox(height: 8),
+                          WorkDeployWarningBanner(
+                            message: _portWarning!,
+                            fixLabel: t('改用 :${_agent.defaultPort}', 'Use :${_agent.defaultPort}'),
+                            onFix: () => setState(() {
+                              _portManuallyEdited = false;
+                              _portCtrl.text = '${_agent.defaultPort}';
+                            }),
+                          ),
+                        ],
                         const SizedBox(height: 10),
                         MewDropdownField<String>(
                           key: const ValueKey('install-mirror-dropdown'),
@@ -636,7 +706,29 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
               key: const ValueKey('install-ssh-deploy-btn'),
               onPressed: () => unawaited(_launchSshAutoDeploy()),
               icon: const Icon(Icons.rocket_launch_rounded, size: 18),
-              label: Text(t('连接服务器并一键自动部署', 'Connect & Auto-Deploy')),
+              label: Text(
+                t('部署 ${_agent.displayName} (:$_resolvedPort)', 'Deploy ${_agent.displayName} (:$_resolvedPort)'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+          SizedBox(
+            width: double.infinity,
+            child: TextButton.icon(
+              key: const ValueKey('install-open-deploy-center-btn'),
+              onPressed: () => Navigator.of(context).pushNamed(
+                '/work/deploy',
+                arguments: WorkServerDeployArgs(
+                  initialAgent: _agent,
+                  prefillHost: _hostCtrl.text.trim().isEmpty ? null : _hostCtrl.text.trim(),
+                  prefillPort: int.tryParse(_sshPortCtrl.text.trim()),
+                  prefillUser: _userCtrl.text.trim().isEmpty ? null : _userCtrl.text.trim(),
+                ),
+              ),
+              icon: const Icon(Icons.open_in_new_rounded, size: 16),
+              label: Text(t('打开完整部署中心', 'Open full Deploy Center')),
             ),
           ),
 
@@ -817,7 +909,7 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                               ? Padding(
                                   padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
                                   child: Text(
-                                    buildSetupGuideSummary(zh: I18n.isZh),
+                                    buildSetupGuideSummary(zh: I18n.isZh, agent: _agent),
                                     style: theme.textTheme.bodySmall?.copyWith(
                                       color: scheme.onSurfaceVariant,
                                       height: 1.55,
@@ -840,7 +932,12 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    t('常用管理命令速查（mewhubctl）', 'Management commands cheat sheet (mewhubctl)'),
+                                    _agent == WorkDeployAgent.claude
+                                        ? t(
+                                            '常用管理命令速查（mewhubctl --agent claude）',
+                                            'Management commands cheat sheet (mewhubctl --agent claude)',
+                                          )
+                                        : t('常用管理命令速查（mewhubctl）', 'Management commands cheat sheet (mewhubctl)'),
                                     style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
                                   ),
                                 ),
@@ -861,7 +958,7 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                                   child: Column(
                                     crossAxisAlignment: CrossAxisAlignment.stretch,
                                     children: [
-                                      for (final item in _quickCtlCommands)
+                                      for (final item in _quickCtlCommandsFor(_agent))
                                         Padding(
                                           padding: const EdgeInsets.only(bottom: 6),
                                           child: Container(
@@ -911,7 +1008,8 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                                         alignment: Alignment.centerRight,
                                         child: TextButton.icon(
                                           key: const ValueKey('install-copy-cheatsheet-btn'),
-                                          onPressed: () => _copyCommand(buildManagementCommandsCheatSheet()),
+                                          onPressed: () =>
+                                              _copyCommand(buildManagementCommandsCheatSheet(agent: _agent)),
                                           icon: const Icon(Icons.copy_all_rounded, size: 17),
                                           label: Text(t('复制完整速查表', 'Copy full cheat sheet')),
                                         ),

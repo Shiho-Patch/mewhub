@@ -251,7 +251,7 @@ class SettingsPage extends StatelessWidget {
                   ),
                   nav(
                     Icons.tune_rounded,
-                    t('Codex 策略与 Ultra 模式', 'Codex Policy & Ultra Mode'),
+                    t('Agent 策略与 Ultra 模式', 'Agent Policy & Ultra Mode'),
                     '/work/preferences',
                     color: cAmber,
                     subtitle: workPrefSubtitle,

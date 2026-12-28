@@ -993,3 +993,233 @@ func TestV231DefaultAgentsMDChildIsolationCollabAndWarnings(t *testing.T) {
 	}
 }
 
+func TestResolveClaudeBinary(t *testing.T) {
+	root := t.TempDir()
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("MEWHUB_HOME", "")
+	t.Setenv("PATH", t.TempDir())
+
+	// Missing everywhere -> "".
+	if got := ResolveClaudeBinary("", root); got != "" {
+		t.Fatalf("expected empty when missing, got %q", got)
+	}
+
+	// Directory matching candidate name must be ignored.
+	dirCandidate := filepath.Join(root, "current", "bin", "claude")
+	if err := os.MkdirAll(dirCandidate, 0o755); err != nil {
+		t.Fatalf("mkdir dirCandidate: %v", err)
+	}
+	if got := ResolveClaudeBinary("", root); got != "" {
+		t.Fatalf("directory candidate must be ignored, got %q", got)
+	}
+
+	// $MEWHUB_HOME/bin/claude fallback when current/bin/claude is unusable.
+	mhBin := filepath.Join(root, "bin", "claude")
+	if err := os.MkdirAll(filepath.Dir(mhBin), 0o755); err != nil {
+		t.Fatalf("mkdir mhBin: %v", err)
+	}
+	if err := os.WriteFile(mhBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write mhBin: %v", err)
+	}
+	if got := ResolveClaudeBinary("", root); got != mhBin {
+		t.Fatalf("ResolveClaudeBinary = %q, want %q", got, mhBin)
+	}
+
+	// Explicit path takes precedence.
+	expBin := filepath.Join(t.TempDir(), "custom-claude")
+	if err := os.WriteFile(expBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write expBin: %v", err)
+	}
+	if got := ResolveClaudeBinary(expBin, root); got != expBin {
+		t.Fatalf("explicit ResolveClaudeBinary = %q, want %q", got, expBin)
+	}
+
+	// User ~/.claude/local/claude and PATH fallback.
+	localClaude := filepath.Join(fakeHome, ".claude", "local", "claude")
+	if err := os.MkdirAll(filepath.Dir(localClaude), 0o755); err != nil {
+		t.Fatalf("mkdir localClaude: %v", err)
+	}
+	if err := os.WriteFile(localClaude, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write localClaude: %v", err)
+	}
+	if got := ResolveClaudeBinary("", ""); got != localClaude {
+		// On machines with /usr/local/bin/claude or /usr/local/node/bin/claude installed, allow those higher-priority system paths.
+		if got != "/usr/local/bin/claude" && got != "/usr/local/node/bin/claude" {
+			t.Fatalf("home ResolveClaudeBinary = %q, want %q", got, localClaude)
+		}
+	}
+
+	// PATH lookup when explicit is bare name.
+	pathDir := t.TempDir()
+	pathBin := filepath.Join(pathDir, "my-claude-cli")
+	if err := os.WriteFile(pathBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write pathBin: %v", err)
+	}
+	t.Setenv("PATH", pathDir)
+	if got := ResolveClaudeBinary("my-claude-cli", ""); got != pathBin {
+		t.Fatalf("PATH ResolveClaudeBinary = %q, want %q", got, pathBin)
+	}
+}
+
+func TestDetectClaudeVersion(t *testing.T) {
+	if got := DetectClaudeVersion(context.Background(), ""); got != "" {
+		t.Fatalf("empty binary should return empty version, got %q", got)
+	}
+	dir := t.TempDir()
+	okBin := filepath.Join(dir, "claude-ok")
+	if err := os.WriteFile(okBin, []byte("#!/bin/sh\necho '2.1.76 (Claude Code)'\n"), 0o755); err != nil {
+		t.Fatalf("write okBin: %v", err)
+	}
+	if got := DetectClaudeVersion(context.Background(), okBin); got != "2.1.76" {
+		t.Fatalf("DetectClaudeVersion(okBin) = %q, want 2.1.76", got)
+	}
+
+	preBin := filepath.Join(dir, "claude-pre")
+	if err := os.WriteFile(preBin, []byte("#!/bin/sh\necho 'v2.4.0-beta.1'\n"), 0o755); err != nil {
+		t.Fatalf("write preBin: %v", err)
+	}
+	if got := DetectClaudeVersion(context.Background(), preBin); got != "2.4.0-beta.1" {
+		t.Fatalf("DetectClaudeVersion(preBin) = %q, want 2.4.0-beta.1", got)
+	}
+
+	failBin := filepath.Join(dir, "claude-fail")
+	if err := os.WriteFile(failBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write failBin: %v", err)
+	}
+	if got := DetectClaudeVersion(context.Background(), failBin); got != "" {
+		t.Fatalf("DetectClaudeVersion(failBin) = %q, want empty", got)
+	}
+
+	garbageBin := filepath.Join(dir, "claude-garbage")
+	if err := os.WriteFile(garbageBin, []byte("#!/bin/sh\necho 'not a version'\n"), 0o755); err != nil {
+		t.Fatalf("write garbageBin: %v", err)
+	}
+	if got := DetectClaudeVersion(context.Background(), garbageBin); got != "" {
+		t.Fatalf("DetectClaudeVersion(garbageBin) = %q, want empty", got)
+	}
+}
+
+func TestNormalizeClaudePermissionMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"plan", "plan"},
+		{" PLAN ", "plan"},
+		{"full_bypass", "bypassPermissions"},
+		{"never", "bypassPermissions"},
+		{"yolo", "bypassPermissions"},
+		{"sandbox_auto", "acceptEdits"},
+		{"ask", "default"},
+		{"", "default"},
+		{"unknown", "default"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeClaudePermissionMode(tc.in); got != tc.want {
+			t.Fatalf("NormalizeClaudePermissionMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestBuildClaudeSubprocessEnvZeroLeakAndPinning(t *testing.T) {
+	fakeHome := t.TempDir()
+	optNode := filepath.Join(fakeHome, ".local", "opt", "node", "bin")
+	localBin := filepath.Join(fakeHome, ".local", "bin")
+	for _, d := range []string{optNode, localBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-secret")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "stale-auth-token")
+	t.Setenv("GEMINI_API_KEY", "AIza-secret")
+	t.Setenv("GOOGLE_API_KEY", "google-secret")
+	t.Setenv("OPENROUTER_API_KEY", "or-secret")
+	t.Setenv("ANTHROPIC_FOUNDRY_API_KEY", "foundry-secret")
+	t.Setenv("CLAUDE_CODE_USE_BEDROCK", "1")
+	t.Setenv("IS_SANDBOX", "1")
+
+	claudeCfg := t.TempDir()
+	cfg := LaunchConfig{
+		ProxyAddr:       "127.0.0.1:42100",
+		ProviderID:      "p-gemini/v1/",
+		ModelID:         "gemini-2.5-pro",
+		ReasoningEffort: "high",
+		SessionToken:    "mht_v1.s1.ephemeral",
+		ApprovalPolicy:  "ask",
+		ExtraEnv:        []string{"ANTHROPIC_AUTH_TOKEN=injected-stale", "CUSTOM_OK=yes"},
+	}
+
+	toMap := func(env []string) map[string]string {
+		m := make(map[string]string, len(env))
+		for _, kv := range env {
+			if eq := strings.IndexByte(kv, '='); eq > 0 {
+				m[kv[:eq]] = kv[eq+1:]
+			}
+		}
+		return m
+	}
+
+	envAsk := toMap(BuildClaudeSubprocessEnv(cfg, claudeCfg, "", "", ""))
+	for _, banned := range []string{
+		"OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+		"OPENROUTER_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "CLAUDE_CODE_USE_BEDROCK", "IS_SANDBOX",
+	} {
+		if _, leaked := envAsk[banned]; leaked {
+			t.Fatalf("expected %s to be scrubbed from Claude env, got %q", banned, envAsk[banned])
+		}
+	}
+	wantPairs := map[string]string{
+		"ANTHROPIC_BASE_URL":                       "http://127.0.0.1:42100/p/p-gemini",
+		"ANTHROPIC_API_KEY":                        "mht_v1.s1.ephemeral",
+		"CLAUDE_CONFIG_DIR":                        claudeCfg,
+		"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+		"DISABLE_TELEMETRY":                        "1",
+		"DISABLE_ERROR_REPORTING":                  "1",
+		"DISABLE_AUTOUPDATER":                      "1",
+		"NO_PROXY":                                 "127.0.0.1,localhost,::1",
+		"ANTHROPIC_MODEL":                          "gemini-2.5-pro",
+		"ANTHROPIC_SMALL_FAST_MODEL":               "gemini-2.5-pro",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":            "gemini-2.5-pro",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL":           "gemini-2.5-pro",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":             "gemini-2.5-pro",
+		"MAX_THINKING_TOKENS":                      "20000",
+		"CUSTOM_OK":                                "yes",
+	}
+	for k, want := range wantPairs {
+		if got := envAsk[k]; got != want {
+			t.Fatalf("env[%s] = %q, want %q", k, got, want)
+		}
+	}
+	for _, dir := range []string{"/usr/local/node/bin", "/usr/local/go/bin", "/usr/local/bin", optNode, localBin} {
+		if !strings.Contains(envAsk["PATH"], dir) {
+			t.Fatalf("expected PATH %q to include %q", envAsk["PATH"], dir)
+		}
+	}
+
+	// Verify effort mapping and full_bypass IS_SANDBOX=1 override.
+	effortCases := map[string]string{
+		"low":    "4096",
+		"medium": "10000",
+		"high":   "20000",
+		"xhigh":  "31999",
+		"max":    "31999",
+		"ultra":  "31999",
+	}
+	for eff, wantTok := range effortCases {
+		m := toMap(BuildClaudeSubprocessEnv(cfg, claudeCfg, "custom-model", eff, "full_bypass"))
+		if m["MAX_THINKING_TOKENS"] != wantTok {
+			t.Fatalf("effort %q: MAX_THINKING_TOKENS = %q, want %q", eff, m["MAX_THINKING_TOKENS"], wantTok)
+		}
+		if m["ANTHROPIC_MODEL"] != "custom-model" || m["ANTHROPIC_DEFAULT_OPUS_MODEL"] != "custom-model" {
+			t.Fatalf("model override failed for effort %q: %+v", eff, m)
+		}
+		if m["IS_SANDBOX"] != "1" {
+			t.Fatalf("expected IS_SANDBOX=1 for full_bypass")
+		}
+	}
+}

@@ -2176,15 +2176,7 @@ func (s *Server) fallbackUpdatePolicy() updater.UpdatePolicy {
 func (s *Server) handlePackStatus(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	if s.updater == nil {
 		policy := s.fallbackUpdatePolicy()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"current_version":  s.packVersion,
-			"codex_version":    s.codexVersion,
-			"channel":          policy.Channel,
-			"protocol_version": protocol.ProtocolVersion,
-			"state":            "confirmed",
-			"update_available": false,
-			"policy":           policy,
-		})
+		writeJSON(w, http.StatusOK, s.fallbackPackStatus(policy))
 		return
 	}
 	if r.URL.Query().Get("check") == "1" {
@@ -2203,15 +2195,8 @@ func (s *Server) handleGetUpdatePolicy(w http.ResponseWriter, _ *http.Request, _
 	if s.updater == nil {
 		policy := s.fallbackUpdatePolicy()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"policy": policy,
-			"pack_status": updater.PackStatus{
-				CurrentVersion:  s.packVersion,
-				CodexVersion:    s.codexVersion,
-				Channel:         policy.Channel,
-				ProtocolVersion: protocol.ProtocolVersion,
-				State:           "confirmed",
-				Policy:          policy,
-			},
+			"policy":      policy,
+			"pack_status": s.fallbackPackStatus(policy),
 		})
 		return
 	}
@@ -2291,14 +2276,7 @@ func (s *Server) handlePutUpdatePolicy(w http.ResponseWriter, r *http.Request, _
 		policy = s.updater.SetPolicy(policy)
 		packStatus = s.updater.Status()
 	} else {
-		packStatus = updater.PackStatus{
-			CurrentVersion:  s.packVersion,
-			CodexVersion:    s.codexVersion,
-			Channel:         policy.Channel,
-			ProtocolVersion: protocol.ProtocolVersion,
-			State:           "confirmed",
-			Policy:          policy,
-		}
+		packStatus = s.fallbackPackStatus(policy)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -2401,6 +2379,19 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 			"pack_status": s.updater.Status(),
 		})
 		return
+	}
+	if !req.Force && targetVersion == "" && manifest != nil {
+		st := s.updater.Status()
+		curVer := strings.TrimSpace(st.CurrentVersion)
+		if curVer != "" && updater.CompareSemver(manifest.PackVersion, curVer) <= 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":                 true,
+				"already_up_to_date": true,
+				"restarting":         false,
+				"pack_status":        st,
+			})
+			return
+		}
 	}
 	if err := s.updater.ApplyFromManifest(applyCtx, *manifest, "", mirror); err != nil {
 		status := http.StatusInternalServerError

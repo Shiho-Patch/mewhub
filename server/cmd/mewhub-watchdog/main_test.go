@@ -403,3 +403,93 @@ func TestWatchdogSymlinkSwitchWaitsForGracefulExit(t *testing.T) {
 	}
 }
 
+func TestWatchdogSafePortReadyzAndChildEnv(t *testing.T) {
+	portCases := [][2]int{
+		{0, 8444},
+		{-1, 8444},
+		{8443, 8444},
+		{8445, 8446},
+		{65535, 65534},
+		{70000, 65534},
+	}
+	for _, tc := range portCases {
+		if got := watchdogSafePort(tc[0]); got != tc[1] {
+			t.Fatalf("watchdogSafePort(%d) = %d, want %d", tc[0], got, tc[1])
+		}
+	}
+
+	claudeHome := t.TempDir()
+	dataDir := filepath.Join(claudeHome, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "config.json"), []byte(`{"listen_port":8445,"behind_proxy":true}`), 0o600); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+
+	if got := resolveSafeAddr(claudeHome, "127.0.0.1:8444", false); got != "127.0.0.1:8446" {
+		t.Fatalf("expected derived safe-addr 127.0.0.1:8446, got %q", got)
+	}
+	if got := resolveSafeAddr(claudeHome, "127.0.0.1:9999", true); got != "127.0.0.1:9999" {
+		t.Fatalf("expected explicit safe-addr 127.0.0.1:9999, got %q", got)
+	}
+	if got := resolveSafeAddr(claudeHome, "", true); got != "" {
+		t.Fatalf("expected explicit empty safe-addr to stay empty, got %q", got)
+	}
+
+	sup := newSupervisor(claudeHome, "", 2*time.Second, 2*time.Second)
+	if got := sup.resolveReadyzURL(); got != "http://127.0.0.1:8445/readyz" {
+		t.Fatalf("expected http://127.0.0.1:8445/readyz, got %q", got)
+	}
+
+	emptyHome := t.TempDir()
+	if got := resolveSafeAddr(emptyHome, "127.0.0.1:8444", false); got != "127.0.0.1:8444" {
+		t.Fatalf("expected default safe-addr 127.0.0.1:8444 for empty custom home, got %q", got)
+	}
+	if _, ok := loadMinimalNodeConfig(emptyHome); ok {
+		t.Fatalf("expected non-/opt/mewhub home without config.json not to load fallback config")
+	}
+
+	env := buildChildEnv([]string{"PATH=/usr/bin:/bin", "FOO=bar", "MEWHUB_HOME=/old"}, claudeHome)
+	var pathVal, homeVal, noProxyVal string
+	for _, kv := range env {
+		switch {
+		case strings.HasPrefix(kv, "PATH="):
+			pathVal = strings.TrimPrefix(kv, "PATH=")
+		case strings.HasPrefix(kv, "MEWHUB_HOME="):
+			homeVal = strings.TrimPrefix(kv, "MEWHUB_HOME=")
+		case strings.HasPrefix(kv, "NO_PROXY="):
+			noProxyVal = strings.TrimPrefix(kv, "NO_PROXY=")
+		}
+	}
+	if homeVal != claudeHome {
+		t.Fatalf("expected MEWHUB_HOME=%s, got %q", claudeHome, homeVal)
+	}
+	if noProxyVal != "127.0.0.1,localhost,::1" {
+		t.Fatalf("unexpected NO_PROXY=%q", noProxyVal)
+	}
+	for _, wantDir := range []string{"/usr/local/node/bin", "/usr/local/go/bin", "/usr/local/bin", "/usr/bin", "/bin"} {
+		found := false
+		for _, p := range filepath.SplitList(pathVal) {
+			if p == wantDir {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing %s in child PATH %q", wantDir, pathVal)
+		}
+	}
+
+	// Verify idempotency when required dirs are already present.
+	env2 := buildChildEnv([]string{"PATH=/usr/local/node/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin"}, claudeHome)
+	for _, kv := range env2 {
+		if strings.HasPrefix(kv, "PATH=") {
+			if got := strings.TrimPrefix(kv, "PATH="); got != "/usr/local/node/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin" {
+				t.Fatalf("expected unchanged PATH when required dirs present, got %q", got)
+			}
+		}
+	}
+}
+
+

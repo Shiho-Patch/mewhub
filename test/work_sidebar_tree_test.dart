@@ -397,7 +397,7 @@ void main() {
 
       // Compact coding engine pill shown on SidebarQuickNodeSwitcher.
       expect(find.byKey(const ValueKey('sidebar-quick-node-engine-badge')), findsOneWidget);
-      expect(find.text('Codex'), findsWidgets);
+      expect(find.text('Codex CLI'), findsWidgets);
 
       // Collapsed visual state: closed folder icon & tasks hidden.
       expect(find.byKey(const ValueKey('work-folder-ws-main')), findsOneWidget);

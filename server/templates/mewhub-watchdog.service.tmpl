@@ -1,5 +1,5 @@
 [Unit]
-Description=MewHub Work Mode Safe-Mode Watchdog (mewhub-watchdog)
+Description=MewHub Work Mode Safe-Mode Watchdog ({{if .AgentLabel}}{{.AgentLabel}}{{else}}mewhub-watchdog{{end}})
 Documentation=https://github.com/mizaawa/mewhub/blob/main/docs/work-mode.md
 After=network-online.target
 Wants=network-online.target
@@ -10,7 +10,7 @@ User={{.ServiceUser}}
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
 Environment="PATH=/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
+ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}{{if .SafePort}} --safe-addr 127.0.0.1:{{.SafePort}}{{end}}
 Restart=always
 RestartSec=2
 LimitNOFILE=65536

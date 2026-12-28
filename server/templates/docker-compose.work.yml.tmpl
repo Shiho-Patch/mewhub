@@ -1,17 +1,18 @@
 services:
-  mewhub-work:
+  {{if .ContainerName}}{{.ContainerName}}{{else}}mewhub-work{{end}}:
     image: debian:bookworm-slim
-    container_name: mewhub-work
+    container_name: {{if .ContainerName}}{{.ContainerName}}{{else}}mewhub-work{{end}}
     restart: unless-stopped
     ports:
       - "{{.Port}}:{{.Port}}"
     environment:
       MEWHUB_HOME: /opt/mewhub
       NO_PROXY: "127.0.0.1,localhost,::1"
+      PATH: "/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     volumes:
       - "{{.HomeDir}}:/opt/mewhub"
       - "{{.WorkspaceDir}}:/workspace"
-    command: ["/opt/mewhub/current/bin/mewhub-watchdog", "--home", "/opt/mewhub"]
+    command: ["/opt/mewhub/current/bin/mewhub-watchdog", "--home", "/opt/mewhub"{{if .SafePort}}, "--safe-addr", "127.0.0.1:{{.SafePort}}"{{end}}]
     security_opt:
       - no-new-privileges:true
     tmpfs:

@@ -208,6 +208,31 @@ func TestPairURIRoundTrip(t *testing.T) {
 	if parsed.NodeName != "tokyo-vps" || parsed.AccessSecret != "mew_live_secret" || parsed.Port != 8443 {
 		t.Fatalf("parsed mismatch: %+v", parsed)
 	}
+	if parsed.AgentKind != "" || parsed.EngineID != "" {
+		t.Fatalf("expected empty optional agent fields for legacy payload, got %+v", parsed)
+	}
+
+	claudeURI, err := BuildPairURI(PairPayload{
+		NodeID:       "ed25519:claude",
+		NodeName:     "tokyo-claude",
+		Address:      "203.0.113.10",
+		Port:         8445,
+		UseTLS:       true,
+		E2EEPub:      "x25519pub",
+		AccessSecret: "mew_live_claude",
+		AgentKind:    "claude",
+		EngineID:     "claude-code",
+	})
+	if err != nil {
+		t.Fatalf("BuildPairURI(claude): %v", err)
+	}
+	parsedClaude, err := ParsePairURI(claudeURI)
+	if err != nil {
+		t.Fatalf("ParsePairURI(claude): %v", err)
+	}
+	if parsedClaude.AgentKind != "claude" || parsedClaude.EngineID != "claude-code" || parsedClaude.Port != 8445 {
+		t.Fatalf("claude pair payload mismatch: %+v", parsedClaude)
+	}
 }
 
 func TestDPoPPercentEncodedPath(t *testing.T) {

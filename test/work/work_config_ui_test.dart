@@ -18,6 +18,7 @@ import 'package:mewhub/ui/work/work_install_guide_card.dart';
 import 'package:mewhub/ui/work/work_node_detail_page.dart';
 import 'package:mewhub/ui/work/work_nodes_page.dart';
 import 'package:mewhub/ui/work/work_preferences_page.dart';
+import 'package:mewhub/ui/work/work_server_deploy_page.dart';
 import 'package:mewhub/ui/work/work_sync_overview_page.dart';
 import 'package:mewhub/work/work.dart';
 import 'package:path/path.dart' as p;
@@ -301,7 +302,9 @@ void main() {
   });
 
   group('WorkNodesPage & WorkNodeConnectPage', () {
-    testWidgets('empty WorkNodesPage embeds WorkInstallGuideCard and renders configured node badges', (tester) async {
+    testWidgets('WorkNodesPage separates deploy/connect CTAs from WorkInstallGuideCard and renders node badges', (
+      tester,
+    ) async {
       tester.view.physicalSize = const Size(412, 915);
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.reset);
@@ -309,11 +312,12 @@ void main() {
       await tester.pumpWidget(wrapApp(const WorkNodesPage()));
       await tester.pumpAndSettle();
 
-      expect(find.byType(WorkInstallGuideCard), findsOneWidget);
+      expect(find.byType(WorkInstallGuideCard), findsNothing);
+      expect(find.byKey(const ValueKey('work-nodes-ssh-deploy-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-nodes-empty-add-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-nodes-tutorial-btn')), findsOneWidget);
 
-      // Add a node with update available and verify card rendering
+      // Add a node with update available and verify card rendering + top deploy/connect bar
       final node = WorkNode(
         id: 'node-tokyo',
         name: 'Tokyo VPS',
@@ -328,8 +332,13 @@ void main() {
       await tester.runAsync(() => work.saveNode(node));
       await tester.pumpAndSettle();
 
+      expect(find.byType(WorkInstallGuideCard), findsNothing);
+      expect(find.byKey(const ValueKey('work-nodes-deploy-btn')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-nodes-connect-btn')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-node-card-node-tokyo')), findsOneWidget);
       expect(find.text('Tokyo VPS'), findsOneWidget);
+      expect(find.text('Codex CLI'), findsOneWidget);
+      expect(find.text('tokyo.example.com:8443'), findsOneWidget);
       expect(find.text('36ms'), findsOneWidget);
       expect(find.text('Tier-S'), findsOneWidget);
       expect(find.text('WorkPack 2.0.0'), findsOneWidget);
@@ -359,6 +368,12 @@ void main() {
       await tester.pumpWidget(wrapApp(const WorkNodeConnectPage()));
       await tester.pumpAndSettle();
 
+      // Quick port chips and deploy-center link are present without embedded install guide clutter.
+      expect(find.byType(WorkInstallGuideCard), findsNothing);
+      expect(find.byKey(const ValueKey('work-connect-port-8443')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-connect-port-8445')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-connect-goto-deploy-btn')), findsOneWidget);
+
       await tester.tap(find.byKey(const ValueKey('work-connect-paste-uri-btn')));
       await tester.pumpAndSettle();
 
@@ -370,6 +385,8 @@ void main() {
       expect(addrField.controller!.text, 'sg.example.com:9443');
       expect(secretField.controller!.text, 'mew_live_qr_secret');
       expect(find.byKey(const ValueKey('work-connect-pinned-fp-badge')), findsOneWidget);
+      expect(find.text('sg.example.com:9443'), findsWidgets);
+      expect(find.text('TLS 指纹 $_expectedShortFingerprint'), findsOneWidget);
 
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpWidget(const SizedBox.shrink());
@@ -775,7 +792,7 @@ void main() {
       expect(find.text('云电脑节点'), findsOneWidget);
       expect(find.text('GitHub 集成'), findsOneWidget);
       expect(find.text('密钥与配置同步'), findsOneWidget);
-      expect(find.text('Codex 策略与 Ultra 模式'), findsOneWidget);
+      expect(find.text('Agent 策略与 Ultra 模式'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       // With WorkAppState populated
@@ -870,6 +887,8 @@ void main() {
       for (final page in <Widget>[
         const WorkNodesPage(),
         const WorkNodeConnectPage(),
+        const WorkServerDeployPage(),
+        const WorkServerDeployPage(args: WorkServerDeployArgs(initialMode: WorkDeployMode.manual)),
         const WorkNodeDetailPage(nodeId: 'node-narrow'),
         const WorkSyncOverviewPage(),
         const WorkPreferencesPage(),

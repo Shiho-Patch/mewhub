@@ -97,6 +97,8 @@ class WorkPairPayload {
     this.certPinShort = '',
     this.e2eePub = '',
     this.accessSecret = '',
+    this.agentKind = '',
+    this.engineId = '',
   });
 
   final int v;
@@ -110,6 +112,8 @@ class WorkPairPayload {
   final String certPinShort;
   final String e2eePub;
   final String accessSecret;
+  final String agentKind;
+  final String engineId;
 
   /// Resolved host/address suitable for auto-filling the Add Node form.
   String get resolvedAddress {
@@ -145,6 +149,25 @@ class WorkPairPayload {
     return useTls;
   }
 
+  /// Resolved coding engine ID (`'claude-code'` vs `'codex-appserver'`).
+  String get resolvedEngineId {
+    final kind = agentKind.trim().toLowerCase();
+    final engine = engineId.trim().toLowerCase();
+    if (kind == 'claude' || kind == 'claude-code' || kind == 'claude_code') {
+      return 'claude-code';
+    }
+    if (engine == 'claude-code' || engine == 'claude') {
+      return 'claude-code';
+    }
+    if (kind.isEmpty && engine.isEmpty && resolvedPort == 8445) {
+      return 'claude-code';
+    }
+    return 'codex-appserver';
+  }
+
+  /// Resolved deploy agent wire identifier (`'claude'` vs `'codex'`).
+  String get resolvedAgentKind => resolvedEngineId == 'claude-code' ? 'claude' : 'codex';
+
   String get normalizedCertPin => normalizeSpkiPin(certPin);
 
   String get shortFingerprint => certPinShort.isNotEmpty ? certPinShort : formatShortFingerprint(certPin);
@@ -161,6 +184,8 @@ class WorkPairPayload {
     certPinShort: asStr(j['cert_pin_short']),
     e2eePub: asStr(j['e2ee_pub']),
     accessSecret: asStr(j['access_secret'] ?? j['pair_token']),
+    agentKind: asStr(j['agent_kind'] ?? j['agentKind']),
+    engineId: asStr(j['engine_id'] ?? j['engineId']),
   );
 
   Map<String, dynamic> toJson() => {
@@ -175,6 +200,8 @@ class WorkPairPayload {
     if (certPinShort.isNotEmpty) 'cert_pin_short': certPinShort,
     'e2ee_pub': e2eePub,
     if (accessSecret.isNotEmpty) 'access_secret': accessSecret,
+    if (agentKind.isNotEmpty) 'agent_kind': agentKind,
+    if (engineId.isNotEmpty) 'engine_id': engineId,
   };
 }
 

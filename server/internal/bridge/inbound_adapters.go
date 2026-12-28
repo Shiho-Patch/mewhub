@@ -2,8 +2,11 @@ package bridge
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -109,7 +112,11 @@ func (p *Proxy) authorizeProviderRequest(
 }
 
 func resolveModelConfig(provider vault.ProviderEntry, req map[string]any) (string, *vault.ModelEntry) {
-	modelID := asString(req["model"])
+	rawModel := asString(req["model"])
+	modelID := strings.TrimSpace(rawModel)
+	if modelID != rawModel {
+		req["model"] = modelID
+	}
 	var modelCfg *vault.ModelEntry
 	for i := range provider.Models {
 		if provider.Models[i].ID == modelID || (provider.Models[i].LocalID != "" && provider.Models[i].LocalID == modelID) || slices.Contains(provider.Models[i].AliasLocalIDs, modelID) {
@@ -1120,6 +1127,183 @@ func (a *chatSSEAdapter) Finish(usage UsageEvent) {
 	}
 }
 
+// handleAnthropicCountTokens implements POST /p/{provider_id}/v1/messages/count_tokens.
+// It authenticates the MewHub session token, parses the request safely, and
+// returns a local UTF-8 heuristic token estimate without making upstream calls.
+func (p *Proxy) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
+	scrubber := p.newScrubber()
+	if _, ok := p.authenticateRequest(r); !ok {
+		writeBridgeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired MewHub session token", scrubber)
+		return
+	}
+
+	if r.Body == nil {
+		writeBridgeError(w, http.StatusBadRequest, "invalid_json", "request body is empty", scrubber)
+		return
+	}
+	const maxCountTokensBody = 32 << 20
+	r.Body = http.MaxBytesReader(w, r.Body, maxCountTokensBody)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeBridgeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size", scrubber)
+			return
+		}
+		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+		return
+	}
+	if len(bytes.TrimSpace(bodyBytes)) == 0 {
+		writeBridgeError(w, http.StatusBadRequest, "invalid_json", "request body is empty", scrubber)
+		return
+	}
+	var req map[string]any
+	if err := json.Unmarshal(bodyBytes, &req); err != nil || req == nil {
+		msg := "invalid JSON object"
+		if err != nil {
+			msg = err.Error()
+		}
+		writeBridgeError(w, http.StatusBadRequest, "invalid_json", msg, scrubber)
+		return
+	}
+
+	inputTokens := estimateAnthropicInputTokens(req)
+	writeScrubbedJSON(w, http.StatusOK, map[string]any{
+		"input_tokens": inputTokens,
+	}, scrubber)
+}
+
+func estimateAnthropicInputTokens(req map[string]any) int64 {
+	var total int64
+
+	if sys, ok := req["system"]; ok && sys != nil {
+		total += estimateAnthropicContentTokens(sys)
+	}
+
+	if msgs, ok := req["messages"].([]any); ok {
+		for _, rawMsg := range msgs {
+			msg, ok := rawMsg.(map[string]any)
+			if !ok {
+				continue
+			}
+			total += 4 // role/turn framing overhead
+			total += estimateAnthropicContentTokens(msg["content"])
+		}
+	}
+
+	if tools, ok := req["tools"].([]any); ok {
+		for _, rawTool := range tools {
+			tm, ok := rawTool.(map[string]any)
+			if !ok {
+				continue
+			}
+			total += 8 // tool definition framing overhead
+			total += estimateTextTokens(asString(tm["name"]))
+			total += estimateTextTokens(asString(tm["description"]))
+			if schema, ok := tm["input_schema"]; ok && schema != nil {
+				total += estimateJSONTokens(schema)
+			} else if len(tm) > 0 {
+				total += estimateJSONTokens(tm)
+			}
+		}
+	}
+
+	if total < 1 {
+		return 1
+	}
+	return total
+}
+
+func estimateAnthropicContentTokens(content any) int64 {
+	switch c := content.(type) {
+	case string:
+		return estimateTextTokens(c)
+	case []any:
+		var total int64
+		for _, rawBlk := range c {
+			blk, ok := rawBlk.(map[string]any)
+			if !ok {
+				total += estimateJSONTokens(rawBlk)
+				continue
+			}
+			switch asString(blk["type"]) {
+			case "text":
+				total += estimateTextTokens(asString(blk["text"]))
+			case "thinking":
+				total += estimateTextTokens(asString(blk["thinking"]))
+			case "redacted_thinking":
+				total += 16
+			case "image":
+				// Use a realistic image token budget instead of counting raw base64 chars.
+				total += 1000
+			case "document":
+				if src, ok := blk["source"].(map[string]any); ok && asString(src["type"]) == "text" {
+					total += estimateTextTokens(asString(src["data"]))
+				} else {
+					total += 1000
+				}
+			case "tool_use":
+				total += 8
+				total += estimateTextTokens(asString(blk["name"]))
+				if in, ok := blk["input"]; ok && in != nil {
+					total += estimateJSONTokens(in)
+				}
+			case "tool_result":
+				total += 4
+				total += estimateAnthropicContentTokens(blk["content"])
+			default:
+				total += estimateJSONTokens(blk)
+			}
+		}
+		return total
+	case nil:
+		return 0
+	default:
+		return estimateJSONTokens(c)
+	}
+}
+
+func estimateJSONTokens(v any) int64 {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return estimateTextTokens(string(raw))
+}
+
+// estimateTextTokens estimates token count for UTF-8 text using ~4 bytes/token
+// for ASCII and ~1 token/rune for non-ASCII characters (CJK, Kana, Hangul, etc.).
+func estimateTextTokens(s string) int64 {
+	if s == "" {
+		return 0
+	}
+	var asciiBytes int64
+	var nonASCIIRunes int64
+	for _, r := range s {
+		if r < 128 {
+			asciiBytes++
+		} else {
+			nonASCIIRunes++
+		}
+	}
+	return (asciiBytes+3)/4 + nonASCIIRunes
+}
+
+// handleEventLoggingBatch implements POST /p/{provider_id}/api/event_logging/batch
+// as a silent no-op sink so Claude Code CLI telemetry does not trigger noisy 404s
+// or outbound calls through the loopback bridge.
+func (p *Proxy) handleEventLoggingBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Body != nil {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4<<20))
+	}
+	writeScrubbedJSON(w, http.StatusOK, map[string]any{}, nil)
+}
+
+func anthropicSigSideKey(rawSig string) string {
+	sum := sha256.Sum256([]byte(rawSig))
+	return "anth_sig:" + hex.EncodeToString(sum[:16])
+}
+
 // handleAnthropicMessages implements POST /p/{provider_id}/v1/messages.
 func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
@@ -1139,7 +1323,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	req := anthropicToResponsesReq(anthReq)
+	req := anthropicToResponsesReq(anthReq, p.sigSide)
 	modelID, modelCfg := resolveModelConfig(provider, req)
 	stream := asBool(req["stream"], false)
 
@@ -1168,14 +1352,14 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		if respID == "" && canonical != nil {
 			respID = asString(canonical["id"])
 		}
-		anthResp := responsesObjToAnthropicJSON(respID, modelID, outputItems, usage)
+		anthResp := responsesObjToAnthropicJSON(respID, modelID, outputItems, usage, p.sigSide)
 		writeScrubbedJSON(w, http.StatusOK, anthResp, scrubber)
 		p.recordUsage(scope, providerID, modelID, usage)
 		return
 	}
 
 	flusher := initSSEHeaders(w)
-	adapter := newAnthropicSSEAdapter(w, flusher, modelID, scrubber)
+	adapter := newAnthropicSSEAdapter(w, flusher, modelID, scrubber, p.sigSide)
 	cbWriter := newCallbackSSEWriter(adapter.HandleEvent)
 	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, freeformTools, true, scrubber)
 	cbWriter.FlushPending()
@@ -1193,7 +1377,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 	p.recordUsage(scope, providerID, modelID, usage)
 }
 
-func anthropicToResponsesReq(anthReq map[string]any) map[string]any {
+func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable) map[string]any {
 	out := map[string]any{
 		"model":  asString(anthReq["model"]),
 		"stream": asBool(anthReq["stream"], false),
@@ -1312,18 +1496,34 @@ func anthropicToResponsesReq(anthReq map[string]any) map[string]any {
 							"type":    "reasoning",
 							"summary": []any{map[string]any{"type": "summary_text", "text": asString(blk["thinking"])}},
 						}
-						if sig := asString(blk["signature"]); strings.HasPrefix(sig, sigEnvelopePrefix) {
-							item["encrypted_content"] = sig
+						if sig := asString(blk["signature"]); sig != "" {
+							if strings.HasPrefix(sig, sigEnvelopePrefix) {
+								item["encrypted_content"] = sig
+							} else if sigSide != nil {
+								if wrapped, ok := sigSide.Get(anthropicSigSideKey(sig)); ok {
+									item["encrypted_content"] = wrapped
+								}
+							}
 						}
 						items = append(items, item)
 					case "redacted_thinking":
-						if data := asString(blk["data"]); strings.HasPrefix(data, sigEnvelopePrefix) {
-							flushParts()
-							items = append(items, map[string]any{
-								"type":              "reasoning",
-								"summary":           []any{},
-								"encrypted_content": data,
-							})
+						if data := asString(blk["data"]); data != "" {
+							wrapped := ""
+							if strings.HasPrefix(data, sigEnvelopePrefix) {
+								wrapped = data
+							} else if sigSide != nil {
+								if found, ok := sigSide.Get(anthropicSigSideKey(data)); ok {
+									wrapped = found
+								}
+							}
+							if wrapped != "" {
+								flushParts()
+								items = append(items, map[string]any{
+									"type":              "reasoning",
+									"summary":           []any{},
+									"encrypted_content": wrapped,
+								})
+							}
 						}
 					case "tool_use":
 						flushParts()
@@ -1435,7 +1635,7 @@ func decodeEnvelopeByKind(encoded, wantKind string) (sigBlob string, redacted bo
 	return ws.SigBlob, ws.Redacted, true
 }
 
-func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage UsageEvent) map[string]any {
+func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage UsageEvent, sigSide *signatureSideTable) map[string]any {
 	id := respID
 	if id == "" {
 		id = newID("msg")
@@ -1455,6 +1655,9 @@ func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage 
 		case "reasoning":
 			enc := asString(item["encrypted_content"])
 			if sig, redacted, ok := decodeEnvelopeByKind(enc, "anthropic"); ok {
+				if sigSide != nil && sig != "" {
+					sigSide.Put(anthropicSigSideKey(sig), enc)
+				}
 				if redacted {
 					content = append(content, map[string]any{"type": "redacted_thinking", "data": sig})
 				} else {
@@ -1540,6 +1743,7 @@ type anthropicSSEAdapter struct {
 	w        http.ResponseWriter
 	flusher  http.Flusher
 	scrubber *vault.Scrubber
+	sigSide  *signatureSideTable
 	id       string
 	model    string
 
@@ -1548,7 +1752,7 @@ type anthropicSSEAdapter struct {
 	nextIdx      int
 	activeOpen   bool
 	activeIdx    int
-	activeType   string // "thinking", "text", "tool_use"
+	activeType   string // "thinking", "redacted_thinking", "text", "tool_use"
 	activeItemID string
 	hasToolUse   bool
 	sawReason    map[string]bool
@@ -1558,17 +1762,24 @@ type anthropicSSEAdapter struct {
 	usage        UsageEvent
 }
 
-func newAnthropicSSEAdapter(w http.ResponseWriter, flusher http.Flusher, model string, scrubber *vault.Scrubber) *anthropicSSEAdapter {
+func newAnthropicSSEAdapter(w http.ResponseWriter, flusher http.Flusher, model string, scrubber *vault.Scrubber, sigSide *signatureSideTable) *anthropicSSEAdapter {
 	return &anthropicSSEAdapter{
 		w:           w,
 		flusher:     flusher,
 		scrubber:    scrubber,
+		sigSide:     sigSide,
 		id:          newID("msg"),
 		model:       model,
 		sawReason:   make(map[string]bool),
 		sawText:     make(map[string]bool),
 		sawArgs:     make(map[string]bool),
 		closedItems: make(map[string]bool),
+	}
+}
+
+func (a *anthropicSSEAdapter) recordAnthSig(rawSig, wrappedEnvelope string) {
+	if a.sigSide != nil && rawSig != "" && wrappedEnvelope != "" {
+		a.sigSide.Put(anthropicSigSideKey(rawSig), wrappedEnvelope)
 	}
 }
 
@@ -1732,6 +1943,22 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 		itemID := asString(item["id"])
 		switch asString(item["type"]) {
 		case "reasoning":
+			enc := asString(item["encrypted_content"])
+			sig, redacted, hasAnthSig := decodeEnvelopeByKind(enc, "anthropic")
+			if hasAnthSig && redacted {
+				if a.activeOpen {
+					a.closeActiveBlock()
+				}
+				if sig != "" {
+					a.recordAnthSig(sig, enc)
+					a.startBlock("redacted_thinking", itemID, map[string]any{
+						"type": "redacted_thinking",
+						"data": sig,
+					})
+					a.closeActiveBlock()
+				}
+				return
+			}
 			if !a.sawReason[itemID] && !a.sawReason[""] {
 				if txt := extractReasoningText(item); txt != "" {
 					a.sawReason[itemID] = true
@@ -1743,7 +1970,8 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 				}
 			}
 			if a.activeOpen && a.activeType == "thinking" {
-				if sig, redacted, ok := decodeEnvelopeByKind(asString(item["encrypted_content"]), "anthropic"); ok && !redacted {
+				if hasAnthSig && !redacted && sig != "" {
+					a.recordAnthSig(sig, enc)
 					a.emitEvent("content_block_delta", map[string]any{
 						"index": a.activeIdx,
 						"delta": map[string]any{"type": "signature_delta", "signature": sig},
@@ -1848,14 +2076,25 @@ func (a *anthropicSSEAdapter) Finish(usage UsageEvent) {
 	if a.hasToolUse {
 		stopReason = "tool_use"
 	}
+	deltaUsage := map[string]any{
+		"output_tokens": a.usage.OutputTokens,
+	}
+	if a.usage.InputTokens > 0 || a.usage.CachedTokens > 0 {
+		nonCachedIn := a.usage.InputTokens - a.usage.CachedTokens
+		if nonCachedIn < 0 {
+			nonCachedIn = 0
+		}
+		deltaUsage["input_tokens"] = nonCachedIn
+		if a.usage.CachedTokens > 0 {
+			deltaUsage["cache_read_input_tokens"] = a.usage.CachedTokens
+		}
+	}
 	a.emitEvent("message_delta", map[string]any{
 		"delta": map[string]any{
 			"stop_reason":   stopReason,
 			"stop_sequence": nil,
 		},
-		"usage": map[string]any{
-			"output_tokens": a.usage.OutputTokens,
-		},
+		"usage": deltaUsage,
 	})
 	a.emitEvent("message_stop", map[string]any{})
 }

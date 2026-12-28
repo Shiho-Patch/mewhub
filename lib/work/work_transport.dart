@@ -256,6 +256,15 @@ class WorkTransportClient {
           ? nodeName.trim()
           : asStr(json['node_name'], baseUri.host);
 
+      final resolvedAgentKind = caps.agentKind.isNotEmpty
+          ? caps.agentKind
+          : asStr(json['agent_kind'], caps.effectiveDeployAgent.wire);
+      final resolvedDefaultEngineId = caps.defaultEngineId.isNotEmpty ? caps.defaultEngineId : caps.effectiveEngine.id;
+      final resolvedClaudeVersion = caps.claudeVersion.isNotEmpty
+          ? caps.claudeVersion
+          : (caps.packStatus?.claudeVersion ?? '');
+      final resolvedAgentCliVersion = caps.effectiveAgentCliVersion;
+
       final node = WorkNode(
         id: resolvedNodeId,
         name: resolvedName,
@@ -271,6 +280,10 @@ class WorkTransportClient {
         online: true,
         latencyMs: sw.elapsedMilliseconds,
         availablePackVersion: caps.availablePackVersion,
+        defaultEngineId: resolvedDefaultEngineId,
+        agentKind: resolvedAgentKind,
+        claudeVersion: resolvedClaudeVersion,
+        agentCliVersion: resolvedAgentCliVersion,
         defaultWorkspace: caps.workspaces.isEmpty
             ? ''
             : (caps.workspaces.first.id.isNotEmpty ? caps.workspaces.first.id : caps.workspaces.first.path),
@@ -1419,12 +1432,27 @@ class WorkTransportClient {
     return WorkPackStatus.fromJson(asMap(data));
   }
 
+  static final Expando<WorkRemoteUpgradeResult> _lastUpgradeResults = Expando<WorkRemoteUpgradeResult>(
+    'work_last_upgrade_result',
+  );
+
+  /// Returns the structured response metadata from the most recent
+  /// [triggerRemoteUpgrade] call on [client], or `null` when unavailable
+  /// (for example on a test `Fake` override).
+  static WorkRemoteUpgradeResult? lastUpgradeResultFor(WorkTransportClient client) => _lastUpgradeResults[client];
+
+  /// Clears cached upgrade metadata for [client] before issuing a new upgrade.
+  static void clearLastUpgradeResult(WorkTransportClient client) {
+    _lastUpgradeResults[client] = null;
+  }
+
   Future<WorkPackStatus?> triggerRemoteUpgrade({
     String? channel,
     String? mirrorPrefix,
     bool force = false,
     String? targetVersion,
   }) async {
+    _lastUpgradeResults[this] = null;
     final data = await _requestJson(
       'POST',
       '/api/v1/admin/upgrade',
@@ -1438,8 +1466,37 @@ class WorkTransportClient {
     );
     final map = asMap(data);
     final statusMap = asMap(map['pack_status']);
-    if (statusMap.isEmpty) return null;
-    return WorkPackStatus.fromJson(statusMap);
+    final packStatus = statusMap.isEmpty ? null : WorkPackStatus.fromJson(statusMap);
+    final alreadyUpToDate = map.containsKey('already_up_to_date') ? asBool(map['already_up_to_date']) : false;
+    final restarting = map.containsKey('restarting') ? asBool(map['restarting']) : !alreadyUpToDate;
+    final ok = map.containsKey('ok') ? asBool(map['ok'], true) : true;
+    final message = asStr(map['message'] ?? map['msg']);
+    _lastUpgradeResults[this] = WorkRemoteUpgradeResult(
+      ok: ok,
+      alreadyUpToDate: alreadyUpToDate,
+      restarting: restarting,
+      message: message,
+      packStatus: packStatus,
+      raw: map,
+    );
+    return packStatus;
+  }
+
+  /// Triggers a remote upgrade and returns the full parsed response metadata
+  /// (`already_up_to_date`, `restarting`, `message`, and `pack_status`).
+  Future<WorkRemoteUpgradeResult> triggerRemoteUpgradeDetailed({
+    String? channel,
+    String? mirrorPrefix,
+    bool force = false,
+    String? targetVersion,
+  }) async {
+    final packStatus = await triggerRemoteUpgrade(
+      channel: channel,
+      mirrorPrefix: mirrorPrefix,
+      force: force,
+      targetVersion: targetVersion,
+    );
+    return _lastUpgradeResults[this] ?? WorkRemoteUpgradeResult(packStatus: packStatus);
   }
 
   /// Uploads a WorkPack `.tar.gz` bundle in resumable chunks for air-gapped

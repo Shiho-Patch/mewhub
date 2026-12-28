@@ -21,6 +21,7 @@ import '../widgets/mew_dropdown.dart';
 import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
 import 'work_node_metrics_card.dart';
+import 'work_server_deploy_page.dart';
 import 'work_ssh_deploy_sheet.dart';
 
 /// Detailed configuration, E2EE sync controls, WorkPack live/offline updates,
@@ -59,14 +60,32 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   bool _policyLoading = false;
   bool _policySaving = false;
   bool _policyUnsupported = false;
+  bool _lastMirrorDirty = false;
   Timer? _cooldownTimer;
 
   @override
   void initState() {
     super.initState();
+    _policyMirrorCtrl.addListener(_onPolicyMirrorChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_loadUpdatePolicy());
     });
+  }
+
+  void _onPolicyMirrorChanged() {
+    final dirty = _policyMirrorCtrl.text.trim() != _updatePolicy.mirrorPrefix.trim();
+    if (dirty != _lastMirrorDirty && mounted) {
+      setState(() => _lastMirrorDirty = dirty);
+    }
+  }
+
+  void _syncMirrorController(String value) {
+    _lastMirrorDirty = false;
+    if (_policyMirrorCtrl.text != value) {
+      _policyMirrorCtrl.removeListener(_onPolicyMirrorChanged);
+      _policyMirrorCtrl.text = value;
+      _policyMirrorCtrl.addListener(_onPolicyMirrorChanged);
+    }
   }
 
   bool _canAutoFetchSyncStatus(WorkConnectionState state) =>
@@ -99,6 +118,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   @override
   void dispose() {
     _cooldownTimer?.cancel();
+    _policyMirrorCtrl.removeListener(_onPolicyMirrorChanged);
     _workspaceCtrl.dispose();
     _webhookUrlCtrl.dispose();
     _webhookTokenCtrl.dispose();
@@ -136,7 +156,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     if (cached != null) {
       setState(() {
         _updatePolicy = cached;
-        _policyMirrorCtrl.text = cached.mirrorPrefix;
+        _syncMirrorController(cached.mirrorPrefix);
       });
     }
     setState(() {
@@ -148,7 +168,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       if (!mounted) return;
       setState(() {
         _updatePolicy = res.policy;
-        _policyMirrorCtrl.text = res.policy.mirrorPrefix;
+        _syncMirrorController(res.policy.mirrorPrefix);
         _policyUnsupported = false;
       });
       _ensureCooldownTicker(res.status.rateLimitedUntilMs);
@@ -166,6 +186,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     if (_policySaving) return;
     setState(() {
       _updatePolicy = next;
+      _lastMirrorDirty = _policyMirrorCtrl.text.trim() != next.mirrorPrefix.trim();
       _policySaving = true;
     });
     try {
@@ -173,7 +194,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       if (!mounted) return;
       setState(() {
         _updatePolicy = res.policy;
-        _policyMirrorCtrl.text = res.policy.mirrorPrefix;
+        _syncMirrorController(res.policy.mirrorPrefix);
         _policyUnsupported = false;
       });
       _ensureCooldownTicker(res.status.rateLimitedUntilMs);
@@ -227,19 +248,36 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     final sw = Stopwatch()..start();
     try {
       await work.connectNode(node.id);
+      final caps = await work.refreshNodeCapabilities(node.id);
+      if (caps != null) {
+        sw.stop();
+        final refreshed = _findNode(work) ?? node;
+        await work.saveNode(
+          refreshed.copyWith(online: true, latencyMs: sw.elapsedMilliseconds, lastSeenAt: DateTime.now()),
+        );
+        if (mounted) {
+          toast(context, t('节点响应正常 · ${sw.elapsedMilliseconds}ms', 'Node reachable · ${sw.elapsedMilliseconds}ms'));
+        }
+        return;
+      }
       final transport = work.transportForNode(node.id);
       if (transport != null) {
-        final caps = await transport.fetchCapabilities();
+        final fallbackCaps = await transport.fetchCapabilities();
         sw.stop();
         await work.saveNode(
           node.copyWith(
             online: true,
             latencyMs: sw.elapsedMilliseconds,
-            packVersion: caps.packVersion.isNotEmpty ? caps.packVersion : node.packVersion,
-            codexVersion: caps.codexVersion.isNotEmpty ? caps.codexVersion : node.codexVersion,
-            securityTier: caps.securityTier,
-            vaultMode: caps.vaultMode,
-            availablePackVersion: caps.availablePackVersion,
+            packVersion: fallbackCaps.packVersion.isNotEmpty ? fallbackCaps.packVersion : node.packVersion,
+            codexVersion: fallbackCaps.codexVersion.isNotEmpty ? fallbackCaps.codexVersion : node.codexVersion,
+            agentKind: fallbackCaps.agentKind.isNotEmpty ? fallbackCaps.agentKind : node.agentKind,
+            claudeVersion: fallbackCaps.claudeVersion.isNotEmpty ? fallbackCaps.claudeVersion : node.claudeVersion,
+            agentCliVersion: fallbackCaps.effectiveAgentCliVersion.isNotEmpty
+                ? fallbackCaps.effectiveAgentCliVersion
+                : node.agentCliVersion,
+            securityTier: fallbackCaps.securityTier,
+            vaultMode: fallbackCaps.vaultMode,
+            availablePackVersion: fallbackCaps.availablePackVersion,
             lastSeenAt: DateTime.now(),
           ),
         );
@@ -666,6 +704,10 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       _ensureCooldownTicker(status.rateLimitedUntilMs);
       final curClean = _formatCleanVersion(status.currentVersion.isNotEmpty ? status.currentVersion : node.packVersion);
       final cloudClean = _formatCleanVersion(status.availableVersion);
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final checkStatusRaw = status.lastCheckStatus.trim().toLowerCase();
+      final isRateLimited = status.rateLimitedUntilMs > nowMs || checkStatusRaw.contains('rate_limit');
+      final isCheckError = status.lastError.trim().isNotEmpty || _isCheckFailureStatus(checkStatusRaw);
       if (status.hasUpdate && cloudClean.isNotEmpty) {
         toast(
           context,
@@ -674,22 +716,30 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             'Update available: $cloudClean (current ${curClean.isEmpty ? 'unknown' : curClean})',
           ),
         );
+      } else if (isRateLimited) {
+        final remaining = status.rateLimitedUntilMs > nowMs ? _formatCooldown(status.rateLimitedUntilMs - nowMs) : '';
+        toast(
+          context,
+          remaining.isNotEmpty
+              ? t('远端检查触发限流，请于 $remaining 后重试', 'Update check rate-limited — retry in $remaining')
+              : t('远端检查触发限流，请稍后重试', 'Update check rate-limited — please retry later'),
+          error: true,
+        );
+      } else if (isCheckError) {
+        final detail = status.lastError.trim().isNotEmpty ? status.lastError.trim() : status.lastCheckStatus.trim();
+        toast(
+          context,
+          detail.isNotEmpty
+              ? t('检查更新异常：$detail', 'Update check error: $detail')
+              : t('检查更新失败，请稍后重试', 'Update check failed — please retry later'),
+          error: true,
+        );
+      } else if (curClean.isNotEmpty) {
+        toast(context, t('当前服务端已是最新版本 ($curClean)', 'Server is up to date ($curClean)'));
       } else if (cloudClean.isNotEmpty) {
-        toast(
-          context,
-          t(
-            '已是最新 · 服务端 ${curClean.isEmpty ? '未知' : curClean} / 云端 $cloudClean',
-            'Up to date · server ${curClean.isEmpty ? 'unknown' : curClean} / cloud $cloudClean',
-          ),
-        );
+        toast(context, t('当前服务端已是最新版本 ($cloudClean)', 'Server is up to date ($cloudClean)'));
       } else {
-        toast(
-          context,
-          t(
-            '当前服务端版本：${curClean.isEmpty ? '未知' : curClean}',
-            'Current server version: ${curClean.isEmpty ? 'unknown' : curClean}',
-          ),
-        );
+        toast(context, t('当前服务端版本：未知', 'Current server version: unknown'));
       }
     } catch (e) {
       if (mounted) toast(context, t('检查更新失败：$e', 'Update check failed: $e'), error: true);
@@ -698,17 +748,61 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     }
   }
 
-  Future<void> _triggerRemoteUpgrade(WorkAppState work, WorkNode node) async {
+  Future<void> _triggerRemoteUpgrade(WorkAppState work, WorkNode node, {bool force = false}) async {
     if (_upgrading) return;
     setState(() => _upgrading = true);
     try {
-      await work.triggerNodeUpgrade(node.id, force: true);
-      if (mounted) toast(context, t('已下发远端热更任务，进度将实时回传', 'Remote upgrade started'));
+      final outcome = await work.triggerNodeUpgradeDetailed(node.id, force: force);
+      if (!mounted) return;
+      final cleanVer = _formatCleanVersion(outcome.version.isNotEmpty ? outcome.version : node.packVersion);
+      switch (outcome.status) {
+        case WorkUpgradeOutcomeStatus.upgraded:
+          toast(
+            context,
+            cleanVer.isNotEmpty
+                ? t('服务器已更新至 $cleanVer', 'Server updated to $cleanVer')
+                : t('服务器已完成更新', 'Server update completed'),
+          );
+        case WorkUpgradeOutcomeStatus.alreadyUpToDate:
+          toast(
+            context,
+            cleanVer.isNotEmpty
+                ? t('当前服务端已是最新版本 ($cleanVer)', 'Server is already up to date ($cleanVer)')
+                : t('当前服务端已是最新版本', 'Server is already up to date'),
+          );
+        case WorkUpgradeOutcomeStatus.skippedRestart:
+          toast(context, outcome.message.isNotEmpty ? outcome.message : t('当前无需重启切换', 'No restart needed'));
+        case WorkUpgradeOutcomeStatus.failed:
+          toast(
+            context,
+            t(
+              '触发热更失败：${outcome.error.isNotEmpty ? outcome.error : outcome.message}',
+              'Remote upgrade failed: ${outcome.error.isNotEmpty ? outcome.error : outcome.message}',
+            ),
+            error: true,
+          );
+      }
     } catch (e) {
       if (mounted) toast(context, t('触发热更失败：$e', 'Remote upgrade failed: $e'), error: true);
     } finally {
       if (mounted) setState(() => _upgrading = false);
     }
+  }
+
+  Future<void> _confirmForceReinstall(WorkAppState work, WorkNode node, String currentCleanVer) async {
+    final verLabel = currentCleanVer.isNotEmpty ? currentCleanVer : t('当前版本', 'the current version');
+    final ok = await confirm(
+      context,
+      t('强制重新安装服务端？', 'Force reinstall server?'),
+      message: t(
+        '当前服务端已是 $verLabel，强制重装将重新下载并重启守护进程，确认继续？',
+        'The server is already on $verLabel. Force reinstalling will re-download and restart the daemon. Continue?',
+      ),
+      ok: t('确认强制重装', 'Force reinstall'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    await _triggerRemoteUpgrade(work, node, force: true);
   }
 
   Future<void> _uploadOfflineWorkPack(WorkAppState work, WorkNode node) async {
@@ -779,14 +873,18 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     return out.toString();
   }
 
-  Future<void> _rollbackPack(WorkAppState work, WorkNode node) async {
+  Future<void> _rollbackPack(WorkAppState work, WorkNode node, {String targetVersion = ''}) async {
     if (_rollingBack) return;
+    final cleanTarget = _formatCleanVersion(targetVersion);
+    final agentName = node.deployAgent.displayName;
     final ok = await confirm(
       context,
-      t('回滚拓展包到上一版本？', 'Roll back WorkPack?'),
+      cleanTarget.isNotEmpty
+          ? t('回滚拓展包至 $cleanTarget？', 'Roll back WorkPack to $cleanTarget?')
+          : t('回滚拓展包到上一版本？', 'Roll back WorkPack?'),
       message: t(
-        '将立即切换远端 mewhubd 与 Codex CLI 回上一可用槽位并重启守护进程。',
-        'Switches remote mewhubd & Codex CLI back to the previous A/B slot and restarts the daemon.',
+        '将立即切换远端 mewhubd 与 $agentName 回上一可用槽位并重启守护进程。',
+        'Switches remote mewhubd & $agentName back to the previous A/B slot and restarts the daemon.',
       ),
       ok: t('确认回滚', 'Roll back'),
     );
@@ -928,23 +1026,12 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     }
   }
 
-  void _openInstallGuideSheet(BuildContext context, AppSettings settings) {
+  void _openDeployCenter(BuildContext context, WorkNode node) {
     FocusManager.instance.primaryFocus?.unfocus();
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.78,
-        minChildSize: 0.5,
-        maxChildSize: 0.94,
-        builder: (ctx, scrollController) => ListView(
-          controller: scrollController,
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
-          children: [WorkInstallGuideCard(initialMirrorPrefix: settings.work.preferredMirrorPrefix)],
-        ),
-      ),
+    final otherAgent = node.deployAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
+    Navigator.of(context).pushNamed(
+      '/work/deploy',
+      arguments: WorkServerDeployArgs(initialAgent: otherAgent, prefillHost: node.address),
     );
   }
 
@@ -993,15 +1080,23 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     final rawCloudVer = (packStatus != null && packStatus.availableVersion.isNotEmpty)
         ? packStatus.availableVersion
         : (node.availablePackVersion ?? '');
-    final rawCodexVer = (packStatus != null && packStatus.codexVersion.isNotEmpty)
-        ? packStatus.codexVersion
-        : node.codexVersion;
+    final deployAgent = node.deployAgent;
+    final rawCliVer = deployAgent == WorkDeployAgent.claude
+        ? ((packStatus != null && packStatus.effectiveAgentCliVersion.isNotEmpty)
+              ? packStatus.effectiveAgentCliVersion
+              : node.activeAgentCliVersion)
+        : ((packStatus != null && packStatus.codexVersion.isNotEmpty)
+              ? packStatus.codexVersion
+              : (node.codexVersion.isNotEmpty ? node.codexVersion : node.activeAgentCliVersion));
     final currentPackVer = _formatCleanVersion(rawServerVer);
     final cloudPackVer = _formatCleanVersion(rawCloudVer);
-    final currentCodexVer = _formatCleanVersion(rawCodexVer);
-    final availPackVer = (packStatus != null && packStatus.hasUpdate)
+    final currentCliVer = _formatCleanVersion(rawCliVer);
+    final agentColor = workDeployAgentColor(context, deployAgent);
+    final agentIcon = deployAgent == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded;
+    final rawAvailBadge = (packStatus != null && packStatus.hasUpdate)
         ? _formatCleanVersion(packStatus.availableVersion)
-        : (node.hasPackUpdate ? _formatCleanVersion(node.availablePackVersion ?? '') : null);
+        : (node.hasPackUpdate ? _formatCleanVersion(node.availablePackVersion ?? '') : '');
+    final availPackVer = rawAvailBadge.isNotEmpty ? rawAvailBadge : null;
 
     final selectedClientProxy = settings.proxies.where((p) => p.id == node.clientProxyId).firstOrNull;
     final clientProxyLabel = node.clientProxyId == 'direct'
@@ -1020,9 +1115,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             onPressed: () => _renameNode(work, node),
           ),
           IconButton(
-            tooltip: t('安装脚本与教程', 'Install script & docs'),
-            icon: const Icon(Icons.menu_book_outlined),
-            onPressed: () => _openInstallGuideSheet(context, settings),
+            tooltip: t('服务器部署中心', 'Server deployment center'),
+            icon: const Icon(Icons.rocket_launch_outlined),
+            onPressed: () => _openDeployCenter(context, node),
           ),
         ],
       ),
@@ -1055,6 +1150,12 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                                 runSpacing: 4,
                                 crossAxisAlignment: WrapCrossAlignment.center,
                                 children: [
+                                  MewPillBadge(
+                                    label: node.codingEngine.shortName,
+                                    icon: agentIcon,
+                                    color: agentColor,
+                                    compact: true,
+                                  ),
                                   if (work.activeNodeId == node.id)
                                     MewPillBadge(
                                       label: t('当前使用中', 'Active'),
@@ -1083,7 +1184,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                               ),
                               const SizedBox(height: 5),
                               Text(
-                                '${node.useTls ? 'https' : 'http'}://${node.address}:${node.port}',
+                                '${node.useTls ? 'https' : 'http'}://${node.endpointLabel}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.bodySmall?.copyWith(
                                   fontFamily: 'monospace',
                                   color: scheme.onSurfaceVariant,
@@ -1156,9 +1259,14 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 key: const ValueKey('node-detail-ssh-maint-tile'),
                 leading: IconBadge(Icons.terminal_rounded, color: scheme.primary),
                 title: Text(t('SSH 远程维护', 'SSH Remote Maintenance')),
-                subtitle: Text(t('一键查看状态、诊断、日志与重启 mewhubd', 'One-tap status, doctor, logs & restart')),
+                subtitle: Text(
+                  t(
+                    '一键查看状态、诊断、日志与重启 ${deployAgent.displayName}',
+                    'One-tap status, doctor, logs & restart (${deployAgent.displayName})',
+                  ),
+                ),
                 trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => unawaited(showWorkSshMaintenanceSheet(context, node)),
+                onTap: () => unawaited(showWorkSshMaintenanceSheet(context, node, agent: deployAgent)),
               ),
               ListTile(
                 leading: IconBadge(
@@ -1194,8 +1302,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
               ListTile(
                 key: const ValueKey('node-detail-storage-tile'),
                 leading: IconBadge(Icons.storage_rounded, color: mew.success),
-                title: Text(t('存储与缓存管理（工作区 / 无项目缓存 / 会话）', 'Storage & cache manager')),
-                subtitle: Text(t('查看项目占用、清理 scratch 缓存与批量管理会话', 'Inspect workspaces, scratch files & sessions')),
+                title: Text(t('存储与缓存管理', 'Storage & cache')),
+                subtitle: Text(t('项目占用、scratch 缓存与会话管理', 'Workspaces, scratch files & sessions')),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => Navigator.of(context).pushNamed(
                   '/settings/storage',
@@ -1211,7 +1319,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             child: WorkNodeMetricsCard(nodeId: node.id),
           ),
 
-          // Section 2: Version & Update Management (elevated right after Metrics)
+          // Section 2: Version & Update Management (Block A + Block B)
           Builder(
             builder: (context) {
               final assessment = work.versionStatusFor(node.id);
@@ -1224,433 +1332,631 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                   ? effectivePolicy.checkIntervalHours
                   : 24;
               final selectedChannel = effectivePolicy.channel == 'beta' ? 'beta' : 'stable';
-              final (statusLabel, statusColor, statusIcon) = switch (assessment.kind) {
-                WorkVersionMismatchKind.cloudUpdateAvailable => (
-                  t('可更新', 'Update available'),
-                  mew.warning,
-                  Icons.system_update_alt_rounded,
-                ),
-                WorkVersionMismatchKind.serverOutdatedForClient => (
-                  t('节点较旧', 'Node outdated'),
-                  mew.warning,
-                  Icons.warning_amber_rounded,
-                ),
-                WorkVersionMismatchKind.clientOutdatedForServer => (
-                  t('客户端较旧', 'Client outdated'),
-                  scheme.primary,
-                  Icons.info_outline_rounded,
-                ),
-                WorkVersionMismatchKind.upToDate => (
-                  t('已是最新', 'Up to date'),
-                  mew.success,
-                  Icons.check_circle_outline_rounded,
-                ),
-                WorkVersionMismatchKind.unknown => (
-                  t('未检测', 'Unchecked'),
-                  scheme.onSurfaceVariant,
-                  Icons.help_outline_rounded,
-                ),
-              };
-              final isSuccessProgress =
-                  updateProgress != null &&
-                  (updateProgress.stage == 'updated' ||
-                      updateProgress.stage == 'completed' ||
-                      updateProgress.stage == 'confirmed');
-              final isErrorProgress =
-                  updateProgress != null && (updateProgress.stage == 'failed' || updateProgress.stage == 'error');
-              final isRolledBack = updateProgress != null && updateProgress.stage == 'rolled_back';
+              final mirrorDirty = _policyMirrorCtrl.text.trim() != effectivePolicy.mirrorPrefix.trim();
+
+              final hasChecked = assessment.hasBeenChecked || (packStatus?.hasBeenChecked ?? false);
+              final hasServerUpdate = assessment.canUpgradeServer || (packStatus?.hasUpdate ?? false);
+              final targetVerDisplay = cloudPackVer.isNotEmpty
+                  ? cloudPackVer
+                  : (assessment.cloudVersion.isNotEmpty
+                        ? _formatCleanVersion(assessment.cloudVersion)
+                        : _formatCleanVersion(assessment.clientVersion));
+
+              final isPackUpgradingState =
+                  packStatus != null &&
+                  const {
+                    'downloading',
+                    'verifying',
+                    'installing',
+                    'switching',
+                    'staged',
+                    'upgrading',
+                  }.contains(packStatus.state);
+              final isProgressActive =
+                  updateProgress != null && updateProgress.stage != 'idle' && !updateProgress.isTerminal;
+              final isBusy = _upgrading || _uploadingPack || _rollingBack || isPackUpgradingState || isProgressActive;
+              final isTentative = packStatus?.tentative == true;
+              final isRolledBack =
+                  (updateProgress != null && updateProgress.stage == 'rolled_back') ||
+                  (packStatus?.state == 'rolled_back');
+              final isSuccessProgress = updateProgress != null && updateProgress.isSuccess;
+              final isErrorProgress = updateProgress != null && updateProgress.isFailure;
+              final hasProgressCard = updateProgress != null && updateProgress.stage != 'idle';
+              final packHasError =
+                  (packStatus?.lastError.trim().isNotEmpty ?? false) || (packStatus?.state == 'failed');
+              final prevVersion = packStatus?.previousVersion.trim() ?? '';
+              final canRollback = prevVersion.isNotEmpty;
+              final cleanPrevVer = prevVersion.isNotEmpty ? _formatCleanVersion(prevVersion) : '';
               final cleanProgVer = updateProgress != null ? _formatCleanVersion(updateProgress.version) : '';
 
-              return SettingsGroup(
-                index: 1,
-                title: t('版本管理与更新', 'Version & updates'),
-                trailing: MewPillBadge(
-                  label: availPackVer != null ? t('可更新 $availPackVer', 'Update $availPackVer') : statusLabel,
-                  icon: availPackVer != null ? Icons.system_update_alt_rounded : statusIcon,
-                  color: availPackVer != null ? mew.warning : statusColor,
-                  dot: availPackVer != null,
-                  compact: true,
-                ),
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 10),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            _VersionPillTile(
-                              label: t('服务端当前版本', 'Server current'),
-                              value: currentPackVer.isNotEmpty ? currentPackVer : t('未知', 'Unknown'),
-                              icon: Icons.dns_outlined,
-                              color: assessment.kind == WorkVersionMismatchKind.serverOutdatedForClient
-                                  ? mew.warning
-                                  : scheme.primary,
-                            ),
-                            if (cloudPackVer.isNotEmpty)
-                              _VersionPillTile(
-                                label: t('云端最新版本', 'Cloud latest'),
-                                value: cloudPackVer,
-                                icon: Icons.cloud_outlined,
-                                color: availPackVer != null ? mew.warning : mew.success,
-                              ),
-                            _VersionPillTile(
-                              label: t('Codex CLI 版本', 'Codex CLI'),
-                              value: currentCodexVer.isNotEmpty ? currentCodexVer : t('未知', 'Unknown'),
-                              icon: Icons.terminal_rounded,
-                              color: scheme.secondary,
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: [
-                            FilledButton.tonalIcon(
-                              key: const ValueKey('node-detail-check-update-btn'),
-                              onPressed: _checkingUpdate ? null : () => _checkPackUpdate(work, node),
-                              icon: _checkingUpdate
-                                  ? const SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(strokeWidth: 2),
-                                    )
-                                  : const Icon(Icons.manage_search_rounded, size: 17),
-                              label: Text(t('实时检查版本', 'Check version live')),
-                            ),
-                            FilledButton.icon(
-                              key: const ValueKey('node-detail-remote-upgrade-btn'),
-                              onPressed: _upgrading ? null : () => _triggerRemoteUpgrade(work, node),
-                              icon: _upgrading
-                                  ? const SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(strokeWidth: 2),
-                                    )
-                                  : const Icon(Icons.system_update_alt_rounded, size: 17),
-                              label: Text(t('手动更新服务器', 'Update server')),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
+              final checkStatusRaw = packStatus?.lastCheckStatus.trim().toLowerCase() ?? '';
+              final checkRateLimited = isRateLimited || checkStatusRaw.contains('rate_limit');
+              final checkFailed = _isCheckFailureStatus(checkStatusRaw) && !checkRateLimited;
+              final hasCleanCheck = hasChecked && !checkRateLimited && !checkFailed && !packHasError;
+
+              final (headerBadgeLabel, headerBadgeColor, headerBadgeIcon) = !isOnline
+                  ? (t('离线', 'Offline'), scheme.onSurfaceVariant, Icons.cloud_off_rounded)
+                  : isTentative
+                  ? (t('试运行', 'Tentative'), mew.warning, Icons.hourglass_top_rounded)
+                  : isRolledBack
+                  ? (t('已回滚', 'Rolled back'), mew.warning, Icons.history_rounded)
+                  : hasServerUpdate
+                  ? (
+                      availPackVer != null && availPackVer.isNotEmpty
+                          ? t('可更新 $availPackVer', 'Update $availPackVer')
+                          : t('可更新', 'Update'),
+                      mew.warning,
+                      Icons.system_update_alt_rounded,
+                    )
+                  : assessment.kind == WorkVersionMismatchKind.clientOutdatedForServer
+                  ? (t('客户端较旧', 'App outdated'), scheme.primary, Icons.info_outline_rounded)
+                  : (packHasError || checkFailed)
+                  ? (t('检查异常', 'Check error'), scheme.error, Icons.error_outline_rounded)
+                  : checkRateLimited
+                  ? (t('限流中', 'Rate limited'), mew.warning, Icons.hourglass_bottom_rounded)
+                  : (assessment.isUnchecked && !hasChecked)
+                  ? (t('待检查', 'Unchecked'), scheme.onSurfaceVariant, Icons.info_outline_rounded)
+                  : (assessment.kind == WorkVersionMismatchKind.upToDate && hasCleanCheck)
+                  ? (t('已是最新', 'Up to date'), mew.success, Icons.check_circle_outline_rounded)
+                  : (t('待检查', 'Unchecked'), scheme.onSurfaceVariant, Icons.help_outline_rounded);
+
+              final serverStateChip = isTentative
+                  ? (label: t('试运行确认中', 'Tentative'), color: mew.warning)
+                  : isRolledBack
+                  ? (label: t('已回滚', 'Rolled back'), color: mew.warning)
+                  : packHasError
+                  ? (label: t('异常', 'Error'), color: scheme.error)
+                  : currentPackVer.isNotEmpty
+                  ? (label: t('稳定运行', 'Stable'), color: mew.success)
+                  : null;
+
+              final remoteDisplayVal = cloudPackVer.isNotEmpty
+                  ? cloudPackVer
+                  : (checkRateLimited
+                        ? t('限流中', 'Limited')
+                        : (checkFailed || packHasError)
+                        ? t('异常', 'Error')
+                        : (hasCleanCheck && currentPackVer.isNotEmpty ? currentPackVer : t('待检查', 'Pending')));
+              final remoteTileColor = hasServerUpdate
+                  ? mew.warning
+                  : (checkFailed || packHasError)
+                  ? scheme.error
+                  : checkRateLimited
+                  ? mew.warning
+                  : (hasCleanCheck && currentPackVer.isNotEmpty ? mew.success : scheme.onSurfaceVariant);
+
+              final nextCheckMs = packStatus?.nextCheckAtMs ?? 0;
+              final footerParts = <String>[
+                if (effectivePolicy.autoCheckEnabled && nextCheckMs > 0)
+                  t(
+                    '下次自动检查：${formatDateTime(DateTime.fromMillisecondsSinceEpoch(nextCheckMs))}',
+                    'Next check: ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(nextCheckMs))}',
                   ),
-                  if (assessment.hasMismatch)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                      child: _VersionMismatchBanner(
-                        assessment: assessment,
-                        upgrading: _upgrading,
-                        onUpgrade: assessment.canUpgradeServer ? () => _triggerRemoteUpgrade(work, node) : null,
-                        onOpenRelease: assessment.kind == WorkVersionMismatchKind.clientOutdatedForServer
-                            ? () => unawaited(
-                                launchUrl(Uri.parse(latestReleaseWebUrl), mode: LaunchMode.externalApplication),
-                              )
-                            : null,
-                      ),
+                if (isRateLimited)
+                  t(
+                    '限流冷却 ${_formatCooldown(rateLimitedMs - nowMs)}',
+                    'Cooldown ${_formatCooldown(rateLimitedMs - nowMs)}',
+                  ),
+                if (!effectivePolicy.autoCheckEnabled) t('定时自动检查已关闭', 'Scheduled auto-check disabled'),
+              ];
+
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  // Block A: Version Status Hero & Comparison Matrix
+                  SettingsGroup(
+                    index: 1,
+                    title: t('版本管理与更新', 'Version & updates'),
+                    trailing: MewPillBadge(
+                      label: headerBadgeLabel,
+                      icon: headerBadgeIcon,
+                      color: headerBadgeColor,
+                      dot: hasServerUpdate && isOnline,
+                      compact: true,
                     ),
-                  if (updateProgress != null && updateProgress.stage != 'idle')
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 2, 16, 12),
-                      child: Container(
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: isSuccessProgress
-                              ? mew.success.withValues(alpha: theme.brightness == Brightness.dark ? 0.14 : 0.08)
-                              : isErrorProgress
-                              ? scheme.error.withValues(alpha: theme.brightness == Brightness.dark ? 0.14 : 0.08)
-                              : scheme.surfaceContainerLow,
-                          borderRadius: MewRadius.rMd,
-                          border: Border.all(
-                            color: isSuccessProgress
-                                ? mew.success.withValues(alpha: 0.4)
-                                : isErrorProgress
-                                ? scheme.error.withValues(alpha: 0.4)
-                                : mew.subtleBorder,
-                            width: 0.85,
-                          ),
-                        ),
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 14, 16, 12),
                         child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Row(
+                            _VersionStatusHeroBanner(
+                              assessment: assessment,
+                              isOnline: isOnline,
+                              hasChecked: hasCleanCheck,
+                              hasServerUpdate: hasServerUpdate,
+                              targetVersion: targetVerDisplay,
+                              currentVersion: currentPackVer,
+                              isTentative: isTentative,
+                              isRolledBack: isRolledBack,
+                              packError: (packStatus?.lastError.trim() ?? '').isNotEmpty
+                                  ? (packStatus?.lastError.trim() ?? '')
+                                  : (checkFailed ? (packStatus?.lastCheckStatus.trim() ?? '') : ''),
+                              isRateLimited: checkRateLimited,
+                              rateLimitCooldownText: isRateLimited ? _formatCooldown(rateLimitedMs - nowMs) : '',
+                              lastCheckAtMs: packStatus?.lastCheckAtMs ?? 0,
+                              showCooldownInline: _policyUnsupported,
+                              onOpenRelease: assessment.kind == WorkVersionMismatchKind.clientOutdatedForServer
+                                  ? () => unawaited(
+                                      launchUrl(Uri.parse(latestReleaseWebUrl), mode: LaunchMode.externalApplication),
+                                    )
+                                  : null,
+                            ),
+                            const SizedBox(height: 12),
+                            LayoutBuilder(
+                              builder: (context, constraints) {
+                                final w = constraints.maxWidth;
+                                final tileServer = _VersionComparisonTile(
+                                  label: t('当前服务端', 'Server'),
+                                  value: currentPackVer.isNotEmpty ? currentPackVer : t('未知', 'Unknown'),
+                                  icon: Icons.dns_outlined,
+                                  color:
+                                      hasServerUpdate &&
+                                          assessment.kind == WorkVersionMismatchKind.serverOutdatedForClient
+                                      ? mew.warning
+                                      : scheme.primary,
+                                  badgeLabel: serverStateChip?.label,
+                                  badgeColor: serverStateChip?.color,
+                                );
+                                final tileRemote = _VersionComparisonTile(
+                                  label: t('远端最新版', 'Latest'),
+                                  value: remoteDisplayVal,
+                                  icon: Icons.cloud_outlined,
+                                  color: remoteTileColor,
+                                );
+                                final tileCli = _VersionComparisonTile(
+                                  label: deployAgent.displayName,
+                                  value: currentCliVer.isNotEmpty ? currentCliVer : t('已内置', 'Built-in'),
+                                  icon: agentIcon,
+                                  color: agentColor,
+                                );
+
+                                if (w >= 480) {
+                                  return Row(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(child: tileServer),
+                                      const SizedBox(width: 8),
+                                      Expanded(child: tileRemote),
+                                      const SizedBox(width: 8),
+                                      Expanded(child: tileCli),
+                                    ],
+                                  );
+                                }
+                                if (w >= 300) {
+                                  return Column(
+                                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                                    children: [
+                                      Row(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(child: tileServer),
+                                          const SizedBox(width: 8),
+                                          Expanded(child: tileRemote),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 8),
+                                      tileCli,
+                                    ],
+                                  );
+                                }
+                                return Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    tileServer,
+                                    const SizedBox(height: 8),
+                                    tileRemote,
+                                    const SizedBox(height: 8),
+                                    tileCli,
+                                  ],
+                                );
+                              },
+                            ),
+                            if (hasProgressCard || isBusy) ...[
+                              const SizedBox(height: 12),
+                              Container(
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: isSuccessProgress
+                                      ? mew.success.withValues(alpha: theme.brightness == Brightness.dark ? 0.14 : 0.08)
+                                      : isErrorProgress
+                                      ? scheme.error.withValues(
+                                          alpha: theme.brightness == Brightness.dark ? 0.14 : 0.08,
+                                        )
+                                      : scheme.surfaceContainerLow,
+                                  borderRadius: MewRadius.rMd,
+                                  border: Border.all(
+                                    color: isSuccessProgress
+                                        ? mew.success.withValues(alpha: 0.4)
+                                        : isErrorProgress
+                                        ? scheme.error.withValues(alpha: 0.4)
+                                        : mew.subtleBorder,
+                                    width: 0.85,
+                                  ),
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        if (isSuccessProgress) ...[
+                                          Icon(Icons.check_circle_rounded, size: 17, color: mew.success),
+                                          const SizedBox(width: 6),
+                                        ] else if (isErrorProgress) ...[
+                                          Icon(Icons.error_outline_rounded, size: 17, color: scheme.error),
+                                          const SizedBox(width: 6),
+                                        ] else if (isRolledBack) ...[
+                                          Icon(Icons.history_rounded, size: 17, color: mew.warning),
+                                          const SizedBox(width: 6),
+                                        ] else ...[
+                                          const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          ),
+                                          const SizedBox(width: 8),
+                                        ],
+                                        Expanded(
+                                          child: Text(
+                                            hasProgressCard
+                                                ? _updateStageLabel(updateProgress)
+                                                : (_uploadingPack
+                                                      ? t('正在上传离线拓展包…', 'Uploading offline WorkPack…')
+                                                      : _rollingBack
+                                                      ? t('正在回滚至上一版本…', 'Rolling back to previous slot…')
+                                                      : t('正在执行更新操作…', 'Applying update…')),
+                                            style: theme.textTheme.labelMedium?.copyWith(
+                                              fontWeight: FontWeight.w700,
+                                              color: isSuccessProgress
+                                                  ? mew.success
+                                                  : isErrorProgress
+                                                  ? scheme.error
+                                                  : scheme.onSurface,
+                                            ),
+                                          ),
+                                        ),
+                                        if (hasProgressCard)
+                                          Text(
+                                            isSuccessProgress ? '100%' : '${(updateProgress.progress * 100).round()}%',
+                                            style: theme.textTheme.labelSmall?.copyWith(
+                                              color: isSuccessProgress
+                                                  ? mew.success
+                                                  : isErrorProgress
+                                                  ? scheme.error
+                                                  : scheme.onSurfaceVariant,
+                                              fontWeight: FontWeight.w600,
+                                              fontFeatures: const [FontFeature.tabularFigures()],
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 6),
+                                    ClipRRect(
+                                      borderRadius: MewRadius.rPill,
+                                      child: LinearProgressIndicator(
+                                        value: hasProgressCard
+                                            ? (isSuccessProgress || isErrorProgress || isRolledBack
+                                                  ? 1.0
+                                                  : (updateProgress.progress > 0 ? updateProgress.progress : null))
+                                            : null,
+                                        color: isSuccessProgress
+                                            ? mew.success
+                                            : isErrorProgress
+                                            ? scheme.error
+                                            : isRolledBack
+                                            ? mew.warning
+                                            : scheme.primary,
+                                        minHeight: 6,
+                                      ),
+                                    ),
+                                    if (isSuccessProgress) ...[
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        cleanProgVer.isNotEmpty
+                                            ? t('服务器已更新至 $cleanProgVer', 'Server updated to $cleanProgVer')
+                                            : t('服务器已完成更新', 'Server update completed'),
+                                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                      ),
+                                    ] else if (isErrorProgress) ...[
+                                      const SizedBox(height: 5),
+                                      Text(
+                                        updateProgress.error.isNotEmpty
+                                            ? updateProgress.error
+                                            : (updateProgress.message.isNotEmpty
+                                                  ? updateProgress.message
+                                                  : t(
+                                                      '更新过程中发生错误，请重试。',
+                                                      'An error occurred during update. Please retry.',
+                                                    )),
+                                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
+                                      ),
+                                    ] else if (hasProgressCard && updateProgress.message.isNotEmpty) ...[
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        updateProgress.message,
+                                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                            const SizedBox(height: 12),
+                            // State-driven primary action row
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
                               children: [
-                                if (isSuccessProgress) ...[
-                                  Icon(Icons.check_circle_rounded, size: 17, color: mew.success),
-                                  const SizedBox(width: 6),
-                                ] else if (isErrorProgress) ...[
-                                  Icon(Icons.error_outline_rounded, size: 17, color: scheme.error),
-                                  const SizedBox(width: 6),
-                                ] else if (isRolledBack) ...[
-                                  Icon(Icons.history_rounded, size: 17, color: mew.warning),
-                                  const SizedBox(width: 6),
+                                if (hasServerUpdate) ...[
+                                  FilledButton.icon(
+                                    key: const ValueKey('node-detail-remote-upgrade-btn'),
+                                    onPressed: (isBusy || !isOnline)
+                                        ? null
+                                        : () => _triggerRemoteUpgrade(work, node, force: false),
+                                    icon: _upgrading
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.system_update_alt_rounded, size: 17),
+                                    label: Text(
+                                      targetVerDisplay.isNotEmpty
+                                          ? t('立即更新至 $targetVerDisplay', 'Update to $targetVerDisplay')
+                                          : t('立即更新', 'Update now'),
+                                    ),
+                                  ),
+                                  OutlinedButton.icon(
+                                    key: const ValueKey('node-detail-check-update-btn'),
+                                    onPressed: (isBusy || _checkingUpdate || isRateLimited || !isOnline)
+                                        ? null
+                                        : () => _checkPackUpdate(work, node),
+                                    icon: _checkingUpdate
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.refresh_rounded, size: 17),
+                                    label: Text(t('重新检查', 'Re-check')),
+                                  ),
+                                ] else ...[
+                                  FilledButton.tonalIcon(
+                                    key: const ValueKey('node-detail-check-update-btn'),
+                                    onPressed: (isBusy || _checkingUpdate || isRateLimited || !isOnline)
+                                        ? null
+                                        : () => _checkPackUpdate(work, node),
+                                    icon: _checkingUpdate
+                                        ? const SizedBox(
+                                            width: 15,
+                                            height: 15,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.manage_search_rounded, size: 17),
+                                    label: Text(t('检查更新', 'Check for updates')),
+                                  ),
                                 ],
-                                Expanded(
-                                  child: Text(
-                                    _updateStageLabel(updateProgress),
-                                    style: theme.textTheme.labelMedium?.copyWith(
-                                      fontWeight: FontWeight.w700,
-                                      color: isSuccessProgress
-                                          ? mew.success
-                                          : isErrorProgress
-                                          ? scheme.error
-                                          : scheme.onSurface,
+                              ],
+                            ),
+                            const SizedBox(height: 12),
+                            Divider(height: 1, thickness: 0.6, color: mew.subtleBorder),
+                            const SizedBox(height: 10),
+                            // Secondary maintenance row
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                OutlinedButton.icon(
+                                  key: const ValueKey('node-detail-offline-upload-btn'),
+                                  style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                                  onPressed: isBusy ? null : () => _uploadOfflineWorkPack(work, node),
+                                  icon: _uploadingPack
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(strokeWidth: 2),
+                                        )
+                                      : const Icon(Icons.upload_file_rounded, size: 16),
+                                  label: Text(t('离线包升级 (.tar.gz)', 'Offline .tar.gz')),
+                                ),
+                                Tooltip(
+                                  message: canRollback
+                                      ? t('回滚至上一可用槽位', 'Roll back to previous A/B slot')
+                                      : t('暂无可回滚的历史版本', 'No previous version available to roll back'),
+                                  child: OutlinedButton.icon(
+                                    key: const ValueKey('node-detail-rollback-btn'),
+                                    style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                                    onPressed: (isBusy || !canRollback)
+                                        ? null
+                                        : () => _rollbackPack(work, node, targetVersion: prevVersion),
+                                    icon: _rollingBack
+                                        ? const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.history_rounded, size: 16),
+                                    label: Text(
+                                      canRollback && cleanPrevVer.isNotEmpty
+                                          ? t('回滚至 $cleanPrevVer', 'Roll back to $cleanPrevVer')
+                                          : t('回滚上一版', 'Roll back'),
                                     ),
                                   ),
                                 ),
-                                Text(
-                                  isSuccessProgress ? '100%' : '${(updateProgress.progress * 100).round()}%',
-                                  style: theme.textTheme.labelSmall?.copyWith(
-                                    color: isSuccessProgress
-                                        ? mew.success
-                                        : isErrorProgress
-                                        ? scheme.error
-                                        : scheme.onSurfaceVariant,
-                                    fontWeight: FontWeight.w600,
-                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                TextButton.icon(
+                                  key: const ValueKey('node-detail-force-reinstall-btn'),
+                                  style: TextButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    foregroundColor: scheme.onSurfaceVariant,
                                   ),
+                                  onPressed: (isBusy || !isOnline)
+                                      ? null
+                                      : () => _confirmForceReinstall(work, node, currentPackVer),
+                                  icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                                  label: Text(t('强制重新安装', 'Force reinstall')),
                                 ),
                               ],
                             ),
-                            const SizedBox(height: 6),
-                            ClipRRect(
-                              borderRadius: MewRadius.rPill,
-                              child: LinearProgressIndicator(
-                                value: isSuccessProgress
-                                    ? 1.0
-                                    : isErrorProgress || isRolledBack
-                                    ? 1.0
-                                    : (updateProgress.progress > 0 ? updateProgress.progress : null),
-                                color: isSuccessProgress
-                                    ? mew.success
-                                    : isErrorProgress
-                                    ? scheme.error
-                                    : isRolledBack
-                                    ? mew.warning
-                                    : scheme.primary,
-                                minHeight: 6,
-                              ),
-                            ),
-                            if (isSuccessProgress) ...[
-                              const SizedBox(height: 5),
-                              Text(
-                                cleanProgVer.isNotEmpty
-                                    ? t('服务器已更新至 $cleanProgVer', 'Server updated to $cleanProgVer')
-                                    : t('服务器已完成更新', 'Server update completed'),
-                                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                              ),
-                            ] else if (isErrorProgress) ...[
-                              const SizedBox(height: 5),
-                              Text(
-                                updateProgress.error.isNotEmpty
-                                    ? updateProgress.error
-                                    : (updateProgress.message.isNotEmpty
-                                          ? updateProgress.message
-                                          : t('更新过程中发生错误，请重试。', 'An error occurred during update. Please retry.')),
-                                style: theme.textTheme.bodySmall?.copyWith(color: scheme.error),
-                              ),
-                            ] else if (updateProgress.message.isNotEmpty) ...[
-                              const SizedBox(height: 4),
-                              Text(
-                                updateProgress.message,
-                                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                              ),
-                            ],
                           ],
                         ),
                       ),
-                    ),
-                  if (_policyUnsupported)
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                      child: Text(
-                        t(
-                          '当前远端节点暂不支持自动更新策略接口，升级至新版 WorkPack 后可开启定时检查与空闲自动热更。',
-                          'This node does not expose the auto-update policy API yet. Upgrade WorkPack to enable scheduled checks.',
-                        ),
-                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
-                    )
-                  else ...[
-                    SwitchListTile(
-                      key: const ValueKey('node-policy-auto-check-switch'),
-                      secondary: const IconBadge(Icons.schedule_rounded),
-                      title: Text(t('定时自动检查 GitHub 更新', 'Auto-check GitHub updates')),
-                      subtitle: Text(t('通过 ETag 304 保护避免触发 API 限流', 'Uses ETag 304 conditional requests')),
-                      value: effectivePolicy.autoCheckEnabled,
-                      onChanged: _policySaving
-                          ? null
-                          : (enabled) => unawaited(
-                              _saveUpdatePolicy(
-                                work,
-                                effectivePolicy.copyWith(
-                                  autoCheckEnabled: enabled,
-                                  autoApplyEnabled: enabled ? effectivePolicy.autoApplyEnabled : false,
-                                ),
-                              ),
+                    ],
+                  ),
+
+                  // Block B: Auto-Update Policy Card
+                  SettingsGroup(
+                    index: 2,
+                    title: t('自动更新策略', 'Auto-update policy'),
+                    footer: _policyUnsupported || footerParts.isEmpty ? null : footerParts.join(' · '),
+                    children: [
+                      if (_policyUnsupported)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                          child: Text(
+                            t(
+                              '当前远端节点暂不支持自动更新策略接口，升级至新版 WorkPack 后可开启定时检查与空闲静默更新。',
+                              'This node does not expose the auto-update policy API yet. Upgrade WorkPack to enable scheduled checks.',
                             ),
-                    ),
-                    SwitchListTile(
-                      key: const ValueKey('node-policy-auto-apply-switch'),
-                      secondary: const IconBadge(Icons.auto_mode_rounded),
-                      title: Text(t('空闲时自动应用热更', 'Auto-apply update when idle')),
-                      subtitle: Text(t('仅在活跃任务数为 0 时自动切换并重启', 'Waits until 0 active tasks before switching')),
-                      value: effectivePolicy.autoCheckEnabled && effectivePolicy.autoApplyEnabled,
-                      onChanged: (_policySaving || !effectivePolicy.autoCheckEnabled)
-                          ? null
-                          : (enabled) =>
-                                unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(autoApplyEnabled: enabled))),
-                    ),
-                    ListTile(
-                      leading: const IconBadge(Icons.timer_outlined),
-                      title: Text(t('检查周期', 'Check interval')),
-                      trailing: MewDropdownButton<int>(
-                        key: const ValueKey('node-policy-interval-dropdown'),
-                        compact: true,
-                        title: null,
-                        value: selectedInterval,
-                        enabled: !_policySaving,
-                        options: [
-                          MewDropdownOption<int>(value: 6, label: t('6 小时', '6 hours')),
-                          MewDropdownOption<int>(value: 12, label: t('12 小时', '12 hours')),
-                          MewDropdownOption<int>(value: 24, label: t('24 小时（推荐）', '24 hours (Rec.)')),
-                          MewDropdownOption<int>(value: 72, label: t('72 小时（3 天）', '72 hours (3 days)')),
-                          MewDropdownOption<int>(value: 168, label: t('168 小时（每周）', '168 hours (Weekly)')),
-                        ],
-                        onChanged: (hours) =>
-                            unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(checkIntervalHours: hours))),
-                      ),
-                    ),
-                    ListTile(
-                      leading: const IconBadge(Icons.alt_route_rounded),
-                      title: Text(t('更新通道', 'Update channel')),
-                      trailing: MewDropdownButton<String>(
-                        key: const ValueKey('node-policy-channel-dropdown'),
-                        compact: true,
-                        title: null,
-                        value: selectedChannel,
-                        enabled: !_policySaving,
-                        options: const [
-                          MewDropdownOption<String>(value: 'stable', label: 'stable'),
-                          MewDropdownOption<String>(value: 'beta', label: 'beta'),
-                        ],
-                        onChanged: (channel) =>
-                            unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(channel: channel))),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-                      child: Row(
-                        children: [
-                          Expanded(
-                            child: TextField(
-                              key: const ValueKey('node-policy-mirror-field'),
-                              controller: _policyMirrorCtrl,
-                              autocorrect: false,
-                              keyboardType: TextInputType.url,
-                              decoration: InputDecoration(
-                                isDense: true,
-                                labelText: t('更新镜像前缀（可选）', 'Mirror prefix (optional)'),
-                                hintText: 'https://mirror.example.com/',
-                              ),
-                            ),
+                            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                           ),
-                          const SizedBox(width: 8),
-                          FilledButton.tonal(
-                            key: const ValueKey('node-policy-save-btn'),
-                            onPressed: _policySaving
-                                ? null
-                                : () => unawaited(
-                                    _saveUpdatePolicy(
-                                      work,
-                                      effectivePolicy.copyWith(mirrorPrefix: _policyMirrorCtrl.text.trim()),
-                                      notify: true,
+                        )
+                      else ...[
+                        SwitchListTile(
+                          key: const ValueKey('node-policy-auto-check-switch'),
+                          secondary: const IconBadge(Icons.schedule_rounded),
+                          title: Text(t('定时自动检查更新', 'Auto-check for updates')),
+                          subtitle: Text(
+                            t('通过 ETag 304 条件请求避免触发 API 限流', 'Uses ETag 304 conditional requests to avoid rate limits'),
+                          ),
+                          value: effectivePolicy.autoCheckEnabled,
+                          onChanged: _policySaving
+                              ? null
+                              : (enabled) => unawaited(
+                                  _saveUpdatePolicy(
+                                    work,
+                                    effectivePolicy.copyWith(
+                                      autoCheckEnabled: enabled,
+                                      autoApplyEnabled: enabled ? effectivePolicy.autoApplyEnabled : false,
                                     ),
                                   ),
-                            child: _policySaving
-                                ? const SizedBox(
-                                    width: 15,
-                                    height: 15,
-                                    child: CircularProgressIndicator(strokeWidth: 2),
-                                  )
-                                : Text(t('保存', 'Save')),
+                                ),
+                        ),
+                        SwitchListTile(
+                          key: const ValueKey('node-policy-auto-apply-switch'),
+                          secondary: const IconBadge(Icons.auto_mode_rounded),
+                          title: Text(t('空闲时自动静默更新', 'Auto-apply silently when idle')),
+                          subtitle: Text(t('仅在活跃任务数为 0 时自动切换并重启', 'Applies only when 0 active tasks are running')),
+                          value: effectivePolicy.autoCheckEnabled && effectivePolicy.autoApplyEnabled,
+                          onChanged: (_policySaving || !effectivePolicy.autoCheckEnabled)
+                              ? null
+                              : (enabled) => unawaited(
+                                  _saveUpdatePolicy(work, effectivePolicy.copyWith(autoApplyEnabled: enabled)),
+                                ),
+                        ),
+                        _buildResponsiveDropdownTile(
+                          leading: const IconBadge(Icons.timer_outlined),
+                          title: t('检查频率', 'Check interval'),
+                          dropdown: MewDropdownButton<int>(
+                            key: const ValueKey('node-policy-interval-dropdown'),
+                            compact: true,
+                            title: null,
+                            value: selectedInterval,
+                            enabled: !_policySaving,
+                            options: [
+                              MewDropdownOption<int>(value: 6, label: t('6 小时', '6h')),
+                              MewDropdownOption<int>(value: 12, label: t('12 小时', '12h')),
+                              MewDropdownOption<int>(value: 24, label: t('24 小时', '24h')),
+                              MewDropdownOption<int>(value: 72, label: t('3 天', '3d')),
+                              MewDropdownOption<int>(value: 168, label: t('每周', 'Weekly')),
+                            ],
+                            onChanged: (hours) =>
+                                unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(checkIntervalHours: hours))),
                           ),
-                        ],
-                      ),
-                    ),
-                    if (packStatus != null)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                        child: Wrap(
-                          spacing: 6,
-                          runSpacing: 6,
-                          children: [
-                            if (packStatus.lastCheckAtMs > 0)
-                              MewPillBadge(
-                                label: t(
-                                  '上次检查 ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.lastCheckAtMs))}',
-                                  'Checked ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.lastCheckAtMs))}',
-                                ),
-                                color: scheme.onSurfaceVariant,
-                                compact: true,
-                              ),
-                            if (packStatus.nextCheckAtMs > 0 && effectivePolicy.autoCheckEnabled)
-                              MewPillBadge(
-                                label: t(
-                                  '下次检查 ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.nextCheckAtMs))}',
-                                  'Next ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(packStatus.nextCheckAtMs))}',
-                                ),
-                                color: scheme.primary,
-                                compact: true,
-                              ),
-                            if (packStatus.etag.isNotEmpty || packStatus.lastCheckStatus.toLowerCase().contains('304'))
-                              MewPillBadge(
-                                label: t('ETag 304 限流保护已启用', 'ETag 304 active'),
-                                icon: Icons.shield_outlined,
-                                color: mew.success,
-                                compact: true,
-                              ),
-                            if (isRateLimited)
-                              MewPillBadge(
-                                label: t(
-                                  '限流冷却 ${_formatCooldown(rateLimitedMs - nowMs)}',
-                                  'Cooldown ${_formatCooldown(rateLimitedMs - nowMs)}',
-                                ),
-                                icon: Icons.hourglass_bottom_rounded,
-                                color: mew.warning,
-                                compact: true,
-                              ),
-                          ],
                         ),
-                      ),
-                  ],
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                    child: Wrap(
-                      spacing: 8,
-                      runSpacing: 8,
-                      children: [
-                        OutlinedButton.icon(
-                          key: const ValueKey('node-detail-offline-upload-btn'),
-                          onPressed: _uploadingPack ? null : () => _uploadOfflineWorkPack(work, node),
-                          icon: _uploadingPack
-                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                              : const Icon(Icons.upload_file_rounded, size: 17),
-                          label: Text(t('离线推送 .tar.gz', 'Upload .tar.gz offline')),
+                        _buildResponsiveDropdownTile(
+                          leading: const IconBadge(Icons.alt_route_rounded),
+                          title: t('更新通道', 'Update channel'),
+                          dropdown: MewDropdownButton<String>(
+                            key: const ValueKey('node-policy-channel-dropdown'),
+                            compact: true,
+                            title: null,
+                            value: selectedChannel,
+                            enabled: !_policySaving,
+                            options: const [
+                              MewDropdownOption<String>(value: 'stable', label: 'Stable'),
+                              MewDropdownOption<String>(value: 'beta', label: 'Beta'),
+                            ],
+                            onChanged: (channel) =>
+                                unawaited(_saveUpdatePolicy(work, effectivePolicy.copyWith(channel: channel))),
+                          ),
                         ),
-                        OutlinedButton.icon(
-                          key: const ValueKey('node-detail-rollback-btn'),
-                          onPressed: _rollingBack ? null : () => _rollbackPack(work, node),
-                          icon: _rollingBack
-                              ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
-                              : const Icon(Icons.history_rounded, size: 17),
-                          label: Text(t('回滚上一版', 'Roll back')),
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  key: const ValueKey('node-policy-mirror-field'),
+                                  controller: _policyMirrorCtrl,
+                                  autocorrect: false,
+                                  keyboardType: TextInputType.url,
+                                  decoration: InputDecoration(
+                                    isDense: true,
+                                    labelText: t('GitHub 镜像加速前缀', 'GitHub mirror prefix'),
+                                    hintText: 'https://mirror.example.com/',
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton.tonal(
+                                key: const ValueKey('node-policy-save-btn'),
+                                style: FilledButton.styleFrom(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                ),
+                                onPressed: (_policySaving || !mirrorDirty)
+                                    ? null
+                                    : () {
+                                        final raw = _policyMirrorCtrl.text.trim();
+                                        if (raw.isNotEmpty) {
+                                          final uri = Uri.tryParse(raw);
+                                          final valid =
+                                              uri != null &&
+                                              (uri.scheme == 'http' || uri.scheme == 'https') &&
+                                              uri.host.isNotEmpty;
+                                          if (!valid) {
+                                            toast(
+                                              context,
+                                              t(
+                                                '镜像前缀需以 http:// 或 https:// 开头',
+                                                'Mirror prefix must start with http:// or https://',
+                                              ),
+                                              error: true,
+                                            );
+                                            return;
+                                          }
+                                        }
+                                        unawaited(
+                                          _saveUpdatePolicy(
+                                            work,
+                                            effectivePolicy.copyWith(mirrorPrefix: raw),
+                                            notify: true,
+                                          ),
+                                        );
+                                      },
+                                child: _policySaving
+                                    ? const SizedBox(
+                                        width: 15,
+                                        height: 15,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : Text(t('保存', 'Save')),
+                              ),
+                            ],
+                          ),
                         ),
                       ],
-                    ),
+                    ],
                   ),
                 ],
               );
@@ -1672,7 +1978,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
 
           // Section 3: Synced Config & Secrets
           SettingsGroup(
-            index: 2,
+            index: 3,
             title: t('同步到此节点的配置', 'Config & secrets synced to node'),
             trailing: MewPillBadge(label: 'rev #${node.syncRevision}', compact: true, color: scheme.primary),
             footer:
@@ -1695,11 +2001,101 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                   onTap: () => _showConflictResolutionSheet(work, node, conflicts),
                 ),
               for (final provider in settings.providers)
-                Builder(
-                  builder: (context) {
+                LayoutBuilder(
+                  builder: (context, constraints) {
                     final isSynced = syncedProviderIds.contains(provider.id);
                     final remoteInv = _findRemoteProviderInventory(syncStatus, provider);
                     final delta = _providerSyncDelta(provider, isSynced, syncStatus, remoteInv);
+                    final hasOverride = node.providerOverrides.containsKey(provider.id);
+                    final isNarrow = constraints.maxWidth < 340;
+                    if (isNarrow) {
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                ProviderLogo(provider: provider, size: 32, showStatusDot: true),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text(
+                                        provider.name,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                                      ),
+                                      _buildProviderSyncSubtitle(
+                                        context,
+                                        provider,
+                                        node.providerOverrides[provider.id],
+                                        deltaBadge: delta.badge,
+                                        highlight: delta.highlight,
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Switch(
+                                  key: ValueKey('node-provider-switch-${provider.id}'),
+                                  value: isSynced,
+                                  onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 4),
+                            Padding(
+                              padding: const EdgeInsets.only(left: 42),
+                              child: Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  TextButton.icon(
+                                    key: ValueKey('node-provider-update-key-${provider.id}'),
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      foregroundColor: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                                    ),
+                                    icon: const Icon(Icons.key_rounded, size: 15),
+                                    label: Text(
+                                      t('更新密钥', 'Key'),
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    onPressed: () =>
+                                        unawaited(_editAndSyncProviderApiKey(work, store, node, provider, remoteInv)),
+                                  ),
+                                  TextButton.icon(
+                                    key: ValueKey('node-provider-override-${provider.id}'),
+                                    style: TextButton.styleFrom(
+                                      visualDensity: VisualDensity.compact,
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                      foregroundColor: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
+                                    ),
+                                    icon: const Icon(Icons.tune_rounded, size: 15),
+                                    label: Text(
+                                      t('覆写参数', 'Override'),
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    onPressed: () => _editProviderOverride(work, node, provider),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
                     return ListTile(
                       leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
                       title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -1736,9 +2132,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                             icon: Icon(
                               Icons.tune_rounded,
                               size: 19,
-                              color: node.providerOverrides.containsKey(provider.id)
-                                  ? scheme.primary
-                                  : scheme.onSurfaceVariant,
+                              color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
                             ),
                             onPressed: () => _editProviderOverride(work, node, provider),
                           ),
@@ -1803,7 +2197,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             ],
           ),
 
-          // Section 4: Codex Built-in Policy, Unified 6-Level Effort & Coding Engine
+          // Section 4: Engine Built-in Policy, Unified 6-Level Effort & Coding Engine
           Builder(
             builder: (context) {
               final effectiveEffort = WorkReasoningEffort.effective(
@@ -1811,8 +2205,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 node.defaultExecutionTier,
               );
               return SettingsGroup(
-                index: 3,
-                title: t('Codex 策略与默认档位', 'Codex policy & defaults'),
+                index: 4,
+                title: t('${node.codingEngine.shortName} 策略与默认档位', '${node.codingEngine.shortName} policy & defaults'),
                 children: [
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -1833,14 +2227,14 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                       ),
                     ),
                   ),
-                  ListTile(
+                  _buildResponsiveDropdownTile(
                     leading: IconBadge(
                       effectiveEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
                       color: effectiveEffort.isUltra ? const Color(0xFFB35F2C) : null,
                     ),
-                    title: Text(t('默认模式档位', 'Default level')),
-                    subtitle: Text(t(effectiveEffort.descZh, effectiveEffort.descEn)),
-                    trailing: MewDropdownButton<WorkReasoningEffort>(
+                    title: t('默认模式档位', 'Default level'),
+                    subtitle: t(effectiveEffort.descZh, effectiveEffort.descEn),
+                    dropdown: MewDropdownButton<WorkReasoningEffort>(
                       key: const ValueKey('node-detail-reasoning-dropdown'),
                       compact: true,
                       title: null,
@@ -1879,11 +2273,13 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                         children: [
                           for (final engine in kWorkBuiltInCodingEngines)
                             MewPillBadge(
-                              label: engine.comingSoon
-                                  ? '${engine.shortName} · ${t('即将支持', 'Soon')}'
+                              label: engine.id == node.codingEngine.id
+                                  ? '${engine.shortName} · ${t('当前实例', 'Active')}'
                                   : engine.shortName,
-                              icon: engine.available ? Icons.check_circle_outline_rounded : Icons.schedule_rounded,
-                              color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
+                              icon: engine.id == node.codingEngine.id
+                                  ? Icons.check_circle_outline_rounded
+                                  : Icons.layers_outlined,
+                              color: engine.id == node.codingEngine.id ? agentColor : scheme.onSurfaceVariant,
                               compact: true,
                             ),
                         ],
@@ -1944,7 +2340,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
 
           // Section 5: Background Notification Webhook Override
           SettingsGroup(
-            index: 4,
+            index: 5,
             title: t('后台提醒 Webhook', 'Background alert webhook'),
             children: [
               SwitchListTile(
@@ -1977,9 +2373,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 },
               ),
               if (whOverride != null) ...[
-                ListTile(
-                  title: Text(t('推送通道类型', 'Channel provider')),
-                  trailing: MewDropdownButton<String>(
+                _buildResponsiveDropdownTile(
+                  title: t('推送通道类型', 'Channel provider'),
+                  dropdown: MewDropdownButton<String>(
                     key: const ValueKey('node-detail-webhook-provider-dropdown'),
                     compact: true,
                     title: t('推送通道类型', 'Channel provider'),
@@ -2074,7 +2470,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
 
           // Section 6: Danger Zone
           SettingsGroup(
-            index: 5,
+            index: 6,
             title: t('危险区', 'Danger zone'),
             children: [
               ListTile(
@@ -2103,19 +2499,22 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             ],
           ),
 
-          // Footer: Install guide & docs shortcut
+          // Footer: Server Deployment Center shortcut
           SettingsGroup(
-            index: 6,
+            index: 7,
             children: [
               ListTile(
                 key: const ValueKey('node-detail-install-guide-tile'),
-                leading: const IconBadge(Icons.terminal_rounded),
-                title: Text(t('查看安装脚本与部署教程', 'View install script & deployment docs')),
+                leading: const IconBadge(Icons.rocket_launch_outlined),
+                title: Text(t('打开服务器部署中心', 'Open server deployment center')),
                 subtitle: Text(
-                  t('复制一键安装命令、mewhubctl 常用命令或打开 GitHub 文档', 'Copy installer, mewhubctl commands, or open docs'),
+                  t(
+                    'SSH 一键部署、生成手动安装脚本或并排部署另一个 Agent',
+                    'SSH auto-deploy, manual script, or install the other agent side-by-side',
+                  ),
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),
-                onTap: () => _openInstallGuideSheet(context, settings),
+                onTap: () => _openDeployCenter(context, node),
               ),
             ],
           ),
@@ -2123,6 +2522,63 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       ),
     );
   }
+
+  Widget _buildResponsiveDropdownTile({
+    Widget? leading,
+    required String title,
+    String? subtitle,
+    required Widget dropdown,
+  }) => LayoutBuilder(
+    builder: (context, constraints) {
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      final isNarrow = constraints.maxWidth < 340;
+      if (isNarrow) {
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (leading != null) ...[leading, const SizedBox(width: 12)],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(title, style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15)),
+                        if (subtitle != null && subtitle.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(subtitle, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Padding(
+                padding: EdgeInsets.only(left: leading != null ? 48 : 0),
+                child: dropdown,
+              ),
+            ],
+          ),
+        );
+      }
+      return ListTile(
+        leading: leading,
+        title: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+        subtitle: subtitle != null && subtitle.isNotEmpty
+            ? Text(subtitle, maxLines: 2, overflow: TextOverflow.ellipsis)
+            : null,
+        trailing: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: constraints.maxWidth * 0.50),
+          child: dropdown,
+        ),
+      );
+    },
+  );
 
   Widget _buildProviderSyncSubtitle(
     BuildContext context,
@@ -2556,12 +3012,42 @@ class _NodeApprovalPolicyGrid extends StatelessWidget {
   }
 }
 
-class _VersionMismatchBanner extends StatelessWidget {
-  const _VersionMismatchBanner({required this.assessment, required this.upgrading, this.onUpgrade, this.onOpenRelease});
+bool _isCheckFailureStatus(String raw) {
+  final s = raw.trim().toLowerCase();
+  return s == 'error' || s == 'failed' || s.contains('error') || s.contains('fail');
+}
+
+class _VersionStatusHeroBanner extends StatelessWidget {
+  const _VersionStatusHeroBanner({
+    required this.assessment,
+    required this.isOnline,
+    required this.hasChecked,
+    required this.hasServerUpdate,
+    required this.targetVersion,
+    required this.currentVersion,
+    required this.isTentative,
+    required this.isRolledBack,
+    required this.packError,
+    required this.isRateLimited,
+    required this.rateLimitCooldownText,
+    required this.lastCheckAtMs,
+    required this.showCooldownInline,
+    this.onOpenRelease,
+  });
 
   final WorkVersionAssessment assessment;
-  final bool upgrading;
-  final VoidCallback? onUpgrade;
+  final bool isOnline;
+  final bool hasChecked;
+  final bool hasServerUpdate;
+  final String targetVersion;
+  final String currentVersion;
+  final bool isTentative;
+  final bool isRolledBack;
+  final String packError;
+  final bool isRateLimited;
+  final String rateLimitCooldownText;
+  final int lastCheckAtMs;
+  final bool showCooldownInline;
   final VoidCallback? onOpenRelease;
 
   @override
@@ -2569,17 +3055,98 @@ class _VersionMismatchBanner extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final isWarning = assessment.canUpgradeServer;
-    final accent = isWarning ? mew.warning : scheme.primary;
     final dark = theme.brightness == Brightness.dark;
+
+    final String title;
+    final String subtitle;
+    final IconData icon;
+    final Color accent;
+    var showReleaseAction = false;
+
+    if (!isOnline) {
+      accent = scheme.onSurfaceVariant;
+      icon = Icons.cloud_off_rounded;
+      title = t('节点当前离线', 'Node is offline');
+      subtitle = t(
+        '在线检查、云端热更与 HTTP 离线包 (.tar.gz) 上传均需 mewhubd 可访问；若节点不可达，请使用 SSH 远程维护排查或重启。',
+        'Live check, cloud updates, and HTTP .tar.gz upload all require a reachable mewhubd. Use SSH Remote Maintenance when the server is unreachable.',
+      );
+    } else if (isTentative) {
+      accent = mew.warning;
+      icon = Icons.hourglass_top_rounded;
+      title = t('新版本试运行确认中', 'New version awaiting confirmation');
+      subtitle = currentVersion.isNotEmpty
+          ? t(
+              '当前运行 $currentVersion，守护进程健康检查通过后将自动转为稳定运行。',
+              'Running $currentVersion; it will be marked stable once health checks pass.',
+            )
+          : t('守护进程正在验证新版本稳定性。', 'Daemon is verifying the new release.');
+    } else if (isRolledBack) {
+      accent = mew.warning;
+      icon = Icons.history_rounded;
+      title = t('已自动回滚至上一版本', 'Rolled back to previous version');
+      subtitle = packError.isNotEmpty
+          ? packError
+          : (currentVersion.isNotEmpty
+                ? t('当前运行 $currentVersion，可检查日志或重新尝试升级。', 'Running $currentVersion. Inspect logs before retrying.')
+                : t('上次升级未通过健康检查，已恢复上一可用槽位。', 'Previous slot restored after health check failure.'));
+    } else if (hasServerUpdate) {
+      accent = mew.warning;
+      icon = Icons.system_update_alt_rounded;
+      title = targetVersion.isNotEmpty
+          ? t('发现新版本 $targetVersion', 'Update available: $targetVersion')
+          : t('发现可用更新', 'Update available');
+      subtitle = t(
+        '支持 A/B 槽位平滑热更，若启动异常将自动回滚至当前版本。',
+        'Uses A/B slot hot-swap with automatic rollback if startup health checks fail.',
+      );
+    } else if (assessment.kind == WorkVersionMismatchKind.clientOutdatedForServer) {
+      accent = scheme.primary;
+      icon = Icons.info_outline_rounded;
+      title = t('建议更新本地 MewHub 客户端', 'Update local MewHub app');
+      subtitle = t(assessment.summaryZh, assessment.summaryEn);
+      showReleaseAction = onOpenRelease != null;
+    } else if (packError.isNotEmpty) {
+      accent = scheme.error;
+      icon = Icons.error_outline_rounded;
+      title = t('上次检查或更新异常', 'Last check or update failed');
+      subtitle = packError;
+    } else if (isRateLimited) {
+      accent = mew.warning;
+      icon = Icons.hourglass_bottom_rounded;
+      title = t('远端检查暂时受限', 'Remote update check temporarily rate-limited');
+      subtitle = showCooldownInline
+          ? t('限流冷却 $rateLimitCooldownText 后恢复检查。', 'Cooldown: $rateLimitCooldownText remaining.')
+          : t('请稍后重试，或配置 GitHub 镜像加速前缀。', 'Please retry later or configure a mirror prefix.');
+    } else if (assessment.isUnchecked && !hasChecked) {
+      accent = scheme.onSurfaceVariant;
+      icon = Icons.info_outline_rounded;
+      title = t('尚未检查远端更新', 'Remote version not checked yet');
+      subtitle = t('点击下方“检查更新”获取远端最新发布版本。', 'Tap "Check for updates" below to query the latest release.');
+    } else if (assessment.kind == WorkVersionMismatchKind.upToDate && hasChecked) {
+      accent = mew.success;
+      icon = Icons.check_circle_outline_rounded;
+      title = t('当前已是最新版本', 'Server is up to date');
+      subtitle = lastCheckAtMs > 0
+          ? t(
+              '上次检查：${formatDateTime(DateTime.fromMillisecondsSinceEpoch(lastCheckAtMs))}',
+              'Last checked: ${formatDateTime(DateTime.fromMillisecondsSinceEpoch(lastCheckAtMs))}',
+            )
+          : t('服务端已与远端最新版本保持一致。', 'Server matches the latest remote release.');
+    } else {
+      accent = scheme.onSurfaceVariant;
+      icon = Icons.help_outline_rounded;
+      title = t('尚未获取服务端版本', 'Server version unavailable');
+      subtitle = t('连接节点后点击“检查更新”读取版本状态。', 'Connect and tap "Check for updates" to read version details.');
+    }
 
     return Container(
       key: const ValueKey('node-detail-version-mismatch-banner'),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
-        color: accent.withValues(alpha: dark ? 0.16 : 0.10),
+        color: accent.withValues(alpha: dark ? 0.14 : 0.08),
         borderRadius: MewRadius.rMd,
-        border: Border.all(color: accent.withValues(alpha: 0.42), width: 0.9),
+        border: Border.all(color: accent.withValues(alpha: 0.36), width: 0.85),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2587,75 +3154,47 @@ class _VersionMismatchBanner extends StatelessWidget {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(isWarning ? Icons.system_update_alt_rounded : Icons.info_outline_rounded, size: 18, color: accent),
-              const SizedBox(width: 8),
+              Icon(icon, size: 19, color: accent),
+              const SizedBox(width: 9),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      t(assessment.summaryZh, assessment.summaryEn),
-                      style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
+                      title,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                        color: scheme.onSurface,
+                        height: 1.25,
+                      ),
                     ),
-                    const SizedBox(height: 6),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      children: [
-                        MewPillBadge(
-                          label: t(
-                            '客户端 ${_formatCleanVersion(assessment.clientVersion)}',
-                            'Client ${_formatCleanVersion(assessment.clientVersion)}',
-                          ),
-                          color: scheme.primary,
-                          compact: true,
-                        ),
-                        MewPillBadge(
-                          label: t(
-                            '服务端 ${assessment.serverVersion.isEmpty ? '—' : _formatCleanVersion(assessment.serverVersion)}',
-                            'Server ${assessment.serverVersion.isEmpty ? '—' : _formatCleanVersion(assessment.serverVersion)}',
-                          ),
-                          color: accent,
-                          compact: true,
-                        ),
-                        if (assessment.cloudVersion.isNotEmpty)
-                          MewPillBadge(
-                            label: t(
-                              '云端 ${_formatCleanVersion(assessment.cloudVersion)}',
-                              'Cloud ${_formatCleanVersion(assessment.cloudVersion)}',
-                            ),
-                            color: mew.success,
-                            compact: true,
-                          ),
-                      ],
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
                     ),
+                    if (showCooldownInline && isRateLimited && hasServerUpdate) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        t('限流冷却 $rateLimitCooldownText', 'Cooldown $rateLimitCooldownText'),
+                        style: theme.textTheme.labelSmall?.copyWith(color: mew.warning, fontWeight: FontWeight.w600),
+                      ),
+                    ],
                   ],
                 ),
               ),
             ],
           ),
-          if (onUpgrade != null || onOpenRelease != null) ...[
+          if (showReleaseAction) ...[
             const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              children: [
-                if (onUpgrade != null)
-                  FilledButton.tonalIcon(
-                    key: const ValueKey('node-mismatch-upgrade-btn'),
-                    style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
-                    onPressed: upgrading ? null : onUpgrade,
-                    icon: const Icon(Icons.upgrade_rounded, size: 16),
-                    label: Text(t('一键更新至云端最新版', 'Upgrade server')),
-                  ),
-                if (onOpenRelease != null)
-                  OutlinedButton.icon(
-                    style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
-                    onPressed: onOpenRelease,
-                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                    label: Text(t('前往下载新版客户端', 'Download client update')),
-                  ),
-              ],
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(visualDensity: VisualDensity.compact),
+                onPressed: onOpenRelease,
+                icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                label: Text(t('前往下载新版客户端', 'Download client update')),
+              ),
             ),
           ],
         ],
@@ -2664,13 +3203,22 @@ class _VersionMismatchBanner extends StatelessWidget {
   }
 }
 
-class _VersionPillTile extends StatelessWidget {
-  const _VersionPillTile({required this.label, required this.value, required this.icon, required this.color});
+class _VersionComparisonTile extends StatelessWidget {
+  const _VersionComparisonTile({
+    required this.label,
+    required this.value,
+    required this.icon,
+    required this.color,
+    this.badgeLabel,
+    this.badgeColor,
+  });
 
   final String label;
   final String value;
   final IconData icon;
   final Color color;
+  final String? badgeLabel;
+  final Color? badgeColor;
 
   @override
   Widget build(BuildContext context) {
@@ -2678,27 +3226,66 @@ class _VersionPillTile extends StatelessWidget {
     final scheme = theme.colorScheme;
     final dark = theme.brightness == Brightness.dark;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
       decoration: BoxDecoration(
-        color: color.withValues(alpha: dark ? 0.14 : 0.08),
-        borderRadius: MewRadius.rPill,
-        border: Border.all(color: color.withValues(alpha: 0.28), width: 0.8),
+        color: color.withValues(alpha: dark ? 0.12 : 0.06),
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: color.withValues(alpha: 0.25), width: 0.8),
       ),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 14, color: color),
-          const SizedBox(width: 6),
-          Text(label, style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, fontSize: 11)),
-          const SizedBox(width: 6),
-          Text(
-            value,
-            style: theme.textTheme.labelSmall?.copyWith(
-              color: color,
-              fontWeight: FontWeight.w700,
-              fontFamily: 'monospace',
-              fontSize: 11.5,
-            ),
+          Row(
+            children: [
+              Icon(icon, size: 14, color: color),
+              const SizedBox(width: 5),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, fontSize: 11),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(
+                  color: color,
+                  fontWeight: FontWeight.w700,
+                  fontFamily: 'monospace',
+                  fontSize: 13,
+                ),
+              ),
+              if (badgeLabel != null && badgeLabel!.isNotEmpty)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                  decoration: BoxDecoration(
+                    color: (badgeColor ?? color).withValues(alpha: dark ? 0.20 : 0.12),
+                    borderRadius: MewRadius.rPill,
+                  ),
+                  child: Text(
+                    badgeLabel!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      color: badgeColor ?? color,
+                      fontWeight: FontWeight.w600,
+                      fontSize: 10,
+                    ),
+                  ),
+                ),
+            ],
           ),
         ],
       ),
@@ -2906,32 +3493,29 @@ class _VaultProviderInventoryRow extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Expanded(
-              child: Text(
-                title,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700),
-              ),
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700),
             ),
-            if (provider.aliasIds.isNotEmpty) ...[
-              const SizedBox(width: 6),
+            if (provider.aliasIds.isNotEmpty)
               MewPillBadge(
                 label: t('+${provider.aliasIds.length} 别名', '+${provider.aliasIds.length} alias'),
                 color: scheme.secondary,
                 compact: true,
               ),
-            ],
-            if (provider.sourceDevices.isNotEmpty) ...[
-              const SizedBox(width: 6),
+            if (provider.sourceDevices.isNotEmpty)
               MewPillBadge(
                 label: t('${provider.sourceDevices.length} 台设备贡献', '${provider.sourceDevices.length} dev'),
                 color: scheme.primary,
                 compact: true,
               ),
-            ],
           ],
         ),
         const SizedBox(height: 5),

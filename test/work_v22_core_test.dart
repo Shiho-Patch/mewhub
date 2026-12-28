@@ -708,12 +708,12 @@ void main() {
       expect(kWorkBuiltInCodingEngines, [WorkCodingEngine.codex, WorkCodingEngine.claudeCode]);
       expect(WorkCodingEngine.codex.available, isTrue);
       expect(WorkCodingEngine.codex.comingSoon, isFalse);
-      expect(WorkCodingEngine.claudeCode.available, isFalse);
-      expect(WorkCodingEngine.claudeCode.comingSoon, isTrue);
+      expect(WorkCodingEngine.claudeCode.available, isTrue);
+      expect(WorkCodingEngine.claudeCode.comingSoon, isFalse);
 
       expect(WorkCodingEngine.resolve(null).id, 'codex-appserver');
       expect(WorkCodingEngine.resolve('').id, 'codex-appserver');
-      expect(WorkCodingEngine.resolve('codex-appserver').shortName, 'Codex');
+      expect(WorkCodingEngine.resolve('codex-appserver').shortName, 'Codex CLI');
       expect(WorkCodingEngine.resolve('codex-exec').id, 'codex-appserver');
       expect(WorkCodingEngine.resolve('claude-code').shortName, 'Claude Code');
 

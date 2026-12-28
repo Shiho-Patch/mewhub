@@ -130,28 +130,107 @@ func (s *supervisor) resolveDaemonBinary() (string, error) {
 	return "", fmt.Errorf("mewhubd binary not found under %s/current", s.homeDir)
 }
 
-func (s *supervisor) resolveReadyzURL() string {
-	if s.readyzURL != "" {
-		return s.readyzURL
+func watchdogSafePort(listenPort int) int {
+	if listenPort <= 0 {
+		return 8444
 	}
+	if listenPort >= 65535 {
+		return 65534
+	}
+	return listenPort + 1
+}
+
+func loadMinimalNodeConfig(homeDir string) (minimalNodeConfig, bool) {
 	cfgPaths := []string{
-		filepath.Join(s.homeDir, "data", "config.json"),
-		"/var/lib/mewhub/config.json",
+		filepath.Join(homeDir, "data", "config.json"),
 	}
-	port := 8443
-	scheme := "https"
+	if filepath.Clean(homeDir) == "/opt/mewhub" {
+		cfgPaths = append(cfgPaths, "/var/lib/mewhub/config.json")
+	}
 	for _, cp := range cfgPaths {
 		if raw, err := os.ReadFile(cp); err == nil {
 			var cfg minimalNodeConfig
 			if json.Unmarshal(raw, &cfg) == nil {
-				if cfg.ListenPort > 0 {
-					port = cfg.ListenPort
-				}
-				if cfg.BehindProxy {
-					scheme = "http"
-				}
-				break
+				return cfg, true
 			}
+		}
+	}
+	return minimalNodeConfig{}, false
+}
+
+func resolveSafeAddr(homeDir, flagVal string, flagExplicit bool) string {
+	if flagExplicit {
+		return strings.TrimSpace(flagVal)
+	}
+	port := 8443
+	if cfg, ok := loadMinimalNodeConfig(homeDir); ok && cfg.ListenPort > 0 {
+		port = cfg.ListenPort
+	}
+	return fmt.Sprintf("127.0.0.1:%d", watchdogSafePort(port))
+}
+
+func buildChildEnv(baseEnv []string, homeDir string) []string {
+	requiredPathDirs := []string{"/usr/local/node/bin", "/usr/local/go/bin", "/usr/local/bin"}
+	out := make([]string, 0, len(baseEnv)+3)
+	existingPath := ""
+	hasPath := false
+
+	for _, kv := range baseEnv {
+		switch {
+		case strings.HasPrefix(kv, "MEWHUB_HOME="):
+			continue
+		case strings.HasPrefix(kv, "NO_PROXY="):
+			continue
+		case strings.HasPrefix(kv, "PATH="):
+			existingPath = strings.TrimPrefix(kv, "PATH=")
+			hasPath = true
+			continue
+		default:
+			out = append(out, kv)
+		}
+	}
+
+	present := make(map[string]bool)
+	for _, p := range filepath.SplitList(existingPath) {
+		if p != "" {
+			present[filepath.Clean(p)] = true
+		}
+	}
+	var prefix []string
+	for _, dir := range requiredPathDirs {
+		if !present[dir] {
+			prefix = append(prefix, dir)
+			present[dir] = true
+		}
+	}
+	finalPath := existingPath
+	if len(prefix) > 0 {
+		joined := strings.Join(prefix, string(os.PathListSeparator))
+		if existingPath != "" {
+			finalPath = joined + string(os.PathListSeparator) + existingPath
+		} else {
+			finalPath = joined
+		}
+	}
+	if hasPath || finalPath != "" {
+		out = append(out, "PATH="+finalPath)
+	}
+	out = append(out, "MEWHUB_HOME="+homeDir, "NO_PROXY=127.0.0.1,localhost,::1")
+	return out
+}
+
+func (s *supervisor) resolveReadyzURL() string {
+	if s.readyzURL != "" {
+		return s.readyzURL
+	}
+	port := 8443
+	scheme := "https"
+	if cfg, ok := loadMinimalNodeConfig(s.homeDir); ok {
+		if cfg.ListenPort > 0 {
+			port = cfg.ListenPort
+		}
+		if cfg.BehindProxy {
+			scheme = "http"
 		}
 	}
 	return fmt.Sprintf("%s://127.0.0.1:%d/readyz", scheme, port)
@@ -380,7 +459,7 @@ func (s *supervisor) run(ctx context.Context) {
 		}
 
 		cmd := exec.Command(binPath, "serve", "--home", s.homeDir)
-		cmd.Env = append(os.Environ(), "MEWHUB_HOME="+s.homeDir, "NO_PROXY=127.0.0.1,localhost,::1")
+		cmd.Env = buildChildEnv(os.Environ(), s.homeDir)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 
@@ -867,13 +946,19 @@ func main() {
 	probeTimeoutFlag := flag.Duration("probe-timeout", 30*time.Second, "Startup /readyz probe timeout")
 	safeAddrFlag := flag.String("safe-addr", "127.0.0.1:8444", "Minimal safe-mode status HTTP listen address (empty to disable)")
 	flag.Parse()
+	safeAddrExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "safe-addr" {
+			safeAddrExplicit = true
+		}
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
 	sup := newSupervisor(*homeFlag, *readyzFlag, *probeTimeoutFlag, 10*time.Second)
 
-	if addr := strings.TrimSpace(*safeAddrFlag); addr != "" {
+	if addr := resolveSafeAddr(*homeFlag, *safeAddrFlag, safeAddrExplicit); addr != "" {
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			log.Printf("watchdog: warning: safe-mode status listener on %s unavailable: %v", addr, err)

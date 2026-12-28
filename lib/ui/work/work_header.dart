@@ -26,7 +26,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     required this.onNewSession,
     required this.onMenu,
     this.onPickNode,
-    this.engineLabel = 'Codex',
+    this.engineLabel = 'Codex CLI',
     this.onDrawer,
     this.onToggleSidebar,
     this.sidebarOpen = true,
