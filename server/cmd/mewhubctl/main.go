@@ -28,7 +28,7 @@ import (
 )
 
 var (
-	version      = "2.3.1"
+	version      = "2.3.2"
 	codexVersion = "0.180.0"
 )
 
@@ -943,6 +943,7 @@ Type=simple
 User={{.ServiceUser}}
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
+Environment="PATH=/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
 Restart=always
 RestartSec=2
@@ -962,6 +963,7 @@ Wants=network-online.target
 Type=simple
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
+Environment="PATH=%h/.local/opt/go/bin:%h/.local/opt/node/bin:%h/.local/bin:/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
 Restart=always
 RestartSec=2

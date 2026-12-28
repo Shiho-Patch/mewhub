@@ -184,7 +184,10 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
           final settings = context.watch<SettingsStore>().value;
           final activeNode = widget.work.activeNode;
           final tier = ctrl?.session.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
-          final agents = sortWorkAgentsForDisplay(ctrl?.agents ?? const <WorkAgentInfo>[]);
+          final agents = sortWorkAgentsForDisplay(
+            ctrl?.agents ?? const <WorkAgentInfo>[],
+            currentSessionId: ctrl?.session.id,
+          );
           final runningAgents = agents.where((a) => a.isActive).toList();
           final completedAgents = agents.where((a) => !a.isActive).toList();
           final hasAbnormal = completedAgents.any((a) {
@@ -438,7 +441,7 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                     if (agents.isEmpty)
                       EmptyState(
                         icon: Icons.groups_outlined,
-                        title: t('暂无智能体活动记录', 'No agents active yet'),
+                        title: t('当前对话尚未调用子智能体', 'No sub-agents invoked in this conversation'),
                         subtitle: t(
                           '切换至 Ultra 多智能体协作档位或点击上方「派发子智能体」并行推进任务。',
                           'Switch to Ultra mode or spawn a sub-agent to run tasks in parallel.',

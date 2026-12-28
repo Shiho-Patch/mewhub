@@ -9,6 +9,7 @@ Type=simple
 User={{.ServiceUser}}
 Environment="MEWHUB_HOME={{.HomeDir}}"
 Environment="NO_PROXY=127.0.0.1,localhost,::1"
+Environment="PATH=/usr/local/go/bin:/usr/local/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart={{.HomeDir}}/current/bin/mewhub-watchdog --home {{.HomeDir}}
 Restart=always
 RestartSec=2

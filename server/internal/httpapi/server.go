@@ -127,7 +127,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.3.1"
+		opts.PackVersion = "2.3.2"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -199,11 +199,10 @@ func NewServer(opts Options) *Server {
 			MirrorPrefix:       s.cfg.MirrorPrefix,
 		})
 		s.updater.SetOnUpdateAvailable(func(st updater.PackStatus) {
-			if s.hub != nil {
-				_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", "pack.update_available", map[string]any{
-					"pack_status": st,
-				})
-			}
+			s.PublishUpdaterStatus("pack.update_available", st)
+		})
+		s.updater.SetOnStatusChanged(func(st updater.PackStatus) {
+			s.PublishUpdaterStatus(protocol.EventPackStatusChanged, st)
 		})
 	}
 	s.registerRoutes()
@@ -302,6 +301,64 @@ func (s *Server) PublishUpdaterProgress(ev updater.ProgressEvent) {
 		"version":  ev.Version,
 		"error":    ev.Error,
 	})
+}
+
+// PublishUpdaterStatus broadcasts a pack status event (e.g. pack.updated,
+// pack.status_changed, pack.update_available) on _node.
+func (s *Server) PublishUpdaterStatus(eventType string, st updater.PackStatus) {
+	if s.hub == nil {
+		return
+	}
+	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", eventType, map[string]any{
+		"pack_status": st,
+	})
+}
+
+// AnnounceStartupPackState publishes pack.updated on _node when the daemon boots
+// into a freshly upgraded release, and watches tentative state briefly so clients
+// receive pack.status_changed as soon as mewhub-watchdog confirms the release.
+func (s *Server) AnnounceStartupPackState(ctx context.Context) {
+	if s.updater == nil {
+		return
+	}
+	st := s.updater.Status()
+	isFreshUpgrade := st.State == "tentative" ||
+		st.Tentative ||
+		(st.State != "rolled_back" && st.PreviousVersion != "" && st.PreviousVersion != st.CurrentVersion && st.CurrentVersion == s.packVersion)
+	if isFreshUpgrade {
+		s.PublishUpdaterStatus(protocol.EventPackUpdated, st)
+	}
+	if st.Tentative || st.State == "tentative" {
+		s.watchTentativeConfirmation(ctx, 1*time.Second, 30*time.Second)
+	}
+}
+
+func (s *Server) watchTentativeConfirmation(ctx context.Context, pollInterval, maxWait time.Duration) {
+	if pollInterval <= 0 {
+		pollInterval = 1 * time.Second
+	}
+	if maxWait <= 0 {
+		maxWait = 30 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+		timer := time.NewTimer(maxWait)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				return
+			case <-ticker.C:
+				next := s.updater.Status()
+				if !next.Tentative && next.State != "tentative" {
+					return
+				}
+			}
+		}
+	}()
 }
 
 // CapabilitiesPayload constructs the node capabilities snapshot shared by connect and /api/v1/node/capabilities.
@@ -1272,24 +1329,6 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 	})
 
 	workerPrompt := prompt
-	if effectiveTier == "ultra" {
-		workerPrompt, _ = s.startUltraAgents(ctx, sess, turnID, prompt, workPath, resolvedRef, effectiveEffort)
-	} else {
-		s.upsertAgent(protocol.AgentRecord{
-			AgentID:         "agent_main",
-			SessionID:       sessionID,
-			TurnID:          turnID,
-			Name:            "Primary Agent",
-			Role:            "coder",
-			Status:          "running",
-			ModelRef:        resolvedRef,
-			ReasoningEffort: effectiveEffort,
-			TaskSummary:     autoTitleFromPrompt(prompt),
-			Prompt:          prompt,
-			CurrentAction:   "Running turn",
-			StartedAt:       time.Now().UnixMilli(),
-		}, protocol.EventAgentSpawned)
-	}
 
 	s.workMu.Lock()
 	s.activeTurns[sessionID] = turnID

@@ -185,8 +185,8 @@ func TestWatchdogSymlinkSwitchRestartsWithoutCrashPenaltyOrRollback(t *testing.T
 		t.Fatalf("rename current: %v", err)
 	}
 
-	// Expect fast automatic relaunch into 2.2.1 well before normal 2s restartDelay.
-	switchDeadline := time.Now().Add(1800 * time.Millisecond)
+	// Expect automatic relaunch into 2.2.1 after the graceful symlink-switch window.
+	switchDeadline := time.Now().Add(3 * time.Second)
 	var switchedReady bool
 	for time.Now().Before(switchDeadline) {
 		raw, _ := os.ReadFile(marker)
@@ -318,3 +318,88 @@ func TestWatchdogSafeModeRestartEndpointWithoutCrashPenalty(t *testing.T) {
 		t.Fatal("expected no bad-versions.json on POST /restart")
 	}
 }
+
+func TestWatchdogSymlinkSwitchWaitsForGracefulExit(t *testing.T) {
+	home := t.TempDir()
+	relV1 := filepath.Join(home, "releases", "2.3.1")
+	relV2 := filepath.Join(home, "releases", "2.3.2")
+	for _, dir := range []string{relV1, relV2} {
+		_ = os.MkdirAll(filepath.Join(dir, "bin"), 0o755)
+	}
+	_ = os.MkdirAll(filepath.Join(home, "state"), 0o700)
+	termLog := filepath.Join(home, "sigterm.log")
+	startedLog := filepath.Join(home, "started.log")
+	switchFile := filepath.Join(home, "do-exit")
+
+	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer readySrv.Close()
+
+	// v1 traps SIGTERM and records it; exits cleanly on its own 150ms after switchFile appears.
+	v1Script := "#!/bin/sh\n" +
+		"trap 'echo sigterm >> \"" + termLog + "\"; exit 143' TERM\n" +
+		"echo 2.3.1 >> \"" + startedLog + "\"\n" +
+		"while [ ! -f \"" + switchFile + "\" ]; do sleep 0.02; done\n" +
+		"sleep 0.15\n" +
+		"exit 0\n"
+	v2Script := "#!/bin/sh\necho 2.3.2 >> \"" + startedLog + "\"\nexec sleep 30\n"
+	_ = os.WriteFile(filepath.Join(relV1, "bin", "mewhubd"), []byte(v1Script), 0o755)
+	_ = os.WriteFile(filepath.Join(relV2, "bin", "mewhubd"), []byte(v2Script), 0o755)
+	_ = os.Symlink(relV1, filepath.Join(home, "current"))
+
+	sup := newSupervisor(home, readySrv.URL+"/readyz", 2*time.Second, 5*time.Second)
+	sup.symlinkPollInterval = 40 * time.Millisecond
+	sup.fastRestartDelay = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		sup.run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	waitReady := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitReady) {
+		if sup.statusSnapshot().Ready {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sup.statusSnapshot().Ready {
+		t.Fatalf("timed out waiting for v1 ready")
+	}
+
+	tmpLink := filepath.Join(home, "current.tmp")
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(relV2, tmpLink); err != nil {
+		t.Fatalf("symlink tmp: %v", err)
+	}
+	if err := os.Rename(tmpLink, filepath.Join(home, "current")); err != nil {
+		t.Fatalf("rename current: %v", err)
+	}
+	_ = os.WriteFile(switchFile, []byte("1"), 0o644)
+
+	deadline := time.Now().Add(2 * time.Second)
+	var sawV2 bool
+	for time.Now().Before(deadline) {
+		raw, _ := os.ReadFile(startedLog)
+		if sup.statusSnapshot().Ready && strings.Contains(string(raw), "2.3.2") {
+			sawV2 = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !sawV2 {
+		raw, _ := os.ReadFile(startedLog)
+		t.Fatalf("expected relaunch into 2.3.2, startedLog=%q status=%+v", string(raw), sup.statusSnapshot())
+	}
+	if rawTerm, err := os.ReadFile(termLog); err == nil && strings.TrimSpace(string(rawTerm)) != "" {
+		t.Fatalf("expected v1 to exit gracefully without SIGTERM during grace window, got %q", string(rawTerm))
+	}
+}
+

@@ -66,8 +66,10 @@ type Manager struct {
 	onProgress         func(ProgressEvent)
 	onDrain            func(ctx context.Context) error
 	onUpdateAvailable  func(PackStatus)
+	onStatusChanged    func(PackStatus)
 	onRestartRequested func(reason string)
 	httpClient         *http.Client
+	downloadClient     *http.Client
 	baseURL            string
 	nowFn              func() time.Time
 	cooldownDuration   time.Duration
@@ -86,6 +88,21 @@ type Manager struct {
 	loopWG     sync.WaitGroup
 }
 
+func newDownloadHTTPClient() *http.Client {
+	var tr http.RoundTripper
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := dt.Clone()
+		cloned.ResponseHeaderTimeout = 30 * time.Second
+		tr = cloned
+	} else {
+		tr = http.DefaultTransport
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   0,
+	}
+}
+
 // NewManager creates an updater Manager rooted at homeDir ($MEWHUB_HOME).
 func NewManager(
 	homeDir, currentVer, codexVer, channel string,
@@ -101,7 +118,8 @@ func NewManager(
 		pinnedPubKeyB64:   strings.TrimSpace(pinnedPubKeyB64),
 		onProgress:        onProgress,
 		onDrain:           onDrain,
-		httpClient:        &http.Client{Timeout: 10 * time.Minute},
+		httpClient:        &http.Client{Timeout: 30 * time.Second},
+		downloadClient:    newDownloadHTTPClient(),
 		nowFn:             time.Now,
 		cooldownDuration:  checkCooldownDuration,
 		idleRetryDuration: autoApplyIdlePollPeriod,
@@ -212,6 +230,15 @@ func (m *Manager) SetOnUpdateAvailable(cb func(PackStatus)) {
 	m.mu.Unlock()
 }
 
+// SetOnStatusChanged registers a callback invoked outside Manager's mutex
+// whenever disk reconciliation transitions a tentative release to confirmed or
+// rolled_back, or when MarkConfirmed promotes a release.
+func (m *Manager) SetOnStatusChanged(cb func(PackStatus)) {
+	m.mu.Lock()
+	m.onStatusChanged = cb
+	m.mu.Unlock()
+}
+
 // SetOnRestartRequested registers a callback invoked outside Manager's mutex
 // whenever an upgrade or rollback needs the daemon to restart into the new slot.
 func (m *Manager) SetOnRestartRequested(cb func(reason string)) {
@@ -277,6 +304,7 @@ func (m *Manager) SetHTTPClientForTest(client *http.Client) {
 	m.mu.Lock()
 	if client != nil {
 		m.httpClient = client
+		m.downloadClient = client
 	}
 	m.mu.Unlock()
 }
@@ -328,9 +356,14 @@ func (m *Manager) SetPolicy(p UpdatePolicy) UpdatePolicy {
 // Status returns a point-in-time snapshot of the WorkPack updater status.
 func (m *Manager) Status() PackStatus {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.reconcileDiskStateLocked()
-	return m.statusLocked()
+	changed := m.reconcileDiskStateLocked()
+	st := m.statusLocked()
+	cb := m.onStatusChanged
+	m.mu.Unlock()
+	if changed && cb != nil {
+		cb(st)
+	}
+	return st
 }
 
 func (m *Manager) statusLocked() PackStatus {
@@ -828,14 +861,20 @@ func (m *Manager) ApplyFromManifest(ctx context.Context, manifest PackManifest, 
 		Version:  manifest.PackVersion,
 	})
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	dlCtx, dlCancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer dlCancel()
+
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		m.failProgress(manifest.PackVersion, err)
 		return err
 	}
 	m.mu.Lock()
 	ua := m.userAgentLocked()
-	client := m.httpClient
+	client := m.downloadClient
+	if client == nil {
+		client = m.httpClient
+	}
 	m.mu.Unlock()
 	req.Header.Set("User-Agent", ua)
 
@@ -1094,9 +1133,9 @@ func (m *Manager) applyFromTarballUnchecked(
 	m.mu.Unlock()
 
 	m.emitProgress(ProgressEvent{
-		Stage:    "completed",
-		Progress: 1.0,
-		Message:  "WorkPack " + targetVer + " activated in tentative trial mode",
+		Stage:    "staged",
+		Progress: 0.95,
+		Message:  "WorkPack " + targetVer + " staged; restarting daemon",
 		Version:  targetVer,
 	})
 	return nil
@@ -1254,24 +1293,41 @@ func (m *Manager) Rollback() (string, error) {
 // checks / completing a real work turn.
 func (m *Manager) MarkConfirmed() error {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	changed := m.state.Tentative || m.state.State != "confirmed"
 	m.state.Tentative = false
 	m.state.TentativeCrashes = 0
 	m.state.State = "confirmed"
 	m.state.LastError = ""
 	m.state.UpdatedAt = time.Now().UnixMilli()
-	return m.saveStateLocked()
+	err := m.saveStateLocked()
+	st := m.statusLocked()
+	cb := m.onStatusChanged
+	m.mu.Unlock()
+	if err == nil && changed && cb != nil {
+		cb(st)
+	}
+	return err
 }
 
 // RecordCrashAndMaybeRollback increments the crash counter during a TENTATIVE
 // trial period. On reaching 2 crashes, it blacklists the broken version in
 // bad-versions.json and automatically rolls back to the previous slot.
 func (m *Manager) RecordCrashAndMaybeRollback() (bool, error) {
+	var notifyCB func(PackStatus)
+	var notifySt PackStatus
+	defer func() {
+		if notifyCB != nil {
+			notifyCB(notifySt)
+		}
+	}()
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.reconcileDiskStateLocked()
+	if m.reconcileDiskStateLocked() {
+		notifyCB = m.onStatusChanged
+		notifySt = m.statusLocked()
+	}
 	if !m.state.Tentative {
 		return false, nil
 	}
@@ -1292,6 +1348,8 @@ func (m *Manager) RecordCrashAndMaybeRollback() (bool, error) {
 	if _, err := m.rollbackLocked("tentative_crash_rollback"); err != nil {
 		return false, err
 	}
+	notifyCB = m.onStatusChanged
+	notifySt = m.statusLocked()
 	return true, nil
 }
 
@@ -1511,20 +1569,20 @@ func (m *Manager) loadState() error {
 // reconcileDiskStateLocked merges out-of-process state transitions made by
 // mewhub-watchdog (confirmation, rollback, or crash-count bumps) for the same
 // CurrentVersion so mewhubd never clobbers them with stale in-memory state.
-func (m *Manager) reconcileDiskStateLocked() {
+func (m *Manager) reconcileDiskStateLocked() bool {
 	if m.homeDir == "" {
-		return
+		return false
 	}
 	raw, err := os.ReadFile(m.stateFilePath())
 	if err != nil {
-		return
+		return false
 	}
 	var disk persistedUpdaterState
 	if err := json.Unmarshal(raw, &disk); err != nil {
-		return
+		return false
 	}
 	if disk.CurrentVersion != m.state.CurrentVersion {
-		return
+		return false
 	}
 	if !disk.Tentative && (disk.State == "confirmed" || disk.State == "rolled_back") && m.state.Tentative {
 		m.state.Tentative = false
@@ -1535,11 +1593,12 @@ func (m *Manager) reconcileDiskStateLocked() {
 		} else if disk.State == "confirmed" && disk.LastError == "" {
 			m.state.LastError = ""
 		}
-		return
+		return true
 	}
 	if m.state.Tentative && disk.Tentative && disk.TentativeCrashes > m.state.TentativeCrashes {
 		m.state.TentativeCrashes = disk.TentativeCrashes
 	}
+	return false
 }
 
 func (m *Manager) saveStateLocked() error {

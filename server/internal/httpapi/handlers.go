@@ -2380,17 +2380,20 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 		s.cfgMu.Unlock()
 	}
 
+	applyCtx, applyCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer applyCancel()
+
 	var manifest *updater.PackManifest
 	var err error
 	targetVersion := strings.TrimSpace(req.TargetVersion)
 	if targetVersion != "" {
-		manifest, err = s.updater.CheckUpdateForVersion(r.Context(), targetVersion, mirror)
+		manifest, err = s.updater.CheckUpdateForVersion(applyCtx, targetVersion, mirror)
 		if errors.Is(err, updater.ErrInvalidTargetVersion) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	} else {
-		manifest, err = s.updater.CheckUpdateWithOptions(r.Context(), mirror, true)
+		manifest, err = s.updater.CheckUpdateWithOptions(applyCtx, mirror, true)
 	}
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]any{
@@ -2399,7 +2402,7 @@ func (s *Server) handleAdminUpgrade(w http.ResponseWriter, r *http.Request, _ *a
 		})
 		return
 	}
-	if err := s.updater.ApplyFromManifest(r.Context(), *manifest, "", mirror); err != nil {
+	if err := s.updater.ApplyFromManifest(applyCtx, *manifest, "", mirror); err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, updater.ErrUpgradeInProgress) {
 			status = http.StatusConflict

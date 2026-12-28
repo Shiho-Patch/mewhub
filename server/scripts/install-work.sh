@@ -14,6 +14,9 @@ CHANNEL="stable"
 BUNDLE=""
 WITH_DOCKER="false"
 WITH_DEV_TOOLS="false"
+SKIP_TOOLCHAINS="false"
+GO_VERSION="1.24.3"
+NODE_VERSION="22.14.0"
 NON_INTERACTIVE="false"
 MEWHUB_HOME="${MEWHUB_HOME:-}"
 PINNED_PUBKEY="${MEWHUB_WORKPACK_PUBKEY:-}"
@@ -35,6 +38,9 @@ Options:
   --home <DIR>           Override MEWHUB_HOME installation directory
   --with-docker          Install and enable Docker container isolation if missing
   --with-dev-tools       Install common developer toolchains (python3, node, ripgrep, gcc)
+  --skip-toolchains      Skip installing built-in Go and Node.js toolchains
+  --go-version <VER>     Go version to install when missing (default: 1.24.3)
+  --node-version <VER>   Node.js LTS version to install when missing (default: 22.14.0)
   --non-interactive      Run without interactive prompts
   --pubkey <BASE64>      Optional Ed25519 public key to enforce manifest .sig verification
   -h, --help             Show this help message
@@ -80,6 +86,20 @@ while [[ $# -gt 0 ]]; do
     --with-dev-tools)
       WITH_DEV_TOOLS="true"
       shift
+      ;;
+    --skip-toolchains)
+      SKIP_TOOLCHAINS="true"
+      shift
+      ;;
+    --go-version)
+      [[ $# -ge 2 ]] || die "--go-version requires a value"
+      GO_VERSION="$2"
+      shift 2
+      ;;
+    --node-version)
+      [[ $# -ge 2 ]] || die "--node-version requires a value"
+      NODE_VERSION="$2"
+      shift 2
       ;;
     --non-interactive)
       NON_INTERACTIVE="true"
@@ -406,6 +426,164 @@ install_from_tarball() {
   RELEASE_DIR="$rel_dir"
 }
 
+install_dev_toolchains() {
+  if [[ "$SKIP_TOOLCHAINS" == "true" ]]; then
+    log "Skipping built-in Go and Node.js toolchain installation (--skip-toolchains)."
+    return 0
+  fi
+
+  local install_base go_root node_root bin_dir
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    install_base="/usr/local"
+    go_root="/usr/local/go"
+    node_root="/usr/local/node"
+    bin_dir="/usr/local/bin"
+  else
+    install_base="${HOME}/.local/opt"
+    go_root="${HOME}/.local/opt/go"
+    node_root="${HOME}/.local/opt/node"
+    bin_dir="${HOME}/.local/bin"
+  fi
+  mkdir -p "$install_base" "$bin_dir"
+
+  local go_os="$OS" go_arch="" node_os="$OS" node_arch=""
+  case "$ARCH" in
+    x86_64) go_arch="amd64"; node_arch="x64" ;;
+    arm64)  go_arch="arm64"; node_arch="arm64" ;;
+    *)      warn "Unsupported architecture for automatic Go/Node installation: ${ARCH}" ;;
+  esac
+
+  # Install Go if missing from PATH and /usr/local/go.
+  if [[ -n "$go_arch" ]]; then
+    if ! command -v go >/dev/null 2>&1 && [[ ! -x /usr/local/go/bin/go && ! -x "${go_root}/bin/go" ]]; then
+      local go_url="https://go.dev/dl/go${GO_VERSION}.${go_os}-${go_arch}.tar.gz"
+      local go_tar="${WORK_TMP}/go${GO_VERSION}.${go_os}-${go_arch}.tar.gz"
+      local go_extract="${WORK_TMP}/go-extract"
+      log "Installing Go ${GO_VERSION} (${go_os}-${go_arch}) into ${go_root}..."
+      if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$go_url" -o "$go_tar"; then
+        rm -rf "$go_extract"
+        mkdir -p "$go_extract"
+        if tar -xzf "$go_tar" -C "$go_extract" && [[ -x "${go_extract}/go/bin/go" ]]; then
+          rm -rf "$go_root"
+          mv "${go_extract}/go" "$go_root"
+          log "Installed Go ${GO_VERSION} at ${go_root}"
+        else
+          warn "Failed to extract Go tarball from ${go_url}; continuing without Go."
+        fi
+        rm -f "$go_tar"
+        rm -rf "$go_extract"
+      else
+        if [[ -n "$BUNDLE" ]]; then
+          warn "Offline bundle mode: unable to download Go ${GO_VERSION} from ${go_url}; skipping."
+        else
+          warn "Failed to download Go ${GO_VERSION} from ${go_url}; skipping."
+        fi
+      fi
+    fi
+
+    if [[ -x "${go_root}/bin/go" ]]; then
+      ln -sf "${go_root}/bin/go" "${bin_dir}/go"
+      [[ -x "${go_root}/bin/gofmt" ]] && ln -sf "${go_root}/bin/gofmt" "${bin_dir}/gofmt"
+    elif [[ -x /usr/local/go/bin/go ]] && ! command -v go >/dev/null 2>&1; then
+      ln -sf /usr/local/go/bin/go "${bin_dir}/go"
+      [[ -x /usr/local/go/bin/gofmt ]] && ln -sf /usr/local/go/bin/gofmt "${bin_dir}/gofmt"
+    fi
+  fi
+
+  # Install Node.js LTS if any of node/npm/npx is missing.
+  if [[ -n "$node_arch" ]]; then
+    local node_missing="false"
+    command -v node >/dev/null 2>&1 || node_missing="true"
+    command -v npm  >/dev/null 2>&1 || node_missing="true"
+    command -v npx  >/dev/null 2>&1 || node_missing="true"
+    if [[ "$node_missing" == "true" ]]; then
+      if [[ ! -x /usr/local/node/bin/node || ! -x /usr/local/node/bin/npm || ! -x /usr/local/node/bin/npx ]] && \
+         [[ ! -x "${node_root}/bin/node" || ! -x "${node_root}/bin/npm" || ! -x "${node_root}/bin/npx" ]]; then
+        local node_ext="tar.gz" tar_flag="-xzf"
+        if [[ "$OS" == "linux" ]] && command -v xz >/dev/null 2>&1; then
+          node_ext="tar.xz"
+          tar_flag="-xJf"
+        fi
+        local node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
+        local node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.${node_ext}"
+        local node_extract="${WORK_TMP}/node-extract"
+        log "Installing Node.js v${NODE_VERSION} (${node_os}-${node_arch}) into ${node_root}..."
+        local downloaded="false"
+        if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
+          downloaded="true"
+        elif [[ "$node_ext" == "tar.xz" ]]; then
+          node_ext="tar.gz"
+          tar_flag="-xzf"
+          node_url="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
+          node_tar="${WORK_TMP}/node-v${NODE_VERSION}-${node_os}-${node_arch}.tar.gz"
+          warn "Retrying Node.js download using .tar.gz fallback..."
+          if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 300 --progress-bar "$node_url" -o "$node_tar"; then
+            downloaded="true"
+          fi
+        fi
+
+        if [[ "$downloaded" == "true" ]]; then
+          rm -rf "$node_extract"
+          mkdir -p "$node_extract"
+          if tar "$tar_flag" "$node_tar" -C "$node_extract"; then
+            local unpacked_dir
+            unpacked_dir="$(find "$node_extract" -mindepth 1 -maxdepth 1 -type d -name 'node-v*' | head -n1)"
+            if [[ -n "$unpacked_dir" && -x "${unpacked_dir}/bin/node" ]]; then
+              rm -rf "$node_root"
+              mv "$unpacked_dir" "$node_root"
+              log "Installed Node.js v${NODE_VERSION} at ${node_root}"
+            else
+              warn "Extracted Node.js archive missing bin/node; skipping."
+            fi
+          else
+            warn "Failed to extract Node.js archive from ${node_url}; skipping."
+          fi
+          rm -f "$node_tar"
+          rm -rf "$node_extract"
+        else
+          if [[ -n "$BUNDLE" ]]; then
+            warn "Offline bundle mode: unable to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
+          else
+            warn "Failed to download Node.js v${NODE_VERSION} from ${node_url}; skipping."
+          fi
+        fi
+      fi
+    fi
+
+    if [[ -x "${node_root}/bin/node" ]]; then
+      ln -sf "${node_root}/bin/node" "${bin_dir}/node"
+      [[ -x "${node_root}/bin/npm" ]] && ln -sf "${node_root}/bin/npm" "${bin_dir}/npm"
+      [[ -x "${node_root}/bin/npx" ]] && ln -sf "${node_root}/bin/npx" "${bin_dir}/npx"
+    elif [[ -x /usr/local/node/bin/node ]]; then
+      command -v node >/dev/null 2>&1 || ln -sf /usr/local/node/bin/node "${bin_dir}/node"
+      [[ -x /usr/local/node/bin/npm ]] && { command -v npm >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npm "${bin_dir}/npm"; }
+      [[ -x /usr/local/node/bin/npx ]] && { command -v npx >/dev/null 2>&1 || ln -sf /usr/local/node/bin/npx "${bin_dir}/npx"; }
+    fi
+  fi
+
+  export PATH="${bin_dir}:${go_root}/bin:${node_root}/bin:/usr/local/go/bin:/usr/local/node/bin:${PATH}"
+  if command -v go >/dev/null 2>&1; then
+    log "Verified go: $(go version)"
+  else
+    warn "go is not available on PATH"
+  fi
+  if command -v node >/dev/null 2>&1; then
+    log "Verified node: $(node -v)"
+  else
+    warn "node is not available on PATH"
+  fi
+  if command -v npm >/dev/null 2>&1; then
+    log "Verified npm: $(npm -v)"
+  else
+    warn "npm is not available on PATH"
+  fi
+  if command -v npx >/dev/null 2>&1; then
+    log "Verified npx: $(npx -v)"
+  else
+    warn "npx is not available on PATH"
+  fi
+}
+
 main() {
   detect_platform
   detect_pkg_manager
@@ -483,6 +661,8 @@ main() {
     fi
   fi
 
+  install_dev_toolchains
+
   local ctl_bin="${MEWHUB_HOME}/current/bin/mewhubctl"
   [[ -x "$ctl_bin" ]] || die "mewhubctl binary missing in ${RELEASE_DIR}/bin"
 
@@ -490,6 +670,9 @@ main() {
   [[ -n "$DOMAIN" ]] && ctl_args+=(--domain "$DOMAIN")
   [[ "$WITH_DOCKER" == "true" ]] && ctl_args+=(--with-docker)
   [[ "$NON_INTERACTIVE" == "true" ]] && ctl_args+=(--non-interactive)
+
+  rm -rf "$WORK_TMP"
+  trap - EXIT
 
   log "Handing off service installation and pairing card generation to mewhubctl..."
   exec "$ctl_bin" "${ctl_args[@]}"

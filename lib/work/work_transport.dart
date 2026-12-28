@@ -1392,6 +1392,7 @@ class WorkTransportClient {
         'POST',
         '/api/v1/admin/upgrade/check',
         body: {'force': force, if (trimmedMirror.isNotEmpty) 'mirror': trimmedMirror},
+        timeout: const Duration(seconds: 45),
       );
       final map = asMap(data);
       final statusMap = map['pack_status'] is Map ? asMap(map['pack_status']) : map;
@@ -1402,6 +1403,7 @@ class WorkTransportClient {
         'GET',
         '/api/v1/admin/pack/status',
         query: {'check': '1', if (trimmedMirror.isNotEmpty) 'mirror': trimmedMirror},
+        timeout: const Duration(seconds: 45),
       );
       return WorkPackStatus.fromJson(asMap(fallback));
     }
@@ -1412,6 +1414,7 @@ class WorkTransportClient {
       'GET',
       '/api/v1/pack/status',
       query: {'check': '1', if (mirrorPrefix != null && mirrorPrefix.trim().isNotEmpty) 'mirror': mirrorPrefix.trim()},
+      timeout: const Duration(seconds: 45),
     );
     return WorkPackStatus.fromJson(asMap(data));
   }
@@ -1431,6 +1434,7 @@ class WorkTransportClient {
         'force': force,
         if (targetVersion != null && targetVersion.trim().isNotEmpty) 'target_version': targetVersion.trim(),
       },
+      timeout: const Duration(minutes: 5),
     );
     final map = asMap(data);
     final statusMap = asMap(map['pack_status']);
@@ -1751,13 +1755,20 @@ class WorkTransportClient {
     );
   }
 
-  Future<dynamic> _requestJson(String method, String path, {Map<String, String>? query, Object? body}) async {
+  Future<dynamic> _requestJson(
+    String method,
+    String path, {
+    Map<String, String>? query,
+    Object? body,
+    Duration? timeout,
+  }) async {
     final resp = await _requestRaw(
       method,
       path,
       query: query,
       extraHeaders: body == null ? const {} : const {'Content-Type': 'application/json'},
       rawBody: body == null ? null : utf8.encode(body is String ? body : jsonEncode(body)),
+      timeout: timeout,
     );
     if (resp.body.trim().isEmpty) return null;
     return jsonDecode(resp.body);
@@ -1770,15 +1781,17 @@ class WorkTransportClient {
     Map<String, String> extraHeaders = const {},
     List<int>? rawBody,
     bool allowRefreshRetry = true,
+    Duration? timeout,
   }) async {
+    final effectiveTimeout = timeout ?? _requestTimeout;
     final uri = _joinPath(_node.baseUri, path).replace(queryParameters: query == null || query.isEmpty ? null : query);
     final headers = await _authHeaders(method, uri.path);
     headers.addAll(extraHeaders);
 
     final req = http.Request(method, uri)..headers.addAll(headers);
     if (rawBody != null) req.bodyBytes = rawBody;
-    final streamed = await _http.send(req).timeout(_requestTimeout);
-    final resp = await http.Response.fromStream(streamed).timeout(_requestTimeout);
+    final streamed = await _http.send(req).timeout(effectiveTimeout);
+    final resp = await http.Response.fromStream(streamed).timeout(effectiveTimeout);
 
     if (resp.statusCode == 401 && allowRefreshRetry && await _tryRefreshToken()) {
       return _requestRaw(
@@ -1788,6 +1801,7 @@ class WorkTransportClient {
         extraHeaders: extraHeaders,
         rawBody: rawBody,
         allowRefreshRetry: false,
+        timeout: timeout,
       );
     }
 

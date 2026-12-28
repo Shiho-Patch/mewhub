@@ -2185,6 +2185,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
       'checking' => t('正在检查更新…', 'Checking for updates…'),
       'downloading' => t('服务器正在下载拓展包…', 'Server downloading WorkPack…'),
       'verifying' => t('正在校验 SHA-256 与签名…', 'Verifying SHA-256 & signature…'),
+      'staged' => t('新版本已就绪，准备重启…', 'Update staged, restarting…'),
       'uploading_from_phone' => t('正在从手机分片上传拓展包…', 'Uploading WorkPack chunks from phone…'),
       'installing' || 'switching' => t('正在热切换槽位并重启…', 'Switching slot & restarting…'),
       'updated' ||

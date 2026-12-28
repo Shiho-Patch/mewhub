@@ -51,6 +51,7 @@ const (
 
 	EventPackUpdateProgress = "pack.update_progress"
 	EventPackUpdated        = "pack.updated"
+	EventPackStatusChanged  = "pack.status_changed"
 	EventPackRolledBack     = "pack.rolled_back"
 
 	EventAgentSpawned   = "agent.spawned"

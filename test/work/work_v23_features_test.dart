@@ -887,10 +887,12 @@ void main() {
         );
         await _frames(tester);
 
-        // Activity strip shows running & unread sections.
+        // Activity strip shows running tasks only; unread-completed banner is removed while folder pill remains.
         expect(find.byKey(const ValueKey('work-drawer-activity-strip')), findsOneWidget);
         expect(find.text('正在运行 (1)'), findsOneWidget);
-        expect(find.text('已完成未读 (1)'), findsOneWidget);
+        expect(find.textContaining('已完成未读'), findsNothing);
+        expect(find.byKey(const ValueKey('work-folder-unread-ws-main')), findsOneWidget);
+        expect(find.text('1 未读'), findsOneWidget);
 
         // Archived tasks sheet & unarchive button (use fixed frames because s-run spinner animates behind the sheet).
         await tester.tap(find.byKey(const ValueKey('work-drawer-archived')));

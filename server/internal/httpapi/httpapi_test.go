@@ -782,13 +782,13 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		return r
 	}
 
-	// 1. Capabilities reports default PackVersion 2.3.1 & new features.
+	// 1. Capabilities reports default PackVersion 2.3.2 & new features.
 	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.3.1" {
-		t.Fatalf("expected pack_version 2.3.1, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.3.2" {
+		t.Fatalf("expected pack_version 2.3.2, got %v", caps["pack_version"])
 	}
 
 	// 2. _none scratch workspace works automatically when no workspaces exist.
@@ -829,28 +829,24 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		t.Fatalf("unexpected skills list: %+v", skillsOut.Skills)
 	}
 
-	// 4. Ultra turn spawns coordinator/researcher/planner/coder/verifier & completes cleanly!
+	// 4. Ultra turn with 0 real sub-agent invocations produces 0 sub-agents!
 	ultraTurnResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+noneSess.SessionID+"/turns", []byte(`{"prompt":"Analyze scratch workspace","execution_tier":"ultra"}`))
 	if ultraTurnResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("ultra turn status %d", ultraTurnResp.StatusCode)
 	}
 	_ = ultraTurnResp.Body.Close()
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		agResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+noneSess.SessionID+"/agents", nil)
-		var agOut struct {
-			Agents      []protocol.AgentRecord `json:"agents"`
-			ActiveCount int                    `json:"active_count"`
-			TotalCount  int                    `json:"total_count"`
-			Tier        string                 `json:"execution_tier"`
-		}
-		_ = json.NewDecoder(agResp.Body).Decode(&agOut)
-		_ = agResp.Body.Close()
-		if agOut.TotalCount >= 5 && agOut.ActiveCount == 0 && agOut.Tier == "ultra" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
+	agResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+noneSess.SessionID+"/agents", nil)
+	var agOut struct {
+		Agents      []protocol.AgentRecord `json:"agents"`
+		ActiveCount int                    `json:"active_count"`
+		TotalCount  int                    `json:"total_count"`
+		Tier        string                 `json:"execution_tier"`
+	}
+	_ = json.NewDecoder(agResp.Body).Decode(&agOut)
+	_ = agResp.Body.Close()
+	if agOut.TotalCount != 0 || agOut.ActiveCount != 0 || agOut.Tier != "ultra" {
+		t.Fatalf("expected 0 synthetic Ultra agents on turn start, got %+v", agOut)
 	}
 	allAgResp := doAuthed(http.MethodGet, "/api/v1/agents", nil)
 	var allAg struct {
@@ -858,16 +854,26 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 	}
 	_ = json.NewDecoder(allAgResp.Body).Decode(&allAg)
 	_ = allAgResp.Body.Close()
-	if allAg.TotalCount < 5 {
-		t.Fatalf("expected >=5 Ultra agents tracked, got %d", allAg.TotalCount)
+	if allAg.TotalCount != 0 {
+		t.Fatalf("expected 0 synthetic Ultra agents globally, got %d", allAg.TotalCount)
 	}
 
-	// Spawn helper agent via RPC and cancel via REST.
+	// Spawn real helper agent via RPC and verify it is visible ONLY in noneSess.
 	spawnResp := doAuthed(http.MethodPost, "/api/v1/rpc", []byte(`{"id":"sp1","method":"agent.spawn","params":{"session_id":"`+noneSess.SessionID+`","name":"Helper","role":"researcher","prompt":"inspect"}}`))
 	if spawnResp.StatusCode != 200 {
 		t.Fatalf("agent.spawn rpc status %d", spawnResp.StatusCode)
 	}
 	_ = spawnResp.Body.Close()
+	agAfterSpawn := doAuthed(http.MethodGet, "/api/v1/sessions/"+noneSess.SessionID+"/agents", nil)
+	var spawnedOut struct {
+		Agents     []protocol.AgentRecord `json:"agents"`
+		TotalCount int                    `json:"total_count"`
+	}
+	_ = json.NewDecoder(agAfterSpawn.Body).Decode(&spawnedOut)
+	_ = agAfterSpawn.Body.Close()
+	if spawnedOut.TotalCount != 1 || spawnedOut.Agents[0].Name != "Helper" {
+		t.Fatalf("expected 1 spawned Helper agent in session, got %+v", spawnedOut)
+	}
 
 	// Disable & delete skill.
 	putSkResp := doAuthed(http.MethodPut, "/api/v1/skills/lint-go", []byte(`{"enabled":false,"content":"Updated body."}`))
@@ -2139,29 +2145,25 @@ drainLoop:
 	}
 	_ = json.NewDecoder(listAgResp.Body).Decode(&listAgOut)
 	_ = listAgResp.Body.Close()
-	if listAgResp.StatusCode != http.StatusOK || len(listAgOut.Agents) < 4 {
-		t.Fatalf("expected reconstructed ultra agents, status=%d agents=%+v", listAgResp.StatusCode, listAgOut.Agents)
+	if listAgResp.StatusCode != http.StatusOK || len(listAgOut.Agents) != 1 {
+		t.Fatalf("expected only reconstructed real sub-agent, status=%d agents=%+v", listAgResp.StatusCode, listAgOut.Agents)
 	}
-	foundCoder := false
-	foundSub := false
-	for _, a := range listAgOut.Agents {
-		if a.AgentID == "coder" && a.Prompt == "verify agent transcript" {
-			foundCoder = true
-		}
-		if a.AgentID == "sub_long" && a.Prompt == "inspect docs" && len(a.OutputPreview) == 600 {
-			foundSub = true
-		}
-	}
-	if !foundCoder || !foundSub {
-		t.Fatalf("reconstructed agents missing expected prompt/output: coder=%v sub=%v agents=%+v", foundCoder, foundSub, listAgOut.Agents)
+	sub := listAgOut.Agents[0]
+	if sub.AgentID != "sub_long" || sub.Prompt != "inspect docs" || len(sub.OutputPreview) != 600 {
+		t.Fatalf("reconstructed sub_long missing expected prompt/output: %+v", sub)
 	}
 
-	// Verify coder's /events endpoint includes its turn's reasoning/tool/message events after binding turn_id.
-	srv.agentsMu.Lock()
-	if c := srv.agents[sess.SessionID]["coder"]; c != nil {
-		c.TurnID = "trn_read_1"
-	}
-	srv.agentsMu.Unlock()
+	// Verify coder's /events endpoint includes its turn's reasoning/tool/message events when bound to turn_id.
+	srv.upsertAgent(protocol.AgentRecord{
+		AgentID:   "coder",
+		SessionID: sess.SessionID,
+		TurnID:    "trn_read_1",
+		Name:      "Coder",
+		Role:      "coder",
+		Status:    "completed",
+		Prompt:    "verify agent transcript",
+	}, protocol.EventAgentSpawned)
+	srv.hub.FlushSession(sess.SessionID)
 
 	evResp := doAuthed(http.MethodGet, "/api/v1/sessions/"+sess.SessionID+"/agents/coder/events", nil)
 	var evOut struct {

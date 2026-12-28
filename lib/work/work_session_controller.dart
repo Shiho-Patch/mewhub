@@ -12,6 +12,63 @@ import 'work_event_reducer.dart';
 import 'work_models.dart';
 import 'work_transport.dart';
 
+const Set<String> _kLegacySyntheticUltraAgentIds = {'coordinator', 'researcher', 'planner', 'coder', 'verifier'};
+
+const Set<String> _kLegacySyntheticUltraDescriptions = {
+  'scan workspace structure and git state',
+  'scan workspace structure, stack markers, and git state',
+  'draft structured execution plan',
+  'inspect git diff and status on turn completion',
+  'inspect git status and diff on turn completion',
+  'orchestrating parallel sub-agents',
+  'executing primary worker turn',
+  'waiting for coder turn completion',
+  'workspace scan completed',
+  'workspace scan cancelled',
+  'scanning repository files',
+  'finalizing background scan',
+  'synthesizing plan from scan',
+  'plan ready',
+  'checking git status and diff',
+  'verification finished',
+  'verification cancelled',
+  'skipped due to turn failure',
+  'all ultra sub-agents finished',
+  'orchestration stopped',
+  'code turn completed',
+  'code turn failed',
+  'running turn',
+};
+
+bool _isPrimarySessionAgentRecord(WorkAgentInfo agent) {
+  if (agent.parentAgentId.trim().isNotEmpty) return false;
+  final id = agent.agentId.trim().toLowerCase();
+  return id == 'agent_main' || id == 'primary' || id == 'main';
+}
+
+/// Returns true when [agent] represents a genuine sub-agent invoked in
+/// [currentSessionId] rather than a primary thread wrapper, a cross-session
+/// record, or a legacy persisted synthetic Ultra placeholder.
+bool isDisplayableSubagent(WorkAgentInfo agent, {String? currentSessionId}) {
+  if (_isPrimarySessionAgentRecord(agent)) return false;
+  final sid = currentSessionId?.trim() ?? '';
+  final agentSid = agent.sessionId.trim();
+  if (sid.isNotEmpty && agentSid.isNotEmpty && agentSid != sid) return false;
+  final id = agent.agentId.trim().toLowerCase();
+  if (_kLegacySyntheticUltraAgentIds.contains(id)) {
+    final summary = agent.taskSummary.trim().toLowerCase();
+    final action = agent.currentAction.trim().toLowerCase();
+    final prompt = agent.prompt.trim().toLowerCase();
+    if (_kLegacySyntheticUltraDescriptions.contains(summary) ||
+        _kLegacySyntheticUltraDescriptions.contains(action) ||
+        _kLegacySyntheticUltraDescriptions.contains(prompt) ||
+        prompt.startsWith('scan workspace structure, stack markers, and git state at ')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Reactive controller for a single remote Work Mode session.
 ///
 /// Manages SQLite event persistence, deterministic projection through
@@ -72,27 +129,37 @@ class WorkSessionController extends ChangeNotifier {
   List<WorkAgentLogStep> agentLogsFor(String agentId) => _state.agentLogsById[agentId] ?? const [];
 
   List<WorkAgentInfo> get agents {
-    if (_remoteAgents.isEmpty) return _state.agents;
-    if (_state.agents.isEmpty) return List<WorkAgentInfo>.unmodifiable(_remoteAgents);
-    final merged = <String, WorkAgentInfo>{for (final a in _remoteAgents) a.agentId: a};
-    for (final a in _state.agents) {
-      final prev = merged[a.agentId];
-      if (prev == null || a.updatedAtMs >= prev.updatedAtMs) {
-        merged[a.agentId] = a;
+    final List<WorkAgentInfo> combined;
+    if (_remoteAgents.isEmpty) {
+      combined = _state.agents;
+    } else if (_state.agents.isEmpty) {
+      combined = _remoteAgents;
+    } else {
+      final merged = <String, WorkAgentInfo>{for (final a in _remoteAgents) a.agentId: a};
+      for (final a in _state.agents) {
+        final prev = merged[a.agentId];
+        if (prev == null || a.updatedAtMs >= prev.updatedAtMs) {
+          merged[a.agentId] = a;
+        }
       }
+      combined = merged.values.toList()
+        ..sort((a, b) {
+          final cmp = a.startedAtMs.compareTo(b.startedAtMs);
+          return cmp != 0 ? cmp : a.agentId.compareTo(b.agentId);
+        });
     }
-    final list = merged.values.toList()
-      ..sort((a, b) {
-        final cmp = a.startedAtMs.compareTo(b.startedAtMs);
-        return cmp != 0 ? cmp : a.agentId.compareTo(b.agentId);
-      });
-    return List<WorkAgentInfo>.unmodifiable(list);
+    return List<WorkAgentInfo>.unmodifiable(
+      combined.where((a) => isDisplayableSubagent(a, currentSessionId: _session.id)),
+    );
   }
 
   int get activeAgentCount {
     final currentAgents = agents;
     if (currentAgents.isNotEmpty) {
       return currentAgents.where((a) => a.isActive).length;
+    }
+    if (_events.isNotEmpty || _remoteAgents.isNotEmpty) {
+      return 0;
     }
     return _session.activeAgentCount;
   }

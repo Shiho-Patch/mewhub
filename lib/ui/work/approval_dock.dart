@@ -90,9 +90,10 @@ class BlastRadiusPills extends StatelessWidget {
 
 /// Interactive human-in-the-loop approval dock rendered above [WorkComposer].
 ///
-/// - L1 / L2: amber/orange one-handed card with Allow Once / Allow Session / Deny & Steer.
-/// - L3: pulsing crimson alert banner that opens [showL3ApprovalSheet] with a
-///   mandatory [SlideToApproveControl] (plain click can never approve L3!).
+/// - L1 / L2: calm elevated card with parsed localized header, monospace detail
+///   box, and balanced 2-row action grid (Allow Session / Allow Once, Deny / Deny & Steer).
+/// - L3: restrained crimson-accented alert banner that opens [showL3ApprovalSheet]
+///   with a mandatory [SlideToApproveControl] (plain click can never approve L3).
 class ApprovalDock extends StatefulWidget {
   const ApprovalDock({super.key, required this.approvals, required this.onRespond});
 
@@ -192,18 +193,14 @@ class _ApprovalDockState extends State<ApprovalDock> {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final accent = scheme.primary;
+    final btnShape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(12));
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Container(
+      child: _ApprovalCardShell(
         key: const ValueKey('approval-user-input-card'),
-        decoration: BoxDecoration(
-          color: Color.alphaBlend(accent.withValues(alpha: dark ? 0.14 : 0.06), mew.elevatedSurface),
-          borderRadius: MewRadius.rMd,
-          border: Border.all(color: accent.withValues(alpha: dark ? 0.55 : 0.42), width: 1.0),
-          boxShadow: MewShadows.floating(context),
-        ),
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        accent: accent,
+        stripeAlpha: dark ? 0.72 : 0.60,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -211,18 +208,21 @@ class _ApprovalDockState extends State<ApprovalDock> {
             Row(
               children: [
                 MewPillBadge(label: t('等待回答', 'Input needed'), icon: Icons.quiz_outlined, color: accent, compact: true),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    req.title.isNotEmpty ? req.title : t('Codex 请求你的输入', 'Codex requested input'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
-                  ),
-                ),
+                const Spacer(),
                 if (widget.approvals.length > 1)
                   MewPillBadge(label: '1/${widget.approvals.length}', color: accent, compact: true),
               ],
+            ),
+            const SizedBox(height: 7),
+            Text(
+              req.title.isNotEmpty ? req.title : t('代理请求你的输入', 'Agent requested input'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+                height: 1.28,
+              ),
             ),
             const SizedBox(height: 10),
             ConstrainedBox(
@@ -242,23 +242,45 @@ class _ApprovalDockState extends State<ApprovalDock> {
             ),
             const SizedBox(height: 12),
             Row(
-              mainAxisAlignment: MainAxisAlignment.end,
               children: [
-                OutlinedButton(
-                  key: const ValueKey('approval-user-input-skip'),
-                  style: OutlinedButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
-                  onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
-                  child: Text(t('跳过', 'Skip')),
+                Expanded(
+                  child: SizedBox(
+                    height: 38,
+                    child: OutlinedButton(
+                      key: const ValueKey('approval-user-input-skip'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: scheme.onSurface,
+                        side: BorderSide(color: mew.cardBorder, width: 0.9),
+                        shape: btnShape,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
+                      child: Text(t('跳过', 'Skip'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 8),
-                FilledButton.icon(
-                  key: const ValueKey('approval-user-input-submit'),
-                  style: FilledButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
-                  onPressed: _submitting
-                      ? null
-                      : () => _respond(req, WorkApprovalDecision.allowOnce, answers: _collectAnswers(req)),
-                  icon: const Icon(Icons.send_rounded, size: 15),
-                  label: Text(t('提交回答', 'Submit')),
+                Expanded(
+                  child: SizedBox(
+                    height: 38,
+                    child: FilledButton.icon(
+                      key: const ValueKey('approval-user-input-submit'),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: scheme.primary,
+                        foregroundColor: scheme.onPrimary,
+                        elevation: 0,
+                        shape: btnShape,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _submitting
+                          ? null
+                          : () => _respond(req, WorkApprovalDecision.allowOnce, answers: _collectAnswers(req)),
+                      icon: const Icon(Icons.send_rounded, size: 15),
+                      label: Text(t('提交回答', 'Submit'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -271,6 +293,8 @@ class _ApprovalDockState extends State<ApprovalDock> {
   Widget _buildQuestionBlock(BuildContext context, WorkUserInputQuestion q) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
     final selected = _selectedOptions[q.id];
     final customCtrl = _customAnswerCtrls[q.id];
 
@@ -295,6 +319,13 @@ class _ApprovalDockState extends State<ApprovalDock> {
               for (final opt in q.options)
                 ChoiceChip(
                   selected: selected == opt.label,
+                  selectedColor: scheme.primary.withValues(alpha: dark ? 0.22 : 0.12),
+                  backgroundColor: mew.codeSurface,
+                  side: BorderSide(
+                    color: selected == opt.label ? scheme.primary.withValues(alpha: 0.45) : mew.cardBorder,
+                    width: 0.85,
+                  ),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(11)),
                   label: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -338,11 +369,24 @@ class _ApprovalDockState extends State<ApprovalDock> {
             style: theme.textTheme.bodySmall,
             decoration: InputDecoration(
               isDense: true,
+              filled: true,
+              fillColor: mew.codeSurface,
               hintText: q.options.isEmpty
                   ? (q.isSecret ? t('输入敏感内容…', 'Enter secret value…') : t('输入你的回答…', 'Enter your answer…'))
                   : t('或输入其他自定义回答…', 'Or type a custom answer…'),
-              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: scheme.primary, width: 1.1),
+              ),
             ),
           ),
         ],
@@ -363,30 +407,26 @@ class _ApprovalDockState extends State<ApprovalDock> {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final isL3 = req.requiresSlideToApprove;
-    final isL2 = req.riskLevel == WorkRiskLevel.l2;
-
-    final accent = isL3
-        ? scheme.error
-        : isL2
-        ? const Color(0xFFD96B27)
-        : mew.warning;
-
-    final preview = req.command.trim().isNotEmpty ? req.command.trim() : req.diffPreview.trim();
+    final accent = isL3 ? scheme.error : scheme.primary;
+    final parsed = _parseApproval(req);
+    final rationale = req.rationale.trim();
+    final showRationale = rationale.isNotEmpty && rationale != parsed.headline && rationale != parsed.detailText;
+    final localizedReasons = [for (final r in req.riskReasons) _localizeRiskReason(r)]
+        .where((r) => r.isNotEmpty)
+        .toList();
+    final allowSessionAllowed = req.allowedDecisions.contains(WorkApprovalDecision.allowSession);
+    final denyAndSteerAllowed = req.allowedDecisions.contains(WorkApprovalDecision.denyAndSteer);
+    final btnShape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(12));
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: Container(
+      child: _ApprovalCardShell(
         key: ValueKey(isL3 ? 'approval-l3-banner' : 'approval-dock-card'),
-        decoration: BoxDecoration(
-          color: Color.alphaBlend(accent.withValues(alpha: dark ? 0.16 : 0.09), mew.elevatedSurface),
-          borderRadius: MewRadius.rMd,
-          border: Border.all(
-            color: accent.withValues(alpha: dark ? 0.65 : 0.55),
-            width: isL3 ? 1.4 : 1.0,
-          ),
-          boxShadow: MewShadows.floating(context),
-        ),
-        padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+        accent: accent,
+        tintAlphaLight: 0.035,
+        tintAlphaDark: 0.05,
+        borderTintAlpha: isL3 ? (dark ? 0.28 : 0.20) : 0.0,
+        stripeAlpha: isL3 ? (dark ? 0.88 : 0.80) : (dark ? 0.72 : 0.58),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -394,142 +434,225 @@ class _ApprovalDockState extends State<ApprovalDock> {
             Row(
               children: [
                 _RiskBadge(level: req.riskLevel, pulsing: isL3),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    req.title.isNotEmpty
-                        ? req.title
-                        : (isL3 ? t('高危操作待确认', 'Critical action approval') : t('操作审批请求', 'Action approval')),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
+                if (parsed.serverChip != null) ...[
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: _ServerChip(label: parsed.serverChip!),
+                    ),
                   ),
-                ),
-                if (widget.approvals.length > 1)
+                ] else
+                  const Spacer(),
+                if (widget.approvals.length > 1) ...[
+                  const SizedBox(width: 8),
                   MewPillBadge(label: '1/${widget.approvals.length}', color: accent, compact: true),
+                ],
               ],
             ),
-            if (req.rationale.trim().isNotEmpty) ...[
-              const SizedBox(height: 6),
+            const SizedBox(height: 7),
+            Text(
+              parsed.headline,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: scheme.onSurface,
+                height: 1.28,
+                letterSpacing: -0.1,
+              ),
+            ),
+            if (showRationale) ...[
+              const SizedBox(height: 5),
               Text(
-                req.rationale.trim(),
+                rationale,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.38),
               ),
             ],
-            if (preview.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                decoration: BoxDecoration(
-                  color: mew.codeSurface,
-                  borderRadius: MewRadius.rXs,
-                  border: Border.all(color: mew.cardBorder.withValues(alpha: 0.7), width: 0.7),
-                ),
-                child: Text(
-                  preview,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontFamily: 'monospace',
-                    fontFamilyFallback: const ['Menlo', 'Courier'],
-                    fontSize: 12,
-                    height: 1.4,
-                    color: scheme.onSurface,
-                  ),
-                ),
-              ),
+            if (parsed.detailText != null && parsed.detailText!.isNotEmpty) ...[
+              const SizedBox(height: 9),
+              _ApprovalDetailBox(icon: parsed.icon, text: parsed.detailText!, workdir: parsed.workdir),
             ],
             if (req.blastRadius != null) ...[
               const SizedBox(height: 8),
               BlastRadiusPills(blastRadius: req.blastRadius!),
             ],
-            if (req.riskReasons.isNotEmpty) ...[
-              const SizedBox(height: 6),
-              Text(
-                req.riskReasons.join(' · '),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(color: accent, fontWeight: FontWeight.w600),
+            if (localizedReasons.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1.5),
+                    child: Icon(
+                      isL3 ? Icons.warning_amber_rounded : Icons.shield_outlined,
+                      size: 13.5,
+                      color: isL3 ? scheme.error : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      localizedReasons.join(' · '),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: isL3 ? scheme.error : scheme.onSurfaceVariant,
+                        fontWeight: isL3 ? FontWeight.w600 : FontWeight.w500,
+                        height: 1.35,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
-            const SizedBox(height: 10),
+            const SizedBox(height: 11),
             if (isL3)
               Row(
                 children: [
-                  OutlinedButton(
-                    key: const ValueKey('approval-deny'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: scheme.error,
-                      side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
-                      shape: const StadiumBorder(),
-                      visualDensity: VisualDensity.compact,
+                  Expanded(
+                    child: SizedBox(
+                      height: 38,
+                      child: OutlinedButton(
+                        key: const ValueKey('approval-deny'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: scheme.error.withValues(alpha: dark ? 0.92 : 0.86),
+                          backgroundColor: scheme.error.withValues(alpha: dark ? 0.08 : 0.03),
+                          side: BorderSide(color: scheme.error.withValues(alpha: dark ? 0.36 : 0.28), width: 0.85),
+                          shape: btnShape,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
+                        child: Text(t('直接拒绝', 'Deny'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
                     ),
-                    onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
-                    child: Text(t('直接拒绝', 'Deny')),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
-                    child: FilledButton.icon(
-                      key: const ValueKey('approval-l3-open-sheet'),
-                      style: FilledButton.styleFrom(
-                        backgroundColor: scheme.error,
-                        foregroundColor: scheme.onError,
-                        shape: const StadiumBorder(),
+                    flex: 2,
+                    child: SizedBox(
+                      height: 38,
+                      child: FilledButton.icon(
+                        key: const ValueKey('approval-l3-open-sheet'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: scheme.error,
+                          foregroundColor: scheme.onError,
+                          elevation: 0,
+                          shape: btnShape,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: _submitting ? null : () => _openL3Modal(req),
+                        icon: const Icon(Icons.swipe_right_alt_rounded, size: 17),
+                        label: Text(
+                          t('高危滑块核验…', 'Review & Slide to Approve…'),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
-                      onPressed: _submitting ? null : () => _openL3Modal(req),
-                      icon: const Icon(Icons.swipe_right_alt_rounded, size: 18),
-                      label: Text(t('高危滑块核验…', 'Review & Slide to Approve…')),
                     ),
                   ),
                 ],
               )
             else ...[
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.end,
+              // Primary row: Allow Session (soft tonal) + Allow Once (calm flagship filled)
+              Row(
                 children: [
-                  OutlinedButton(
-                    key: const ValueKey('approval-deny'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: scheme.error,
-                      side: BorderSide(color: scheme.error.withValues(alpha: 0.45)),
-                      shape: const StadiumBorder(),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
-                    child: Text(t('拒绝', 'Deny')),
-                  ),
-                  if (req.allowedDecisions.contains(WorkApprovalDecision.denyAndSteer))
-                    OutlinedButton(
-                      key: const ValueKey('approval-deny-steer'),
-                      style: OutlinedButton.styleFrom(
-                        shape: const StadiumBorder(),
-                        visualDensity: VisualDensity.compact,
+                  if (allowSessionAllowed) ...[
+                    Expanded(
+                      child: SizedBox(
+                        height: 38,
+                        child: FilledButton.tonal(
+                          key: const ValueKey('approval-allow-session'),
+                          style: FilledButton.styleFrom(
+                            backgroundColor: scheme.primary.withValues(alpha: dark ? 0.16 : 0.10),
+                            foregroundColor: scheme.primary,
+                            elevation: 0,
+                            side: BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.30 : 0.22), width: 0.85),
+                            shape: btnShape,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.allowSession),
+                          child: Text(t('本会话放行', 'Allow session'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ),
-                      onPressed: _submitting ? null : () => setState(() => _showSteerInput = !_showSteerInput),
-                      child: Text(t('拒绝并纠偏', 'Deny & steer')),
                     ),
-                  if (req.allowedDecisions.contains(WorkApprovalDecision.allowSession))
-                    FilledButton.tonal(
-                      key: const ValueKey('approval-allow-session'),
-                      style: FilledButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
-                      onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.allowSession),
-                      child: Text(t('本会话放行', 'Allow session')),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: SizedBox(
+                      height: 38,
+                      child: FilledButton(
+                        key: const ValueKey('approval-allow-once'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: scheme.primary,
+                          foregroundColor: scheme.onPrimary,
+                          elevation: 0,
+                          shape: btnShape,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.allowOnce),
+                        child: Text(t('允许一次', 'Allow once'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
                     ),
-                  FilledButton(
-                    key: const ValueKey('approval-allow-once'),
-                    style: FilledButton.styleFrom(
-                      backgroundColor: accent,
-                      foregroundColor: Colors.white,
-                      shape: const StadiumBorder(),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                    onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.allowOnce),
-                    child: Text(t('允许一次', 'Allow once')),
                   ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              // Secondary row: Deny (muted error outline) + Deny & Steer (subtle neutral outline)
+              Row(
+                children: [
+                  Expanded(
+                    child: SizedBox(
+                      height: 38,
+                      child: OutlinedButton(
+                        key: const ValueKey('approval-deny'),
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: scheme.error.withValues(alpha: dark ? 0.90 : 0.85),
+                          backgroundColor: scheme.error.withValues(alpha: dark ? 0.08 : 0.03),
+                          side: BorderSide(color: scheme.error.withValues(alpha: dark ? 0.34 : 0.26), width: 0.85),
+                          shape: btnShape,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: _submitting ? null : () => _respond(req, WorkApprovalDecision.deny),
+                        child: Text(t('拒绝', 'Deny'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      ),
+                    ),
+                  ),
+                  if (denyAndSteerAllowed) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: SizedBox(
+                        height: 38,
+                        child: OutlinedButton(
+                          key: const ValueKey('approval-deny-steer'),
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: _showSteerInput ? scheme.primary : scheme.onSurface,
+                            backgroundColor: _showSteerInput
+                                ? scheme.primary.withValues(alpha: dark ? 0.14 : 0.07)
+                                : Colors.transparent,
+                            side: BorderSide(
+                              color: _showSteerInput
+                                  ? scheme.primary.withValues(alpha: dark ? 0.36 : 0.28)
+                                  : mew.cardBorder,
+                              width: 0.9,
+                            ),
+                            shape: btnShape,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          ),
+                          onPressed: _submitting ? null : () => setState(() => _showSteerInput = !_showSteerInput),
+                          child: Text(t('拒绝并纠偏', 'Deny & steer'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
               ),
               if (_showSteerInput) ...[
@@ -541,23 +664,50 @@ class _ApprovalDockState extends State<ApprovalDock> {
                         key: const ValueKey('approval-steer-field'),
                         controller: _steerCtrl,
                         autofocus: false,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: _submitting
+                            ? null
+                            : (_) => _respond(req, WorkApprovalDecision.denyAndSteer, feedback: _steerCtrl.text.trim()),
                         style: theme.textTheme.bodySmall,
                         decoration: InputDecoration(
                           isDense: true,
+                          filled: true,
+                          fillColor: mew.codeSurface,
                           hintText: t('告诉代理应该改用什么方案…', 'Tell the agent what to do instead…'),
-                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-                          border: OutlineInputBorder(borderRadius: MewRadius.rPill),
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+                          ),
+                          enabledBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+                          ),
+                          focusedBorder: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                            borderSide: BorderSide(color: scheme.primary, width: 1.1),
+                          ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 8),
-                    FilledButton(
-                      key: const ValueKey('approval-steer-submit'),
-                      style: FilledButton.styleFrom(shape: const StadiumBorder(), visualDensity: VisualDensity.compact),
-                      onPressed: _submitting
-                          ? null
-                          : () => _respond(req, WorkApprovalDecision.denyAndSteer, feedback: _steerCtrl.text.trim()),
-                      child: Text(t('发送', 'Send')),
+                    SizedBox(
+                      height: 38,
+                      child: FilledButton(
+                        key: const ValueKey('approval-steer-submit'),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: scheme.primary,
+                          foregroundColor: scheme.onPrimary,
+                          elevation: 0,
+                          shape: btnShape,
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: _submitting
+                            ? null
+                            : () => _respond(req, WorkApprovalDecision.denyAndSteer, feedback: _steerCtrl.text.trim()),
+                        child: Text(t('发送', 'Send')),
+                      ),
                     ),
                   ],
                 ),
@@ -627,7 +777,14 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final preview = req.command.trim().isNotEmpty ? req.command.trim() : req.diffPreview.trim();
+    final dark = theme.brightness == Brightness.dark;
+    final parsed = _parseApproval(req);
+    final rationale = req.rationale.trim();
+    final showRationale = rationale.isNotEmpty && rationale != parsed.headline && rationale != parsed.detailText;
+    final localizedReasons = [for (final r in req.riskReasons) _localizeRiskReason(r)]
+        .where((r) => r.isNotEmpty)
+        .toList();
+    final btnShape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(12));
 
     return Padding(
       key: const ValueKey('approval-l3-modal'),
@@ -639,50 +796,59 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
           children: [
             Row(
               children: [
-                _RiskBadge(level: WorkRiskLevel.l3, pulsing: true),
+                const _RiskBadge(level: WorkRiskLevel.l3, pulsing: true),
+                if (parsed.serverChip != null) ...[
+                  const SizedBox(width: 8),
+                  Flexible(child: _ServerChip(label: parsed.serverChip!)),
+                ],
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
                     t('L3 高危操作强制确认', 'L3 Critical Risk Confirmation'),
-                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800, color: scheme.error),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700, color: scheme.error),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
+            const SizedBox(height: 10),
             Text(
-              req.title.isNotEmpty
-                  ? req.title
+              parsed.headline.isNotEmpty
+                  ? parsed.headline
                   : t('此操作可能造成不可逆影响，请仔细核对命令与影响面。', 'This action may be irreversible. Inspect carefully.'),
-              style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+              style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600, color: scheme.onSurface),
             ),
-            if (req.rationale.trim().isNotEmpty) ...[
+            if (showRationale) ...[
               const SizedBox(height: 6),
-              Text(req.rationale.trim(), style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
+              Text(rationale, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
             ],
             if (req.blastRadius != null) ...[
               const SizedBox(height: 12),
               BlastRadiusPills(blastRadius: req.blastRadius!),
             ],
-            if (req.riskReasons.isNotEmpty) ...[
+            if (localizedReasons.isNotEmpty) ...[
               const SizedBox(height: 10),
               Container(
-                padding: const EdgeInsets.all(10),
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
                 decoration: BoxDecoration(
-                  color: scheme.error.withValues(alpha: 0.09),
-                  borderRadius: MewRadius.rSm,
-                  border: Border.all(color: scheme.error.withValues(alpha: 0.35)),
+                  color: scheme.error.withValues(alpha: dark ? 0.12 : 0.06),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: scheme.error.withValues(alpha: dark ? 0.30 : 0.22), width: 0.9),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    for (final reason in req.riskReasons)
+                    for (final reason in localizedReasons)
                       Padding(
                         padding: const EdgeInsets.symmetric(vertical: 2),
                         child: Row(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Icon(Icons.warning_amber_rounded, size: 15, color: scheme.error),
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: Icon(Icons.warning_amber_rounded, size: 14.5, color: scheme.error),
+                            ),
                             const SizedBox(width: 6),
                             Expanded(
                               child: Text(
@@ -690,6 +856,7 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
                                 style: theme.textTheme.bodySmall?.copyWith(
                                   color: scheme.error,
                                   fontWeight: FontWeight.w600,
+                                  height: 1.35,
                                 ),
                               ),
                             ),
@@ -700,28 +867,14 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
                 ),
               ),
             ],
-            if (preview.isNotEmpty) ...[
+            if (parsed.detailText != null && parsed.detailText!.isNotEmpty) ...[
               const SizedBox(height: 12),
-              Container(
-                constraints: const BoxConstraints(maxHeight: 160),
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: mew.codeSurface,
-                  borderRadius: MewRadius.rSm,
-                  border: Border.all(color: mew.cardBorder),
-                ),
-                child: SingleChildScrollView(
-                  child: SelectableText(
-                    preview,
-                    style: TextStyle(
-                      fontFamily: 'monospace',
-                      fontFamilyFallback: const ['Menlo', 'Courier'],
-                      fontSize: 12.5,
-                      height: 1.45,
-                      color: scheme.onSurface,
-                    ),
-                  ),
-                ),
+              _ApprovalDetailBox(
+                icon: parsed.icon,
+                text: parsed.detailText!,
+                workdir: parsed.workdir,
+                maxHeight: 168,
+                selectable: true,
               ),
             ],
             const SizedBox(height: 16),
@@ -738,40 +891,74 @@ class _L3ApprovalModalSheetState extends State<L3ApprovalModalSheet> {
               autofocus: false,
               maxLines: 2,
               minLines: 1,
+              style: theme.textTheme.bodySmall,
               decoration: InputDecoration(
+                isDense: true,
+                filled: true,
+                fillColor: mew.codeSurface,
                 hintText: t('拒绝并附带纠偏建议（可选）…', 'Optional steering guidance if denying…'),
-                border: OutlineInputBorder(borderRadius: MewRadius.rSm),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide(color: mew.cardBorder, width: 0.9),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide(color: scheme.primary, width: 1.1),
+                ),
               ),
             ),
             const SizedBox(height: 10),
             Row(
               children: [
                 Expanded(
-                  child: OutlinedButton(
-                    key: const ValueKey('approval-l3-deny'),
-                    style: OutlinedButton.styleFrom(
-                      foregroundColor: scheme.error,
-                      side: BorderSide(color: scheme.error.withValues(alpha: 0.5)),
-                      shape: const StadiumBorder(),
+                  child: SizedBox(
+                    height: 38,
+                    child: OutlinedButton(
+                      key: const ValueKey('approval-l3-deny'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: scheme.error.withValues(alpha: dark ? 0.92 : 0.86),
+                        backgroundColor: scheme.error.withValues(alpha: dark ? 0.08 : 0.03),
+                        side: BorderSide(color: scheme.error.withValues(alpha: dark ? 0.36 : 0.28), width: 0.85),
+                        shape: btnShape,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _submitting ? null : () => _submit(WorkApprovalDecision.deny),
+                      child: Text(t('拒绝', 'Deny'), maxLines: 1, overflow: TextOverflow.ellipsis),
                     ),
-                    onPressed: _submitting ? null : () => _submit(WorkApprovalDecision.deny),
-                    child: Text(t('拒绝', 'Deny')),
                   ),
                 ),
-                const SizedBox(width: 10),
+                const SizedBox(width: 8),
                 Expanded(
-                  child: FilledButton.tonal(
-                    key: const ValueKey('approval-l3-deny-steer'),
-                    style: FilledButton.styleFrom(shape: const StadiumBorder()),
-                    onPressed: _submitting
-                        ? null
-                        : () => _submit(
-                            WorkApprovalDecision.denyAndSteer,
-                            feedback: _feedbackCtrl.text.trim().isEmpty
-                                ? t('不要执行该高危命令，请采用更安全的替代方案。', 'Do not run this risky command; use a safer alternative.')
-                                : _feedbackCtrl.text.trim(),
-                          ),
-                    child: Text(t('拒绝并纠偏', 'Deny & steer')),
+                  child: SizedBox(
+                    height: 38,
+                    child: OutlinedButton(
+                      key: const ValueKey('approval-l3-deny-steer'),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: scheme.onSurface,
+                        side: BorderSide(color: mew.cardBorder, width: 0.9),
+                        shape: btnShape,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      ),
+                      onPressed: _submitting
+                          ? null
+                          : () => _submit(
+                              WorkApprovalDecision.denyAndSteer,
+                              feedback: _feedbackCtrl.text.trim().isEmpty
+                                  ? t(
+                                      '不要执行该高危命令，请采用更安全的替代方案。',
+                                      'Do not run this risky command; use a safer alternative.',
+                                    )
+                                  : _feedbackCtrl.text.trim(),
+                            ),
+                      child: Text(t('拒绝并纠偏', 'Deny & steer'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    ),
                   ),
                 ),
               ],
@@ -924,6 +1111,7 @@ class ApprovalInlineCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
     final resolved = request.resolved;
     final approved =
         request.decision == WorkApprovalDecision.allowOnce ||
@@ -931,13 +1119,15 @@ class ApprovalInlineCard extends StatelessWidget {
         request.decision == WorkApprovalDecision.allowRule;
     final tint = resolved
         ? (approved ? mew.success : scheme.error)
-        : (request.requiresSlideToApprove ? scheme.error : mew.warning);
+        : (request.requiresSlideToApprove ? scheme.error : scheme.primary);
+    final parsed = _parseApproval(request);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: MewCard(
-        borderRadius: BorderRadius.circular(22),
-        borderColor: tint.withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(16),
+        color: Color.alphaBlend(tint.withValues(alpha: dark ? 0.05 : 0.03), mew.cardSurface),
+        borderColor: Color.alphaBlend(tint.withValues(alpha: dark ? 0.24 : 0.18), mew.cardBorder),
         onTap: !resolved && request.requiresSlideToApprove ? onOpenL3 : null,
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
         child: Column(
@@ -948,29 +1138,46 @@ class ApprovalInlineCard extends StatelessWidget {
                 _RiskBadge(level: request.riskLevel, pulsing: !resolved && request.requiresSlideToApprove),
                 const SizedBox(width: 8),
                 Expanded(
-                  child: Text(
-                    request.title.isNotEmpty ? request.title : request.command,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                  child: Row(
+                    children: [
+                      Flexible(
+                        flex: 2,
+                        child: Text(
+                          parsed.headline,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: scheme.onSurface,
+                          ),
+                        ),
+                      ),
+                      if (parsed.serverChip != null) ...[
+                        const SizedBox(width: 6),
+                        Flexible(child: _ServerChip(label: parsed.serverChip!)),
+                      ],
+                    ],
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
                 MewPillBadge(
                   label: resolved ? (approved ? t('已允许', 'Allowed') : t('已拒绝', 'Denied')) : t('待审批', 'Pending'),
                   color: tint,
+                  dot: true,
                   compact: true,
                 ),
               ],
             ),
             if (request.blastRadius != null) ...[
-              const SizedBox(height: 6),
+              const SizedBox(height: 8),
               BlastRadiusPills(blastRadius: request.blastRadius!),
             ],
             if (request.resolvedNote != null && request.resolvedNote!.trim().isNotEmpty) ...[
               const SizedBox(height: 6),
               Text(
                 request.resolvedNote!.trim(),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
               ),
             ],
@@ -1024,12 +1231,15 @@ class _RiskBadgeState extends State<_RiskBadge> with SingleTickerProviderStateMi
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final isL3 = widget.level == WorkRiskLevel.l3;
     final color = switch (widget.level) {
       WorkRiskLevel.l0 => mew.success,
-      WorkRiskLevel.l1 => mew.warning,
-      WorkRiskLevel.l2 => const Color(0xFFD96B27),
+      WorkRiskLevel.l1 => scheme.primary,
+      WorkRiskLevel.l2 => Color.lerp(scheme.primary, mew.warning, 0.35)!,
       WorkRiskLevel.l3 => scheme.error,
     };
 
@@ -1038,22 +1248,425 @@ class _RiskBadgeState extends State<_RiskBadge> with SingleTickerProviderStateMi
       decoration: BoxDecoration(
         color: color.withValues(alpha: alpha),
         borderRadius: MewRadius.rPill,
-        border: Border.all(color: color.withValues(alpha: 0.75), width: 0.9),
+        border: Border.all(color: color.withValues(alpha: isL3 ? 0.45 : (dark ? 0.34 : 0.24)), width: 0.8),
       ),
       child: Text(
         widget.level.wire,
-        style: Theme.of(context).textTheme.labelSmall?.copyWith(
-          color: widget.level == WorkRiskLevel.l3 ? Colors.white : color,
-          fontWeight: FontWeight.w800,
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: isL3 ? scheme.onError : (dark ? Color.lerp(color, Colors.white, 0.24)! : color),
+          fontWeight: FontWeight.w700,
           fontSize: 10.5,
+          letterSpacing: 0.2,
           height: 1.0,
         ),
       ),
     );
 
     if (_pulse == null || !widget.pulsing || MewMotion.reduceMotion(context)) {
-      return badge(widget.level == WorkRiskLevel.l3 ? 0.92 : 0.14);
+      return badge(isL3 ? 0.90 : (dark ? 0.16 : 0.10));
     }
-    return AnimatedBuilder(animation: _pulse!, builder: (_, _) => badge(0.68 + 0.30 * _pulse!.value));
+    return AnimatedBuilder(animation: _pulse!, builder: (_, _) => badge(0.74 + 0.22 * _pulse!.value));
   }
+}
+
+/// Calm elevated card shell with crisp uniform hairline border, soft shadow,
+/// subtle semantic tint, and an internal edge-clipped left accent stripe.
+class _ApprovalCardShell extends StatelessWidget {
+  const _ApprovalCardShell({
+    super.key,
+    required this.accent,
+    required this.child,
+    this.tintAlphaLight = 0.035,
+    this.tintAlphaDark = 0.05,
+    this.borderTintAlpha = 0.0,
+    this.stripeAlpha = 0.72,
+  });
+
+  final Color accent;
+  final Widget child;
+  final double tintAlphaLight;
+  final double tintAlphaDark;
+  final double borderTintAlpha;
+  final double stripeAlpha;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    const radius = BorderRadius.all(Radius.circular(20));
+    final borderColor = borderTintAlpha > 0
+        ? Color.alphaBlend(accent.withValues(alpha: borderTintAlpha), mew.cardBorder)
+        : mew.cardBorder;
+
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: Color.alphaBlend(accent.withValues(alpha: dark ? tintAlphaDark : tintAlphaLight), mew.elevatedSurface),
+        borderRadius: radius,
+        boxShadow: [
+          BoxShadow(
+            color: Color(dark ? 0x33000000 : 0x14000000),
+            blurRadius: dark ? 22 : 20,
+            offset: const Offset(0, 6),
+          ),
+        ],
+      ),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: radius,
+        border: Border.all(color: borderColor, width: 0.9),
+      ),
+      child: Stack(
+        children: [
+          Positioned(
+            left: 0,
+            top: 0,
+            bottom: 0,
+            child: Container(width: 3.5, color: accent.withValues(alpha: stripeAlpha)),
+          ),
+          Padding(padding: const EdgeInsets.fromLTRB(17.5, 13, 14, 13), child: child),
+        ],
+      ),
+    );
+  }
+}
+
+class _ServerChip extends StatelessWidget {
+  const _ServerChip({required this.label});
+
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6.5, vertical: 2.5),
+      decoration: BoxDecoration(
+        color: mew.codeSurface,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: mew.subtleBorder, width: 0.8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.extension_outlined, size: 11, color: scheme.onSurfaceVariant),
+          const SizedBox(width: 4),
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontFamily: 'monospace',
+                fontFamilyFallback: const ['Menlo', 'Courier'],
+                fontSize: 10.2,
+                fontWeight: FontWeight.w600,
+                color: scheme.onSurfaceVariant,
+                height: 1.05,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ApprovalDetailBox extends StatelessWidget {
+  const _ApprovalDetailBox({
+    required this.icon,
+    required this.text,
+    this.workdir,
+    this.maxHeight,
+    this.selectable = false,
+  });
+
+  final IconData icon;
+  final String text;
+  final String? workdir;
+  final double? maxHeight;
+  final bool selectable;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    const monoFallback = ['Menlo', 'Courier'];
+
+    final textStyle = TextStyle(
+      fontFamily: 'monospace',
+      fontFamilyFallback: monoFallback,
+      fontSize: selectable ? 12.2 : 11.8,
+      height: 1.45,
+      color: scheme.onSurface,
+    );
+
+    final bodyText = selectable
+        ? SelectableText(text, style: textStyle)
+        : Text(text, maxLines: 3, overflow: TextOverflow.ellipsis, style: textStyle);
+
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Icon(icon, size: 14, color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(width: 8),
+            Expanded(child: bodyText),
+          ],
+        ),
+        if (workdir != null && workdir!.trim().isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Container(height: 0.7, color: mew.subtleBorder),
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              Icon(Icons.folder_outlined, size: 12.5, color: scheme.onSurfaceVariant),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  workdir!.trim(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: monoFallback,
+                    fontSize: 10.8,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+
+    return Container(
+      constraints: maxHeight == null ? null : BoxConstraints(maxHeight: maxHeight!),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+      decoration: BoxDecoration(
+        color: mew.codeSurface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: mew.subtleBorder, width: 0.9),
+      ),
+      child: maxHeight == null ? content : SingleChildScrollView(child: content),
+    );
+  }
+}
+
+class _ParsedApproval {
+  const _ParsedApproval({required this.headline, required this.icon, this.serverChip, this.detailText, this.workdir});
+
+  final String headline;
+  final IconData icon;
+  final String? serverChip;
+  final String? detailText;
+  final String? workdir;
+}
+
+final _mcpRunToolRe = RegExp(
+  r'^(?:([\w.-]+)\s*:\s*)?Allow\s+(?:the\s+)?([\w.-]+)\s+MCP\s+server\s+to\s+(?:run|call|execute|invoke|use)\s+(?:the\s+)?tool\s+["\x27`\u201c]([^"\x27`\u201d]+)["\x27`\u201d]\s*\??$',
+  caseSensitive: false,
+);
+
+final _mcpGenericAllowRe = RegExp(
+  r'^(?:([\w.-]+)\s*:\s*)?Allow\s+(?:the\s+)?([\w.-]+)(?:\s+MCP\s+server)?\s+to\s+(?:run|call|execute|invoke|use)\s+(?:the\s+tool\s+)?["\x27`\u201c]?([\w./:-]+)["\x27`\u201d]?\s*\??$',
+  caseSensitive: false,
+);
+
+final _serverPrefixedRe = RegExp(r'^([\w.-]+)\s*:\s*(.+)$', dotAll: true);
+
+final _shellLikePrefixRe = RegExp(
+  r'^(?:sudo|git|go|node|npm|npx|pnpm|yarn|python3?|pip3?|uv|cargo|rustc|flutter|dart|docker|curl|wget|rm|mv|cp|chmod|chown|ls|cat|rg|grep|find|sed|awk|sh|bash|zsh|make|cmake|ssh|scp|rsync|apt|apt-get|brew|mkdir|touch|echo|tar|unzip|pkill|kill|systemctl|journalctl|/|~|\./)',
+);
+
+String? _extractWorkdirFromArgs(Map<String, dynamic>? args) {
+  if (args == null || args.isEmpty) return null;
+  for (final key in const ['cwd', 'workdir', 'working_directory', 'workingDirectory']) {
+    final val = args[key];
+    if (val is String && val.trim().isNotEmpty) return val.trim();
+  }
+  return null;
+}
+
+_ParsedApproval _parseApproval(WorkApprovalRequest req) {
+  final rawTitle = req.title.trim();
+  final rawCommand = req.command.trim();
+  final rawDiff = req.diffPreview.trim();
+  final isL3 = req.requiresSlideToApprove;
+  final kind = req.kind.trim().toLowerCase();
+  var workdir = _extractWorkdirFromArgs(req.mcpArgs);
+
+  // 1) Parse explicit MCP "Allow the <server> MCP server to run tool \"<tool>\"?" strings.
+  final mcpSource = rawTitle.isNotEmpty ? rawTitle : rawCommand;
+  final mcpMatch = _mcpRunToolRe.firstMatch(mcpSource);
+  if (mcpMatch != null) {
+    final server = (mcpMatch.group(2) ?? mcpMatch.group(1) ?? '').trim();
+    final tool = (mcpMatch.group(3) ?? '').trim();
+    return _ParsedApproval(
+      headline: t('授权调用工具 · $tool', 'Run tool · $tool'),
+      serverChip: server.isEmpty ? null : server,
+      icon: Icons.extension_outlined,
+      detailText: rawCommand.isNotEmpty ? rawCommand : mcpSource,
+      workdir: workdir,
+    );
+  }
+
+  final isMcp =
+      kind == 'mcp_tool' ||
+      kind.contains('mcp') ||
+      RegExp(r'\bMCP\s+server\b', caseSensitive: false).hasMatch(mcpSource);
+
+  if (isMcp) {
+    final genericMatch = _mcpGenericAllowRe.firstMatch(mcpSource);
+    if (genericMatch != null) {
+      final server = (genericMatch.group(2) ?? genericMatch.group(1) ?? '').trim();
+      final tool = (genericMatch.group(3) ?? '').trim();
+      return _ParsedApproval(
+        headline: t('授权调用工具 · $tool', 'Run tool · $tool'),
+        serverChip: server.isEmpty ? null : server,
+        icon: Icons.extension_outlined,
+        detailText: rawCommand.isNotEmpty ? rawCommand : mcpSource,
+        workdir: workdir,
+      );
+    }
+
+    final prefixMatch = _serverPrefixedRe.firstMatch(mcpSource);
+    if (prefixMatch != null) {
+      final server = prefixMatch.group(1)!.trim();
+      final msg = prefixMatch.group(2)!.trim();
+      final detail = rawCommand.isNotEmpty ? rawCommand : mcpSource;
+      final headline = msg.length <= 44 && !msg.contains('\n') && !msg.toLowerCase().startsWith('allow ')
+          ? msg
+          : t('授权调用工具 · $server', 'MCP tool · $server');
+      return _ParsedApproval(
+        headline: headline,
+        serverChip: server,
+        icon: Icons.extension_outlined,
+        detailText: detail,
+        workdir: workdir,
+      );
+    }
+
+    return _ParsedApproval(
+      headline: rawTitle.isEmpty || rawTitle.toLowerCase() == 'mcp server request'
+          ? t('授权调用 MCP 工具', 'MCP tool request')
+          : rawTitle,
+      icon: Icons.extension_outlined,
+      detailText: rawCommand.isNotEmpty ? rawCommand : (rawDiff.isNotEmpty ? rawDiff : null),
+      workdir: workdir,
+    );
+  }
+
+  // 2) File patch / edit requests.
+  if (kind == 'file_change' || kind.contains('file') || kind.contains('patch')) {
+    final detail = rawDiff.isNotEmpty ? rawDiff : (rawCommand.isNotEmpty ? rawCommand : null);
+    final looksLikeRawPatch =
+        rawTitle.isEmpty ||
+        rawTitle == rawCommand ||
+        rawTitle.startsWith('diff --git') ||
+        rawTitle.startsWith('*** Begin Patch') ||
+        rawTitle.contains('\n');
+    final headline = looksLikeRawPatch ? t('授权修改文件', 'File change approval') : rawTitle;
+    return _ParsedApproval(headline: headline, icon: Icons.description_outlined, detailText: detail, workdir: workdir);
+  }
+
+  // 3) Permission escalation requests (extract cwd=... cleanly into workdir row).
+  if (kind == 'permission_escalation' || kind.contains('permission')) {
+    final source = rawTitle.isNotEmpty ? rawTitle : rawCommand;
+    final parts = source.split('|').map((s) => s.trim()).where((s) => s.isNotEmpty).toList();
+    final kept = <String>[];
+    for (final part in parts) {
+      if (part.toLowerCase().startsWith('cwd=')) {
+        final extracted = part.substring(4).trim();
+        if (extracted.isNotEmpty) workdir = extracted;
+      } else {
+        kept.add(part);
+      }
+    }
+    final detail = kept.isNotEmpty ? kept.join(' · ') : (rawCommand.isNotEmpty ? rawCommand : null);
+    final headline =
+        kept.length == 1 && kept.first.toLowerCase() != 'permission escalation request' && kept.first.length <= 42
+        ? kept.first
+        : t('授权提升权限', 'Permission request');
+    return _ParsedApproval(
+      headline: headline,
+      icon: Icons.admin_panel_settings_outlined,
+      detailText: detail,
+      workdir: workdir,
+    );
+  }
+
+  // 4) Shell commands / fallback.
+  final detail = rawCommand.isNotEmpty ? rawCommand : (rawDiff.isNotEmpty ? rawDiff : null);
+  final looksLikeRawCommand =
+      rawTitle.isEmpty ||
+      (rawCommand.isNotEmpty && rawTitle == rawCommand) ||
+      rawTitle.contains('\n') ||
+      rawTitle.contains(' && ') ||
+      rawTitle.contains(' | ') ||
+      _shellLikePrefixRe.hasMatch(rawTitle);
+  final headline = looksLikeRawCommand
+      ? (isL3 ? t('高危命令待确认', 'Critical command approval') : t('授权执行命令', 'Run command'))
+      : rawTitle;
+  return _ParsedApproval(headline: headline, icon: Icons.terminal_rounded, detailText: detail, workdir: workdir);
+}
+
+String _localizeRiskReason(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return trimmed;
+  final lower = trimmed.toLowerCase();
+  return switch (lower) {
+    'external tool or permission request' => t('外部工具调用授权请求', 'External tool or permission request'),
+    'network access' => t('网络访问请求', 'Network access'),
+    'outbound network request' => t('外网访问请求', 'Outbound network request'),
+    'filesystem write' => t('文件写入操作', 'Filesystem write'),
+    'workspace file edit' => t('工作区文件修改', 'Workspace file edit'),
+    'workspace modification or local build/test' => t('工作区修改或本地构建/测试', 'Workspace modification or local build/test'),
+    'read-only workspace inspection' => t('只读工作区检查', 'Read-only workspace inspection'),
+    'agent requested user input' => t('代理请求你的输入', 'Agent requested user input'),
+    'shell command' => t('终端命令执行', 'Shell command'),
+    'destructive' => t('高危破坏性操作', 'Destructive operation'),
+    'destructive recursive delete escaping workspace' => t(
+      '越出工作区的高危递归删除',
+      'Destructive recursive delete escaping workspace',
+    ),
+    'destructive path operation targets location outside workspace' => t(
+      '针对工作区外部路径的破坏性操作',
+      'Destructive path operation outside workspace',
+    ),
+    'destructive host system command' => t('高危系统级破坏命令', 'Destructive host system command'),
+    'privilege escalation command' => t('提权命令执行', 'Privilege escalation command'),
+    'force push to remote git repository' => t('向远程仓库强制推送', 'Force push to remote repository'),
+    'reverse shell pattern detected' => t('检测到反向 Shell 特征', 'Reverse shell pattern detected'),
+    'piping remote script directly into shell' => t('将远程脚本直接管道传入 Shell 执行', 'Piping remote script into shell'),
+    'piping decoded payload into shell' => t('将解码载荷管道传入 Shell 执行', 'Piping decoded payload into shell'),
+    'access to sensitive credential or system path' => t(
+      '访问敏感凭据或系统路径',
+      'Access to sensitive credential or system path',
+    ),
+    'privileged container execution' => t('特权容器执行', 'Privileged container execution'),
+    'unsafe global filesystem permission change' => t('不安全的全局文件权限修改', 'Unsafe global permission change'),
+    'external package manager network operation' => t('外部包管理器联网操作', 'External package manager operation'),
+    'python package installation' => t('Python 依赖包安装', 'Python package installation'),
+    'go module network download' => t('Go 模块联网下载', 'Go module download'),
+    'rust crate download' => t('Rust 依赖包下载', 'Rust crate download'),
+    'dart/flutter package download' => t('Dart/Flutter 依赖包下载', 'Dart/Flutter package download'),
+    'system package manager operation' => t('系统包管理器操作', 'System package manager operation'),
+    'remote git network operation' => t('远程 Git 网络操作', 'Remote git network operation'),
+    'remote host transfer or shell' => t('远程主机传输或登录', 'Remote host transfer or shell'),
+    'container runtime operation' => t('容器运行时操作', 'Container runtime operation'),
+    'empty command' => t('空命令', 'Empty command'),
+    _ => trimmed,
+  };
 }

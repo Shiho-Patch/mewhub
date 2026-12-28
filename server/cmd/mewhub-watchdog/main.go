@@ -78,6 +78,7 @@ type supervisor struct {
 	restartDelay        time.Duration
 	fastRestartDelay    time.Duration
 	symlinkPollInterval time.Duration
+	symlinkSwitchGrace  time.Duration
 
 	mu               sync.Mutex
 	cmd              *exec.Cmd
@@ -109,6 +110,7 @@ func newSupervisor(homeDir, readyzOverride string, probeTimeout, confirmHold tim
 		restartDelay:        2 * time.Second,
 		fastRestartDelay:    200 * time.Millisecond,
 		symlinkPollInterval: 2 * time.Second,
+		symlinkSwitchGrace:  1200 * time.Millisecond,
 		mode:                "starting",
 		startedAt:           time.Now(),
 		restartCh:           make(chan struct{}, 1),
@@ -539,9 +541,36 @@ func (s *supervisor) run(ctx context.Context) {
 				if curTarget, switched := symlinkSwitched(); switched {
 					confirmTimer.Stop()
 					symlinkTicker.Stop()
-					log.Printf("watchdog: detected current symlink switch (%s -> %s), restarting mewhubd", launchedTarget, curTarget)
-					s.stopChild()
-					<-exitCh
+					grace := s.symlinkSwitchGrace
+					if grace <= 0 {
+						grace = 1200 * time.Millisecond
+					}
+					log.Printf("watchdog: detected current symlink switch (%s -> %s), waiting up to %v for graceful exit", launchedTarget, curTarget, grace)
+					graceTimer := time.NewTimer(grace)
+					exitedEarly := false
+					select {
+					case err := <-exitCh:
+						if !graceTimer.Stop() {
+							select {
+							case <-graceTimer.C:
+							default:
+							}
+						}
+						exitedEarly = true
+						log.Printf("watchdog: mewhubd exited gracefully after symlink switch (%v)", err)
+					case <-ctx.Done():
+						graceTimer.Stop()
+						s.stopChild()
+						<-exitCh
+						s.clearChildAndTakeManualRestart()
+						return
+					case <-graceTimer.C:
+						log.Printf("watchdog: grace window elapsed after symlink switch, stopping mewhubd")
+					}
+					if !exitedEarly {
+						s.stopChild()
+						<-exitCh
+					}
 					s.clearChildAndTakeManualRestart()
 					s.mu.Lock()
 					s.consecutiveCrash = 0

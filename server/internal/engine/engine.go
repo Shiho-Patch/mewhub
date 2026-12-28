@@ -498,20 +498,18 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	return env
 }
 
-func standardToolchainPathDirs() []string {
+func standardToolchainPathCandidates(home string) []string {
 	candidates := []string{
 		"/usr/local/go/bin",
+		"/usr/local/node/bin",
 		"/opt/homebrew/bin",
-	}
-	home := strings.TrimSpace(os.Getenv("HOME"))
-	if home == "" {
-		if h, err := os.UserHomeDir(); err == nil {
-			home = h
-		}
 	}
 	if home != "" {
 		candidates = []string{
 			"/usr/local/go/bin",
+			"/usr/local/node/bin",
+			filepath.Join(home, ".local", "opt", "go", "bin"),
+			filepath.Join(home, ".local", "opt", "node", "bin"),
 			filepath.Join(home, "go", "bin"),
 			filepath.Join(home, ".local", "bin"),
 			filepath.Join(home, ".cargo", "bin"),
@@ -521,8 +519,18 @@ func standardToolchainPathDirs() []string {
 			candidates = append(candidates, nvmBin)
 		}
 	}
+	return candidates
+}
+
+func standardToolchainPathDirs() []string {
+	home := strings.TrimSpace(os.Getenv("HOME"))
+	if home == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			home = h
+		}
+	}
 	var out []string
-	for _, dir := range candidates {
+	for _, dir := range standardToolchainPathCandidates(home) {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			out = append(out, dir)
 		}

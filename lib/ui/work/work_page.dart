@@ -2017,7 +2017,11 @@ class _WorkPageState extends State<WorkPage> {
     final showVersionBanner =
         !showLiveUpdate && assessment.hasMismatch && !work.isVersionNoticeDismissed(activeNode.id, noticeKey);
     final effectiveWid = isNoProject ? '.' : workspacePath;
-    final blocks = _groupTimelineEntries(entries, controller?.agents ?? const <WorkAgentInfo>[]);
+    final blocks = _groupTimelineEntries(
+      entries,
+      controller?.agents ?? const <WorkAgentInfo>[],
+      currentSessionId: controller?.session.id,
+    );
     final missionAgentLabel = [
       if (activeNode.name.trim().isNotEmpty) activeNode.name.trim(),
       if (engineLabel.trim().isNotEmpty) engineLabel.trim(),
@@ -2283,6 +2287,47 @@ class _WorkPageState extends State<WorkPage> {
             hideHeader: true,
             onToggleExpanded: () => _toggleExpandedBlock(block.id),
             onOpenAgent: (agent) => _openSubagentChat(work, controller, agent),
+          ),
+        );
+      case _ActivityGroupTimelineBlock(:final groupId, :final entries):
+        if (!isExpanded) {
+          return SliverToBoxAdapter(
+            child: _wrapReadableSliverChild(
+              WorkActivityGroupCard(
+                entries: entries,
+                groupId: groupId,
+                expanded: false,
+                onToggleExpanded: () => _toggleExpandedBlock(block.id),
+                onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
+              ),
+            ),
+          );
+        }
+        final anyRunning = entries.any(workActivityEntryIsRunning);
+        final anyError = entries.any(workActivityEntryIsError);
+        return buildSticky(
+          summary: workActivityGroupSummary(entries),
+          icon: Icons.handyman_outlined,
+          isRunning: anyRunning,
+          isError: anyError,
+          accentColor: anyError ? scheme.error : (anyRunning ? scheme.primary : scheme.onSurfaceVariant),
+          surfaceColor: anyError
+              ? scheme.error.withValues(alpha: dark ? 0.12 : 0.065)
+              : (anyRunning
+                    ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
+                    : mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.88)),
+          borderColor: anyError
+              ? scheme.error.withValues(alpha: 0.36)
+              : (anyRunning
+                    ? scheme.primary.withValues(alpha: dark ? 0.34 : 0.24)
+                    : mew.cardBorder.withValues(alpha: dark ? 0.82 : 0.90)),
+          expandedBody: WorkActivityGroupCard(
+            entries: entries,
+            groupId: groupId,
+            expanded: true,
+            hideHeader: true,
+            onToggleExpanded: () => _toggleExpandedBlock(block.id),
+            onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
           ),
         );
       case _EntryTimelineBlock(:final entry):
@@ -3486,9 +3531,29 @@ final class _AgentGroupTimelineBlock extends _TimelineBlock {
   final List<WorkAgentInfo> agents;
 }
 
-List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List<WorkAgentInfo> liveAgents) {
+final class _ActivityGroupTimelineBlock extends _TimelineBlock {
+  const _ActivityGroupTimelineBlock({required this.groupId, required this.entries}) : super('activity:$groupId');
+  final String groupId;
+  final List<WorkTimelineEntry> entries;
+}
+
+bool _isGroupableActivityEntry(WorkTimelineEntry entry) => switch (entry) {
+  ToolCallEntry() => true,
+  ExplorationGroupEntry() => true,
+  ReasoningEntry() => entry.text.trim().isNotEmpty || !entry.completed,
+  _ => false,
+};
+
+List<_TimelineBlock> _groupTimelineEntries(
+  List<WorkTimelineEntry> entries,
+  List<WorkAgentInfo> liveAgents, {
+  String? currentSessionId,
+}) {
   if (entries.isEmpty) return const [];
-  final liveById = <String, WorkAgentInfo>{for (final a in liveAgents) a.agentId: a};
+  final liveById = <String, WorkAgentInfo>{
+    for (final a in liveAgents)
+      if (isDisplayableSubagent(a, currentSessionId: currentSessionId)) a.agentId: a,
+  };
 
   final segments = <List<WorkTimelineEntry>>[];
   var current = <WorkTimelineEntry>[];
@@ -3519,7 +3584,7 @@ List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List
     for (var i = 0; i < segment.length; i++) {
       final entry = segment[i];
       if (entry is! AgentActivityEntry) continue;
-      if (isPrimarySessionAgent(entry.agent)) continue;
+      if (!isDisplayableSubagent(entry.agent, currentSessionId: currentSessionId)) continue;
       if (firstAgentPos < 0) {
         firstAgentPos = i;
         firstAgentEntry = entry;
@@ -3527,7 +3592,7 @@ List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List
       collected.add(entry.agent);
       if (isLastSegment) {
         final live = liveById[entry.agent.agentId];
-        if (live != null && !isPrimarySessionAgent(live)) {
+        if (live != null && isDisplayableSubagent(live, currentSessionId: currentSessionId)) {
           final liveTurn = live.turnId.trim();
           if (liveTurn.isEmpty || segmentTurnIds.isEmpty || segmentTurnIds.contains(liveTurn)) {
             collected.add(live);
@@ -3536,17 +3601,49 @@ List<_TimelineBlock> _groupTimelineEntries(List<WorkTimelineEntry> entries, List
       }
     }
 
-    final sortedAgents = collected.isEmpty ? const <WorkAgentInfo>[] : sortWorkAgentsForDisplay(collected);
+    final sortedAgents = collected.isEmpty
+        ? const <WorkAgentInfo>[]
+        : sortWorkAgentsForDisplay(collected, currentSessionId: currentSessionId);
+
+    var activityStartIdx = -1;
+    final activityRun = <WorkTimelineEntry>[];
+    void flushActivityRun() {
+      if (activityRun.isEmpty) return;
+      if (activityRun.length >= 2) {
+        blocks.add(
+          _ActivityGroupTimelineBlock(
+            groupId: 'seg-$segIndex-act-$activityStartIdx',
+            entries: List<WorkTimelineEntry>.unmodifiable(activityRun),
+          ),
+        );
+      } else {
+        blocks.add(_EntryTimelineBlock(activityRun.first));
+      }
+      activityRun.clear();
+      activityStartIdx = -1;
+    }
+
     for (var i = 0; i < segment.length; i++) {
       final entry = segment[i];
       if (entry is AgentActivityEntry) {
         if (i == firstAgentPos && firstAgentEntry != null && sortedAgents.isNotEmpty) {
+          flushActivityRun();
           blocks.add(_AgentGroupTimelineBlock(groupId: 'seg-$segIndex-${firstAgentEntry.id}', agents: sortedAgents));
         }
         continue;
       }
+      if (entry is ReasoningEntry && entry.text.trim().isEmpty && entry.completed) {
+        continue;
+      }
+      if (_isGroupableActivityEntry(entry)) {
+        if (activityRun.isEmpty) activityStartIdx = i;
+        activityRun.add(entry);
+        continue;
+      }
+      flushActivityRun();
       blocks.add(_EntryTimelineBlock(entry));
     }
+    flushActivityRun();
   }
   return blocks;
 }

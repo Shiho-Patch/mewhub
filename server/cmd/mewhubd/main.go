@@ -32,7 +32,7 @@ import (
 )
 
 var (
-	version            = "2.3.1"
+	version            = "2.3.2"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
@@ -330,6 +330,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		PackVersion:  version,
 		CodexVersion: codexVersion,
 	})
+	apiSrv.AnnounceStartupPackState(serveCtx)
 	updMgr.StartAutoUpdater(serveCtx, apiSrv.HasActiveTurns)
 	defer updMgr.Close()
 

@@ -13,6 +13,8 @@ import '../widgets/markdown_view.dart';
 import '../widgets/motion.dart';
 import 'approval_dock.dart';
 
+export '../../work/work_session_controller.dart' show isDisplayableSubagent;
+
 /// Shared role label, icon, and semantic accent color for sub-agent views.
 (String, IconData, Color) workAgentRoleMeta(String role, ColorScheme scheme, MewThemeColors mew) =>
     switch (role.trim().toLowerCase()) {
@@ -84,11 +86,14 @@ bool isPrimarySessionAgent(WorkAgentInfo agent) {
   return id == 'agent_main' || id == 'primary' || id == 'main';
 }
 
-/// Deduplicates and sorts sub-agents for display: active/running first (sorted by
-/// `updatedAtMs` desc then `startedAtMs` desc), followed by ended agents sorted
-/// by completion timestamp desc (later completions higher).
-List<WorkAgentInfo> sortWorkAgentsForDisplay(List<WorkAgentInfo> agents) {
-  final deduped = [...dedupeWorkAgents(agents)];
+/// Filters to displayable real sub-agents for [currentSessionId], deduplicates,
+/// and sorts for display: active/running first (sorted by `updatedAtMs` desc
+/// then `startedAtMs` desc), followed by ended agents sorted by completion
+/// timestamp desc (later completions higher).
+List<WorkAgentInfo> sortWorkAgentsForDisplay(List<WorkAgentInfo> agents, {String? currentSessionId}) {
+  final filtered = agents.where((a) => isDisplayableSubagent(a, currentSessionId: currentSessionId)).toList();
+  if (filtered.isEmpty) return const [];
+  final deduped = [...dedupeWorkAgents(filtered)];
   deduped.sort((a, b) {
     if (a.isActive != b.isActive) {
       return a.isActive ? -1 : 1;
@@ -181,6 +186,96 @@ String workAgentGroupSummary(List<WorkAgentInfo> agents) {
   return hasAbnormal
       ? t('多智能体协作 · ${deduped.length} 个子智能体已结束', 'Agents · ${deduped.length} finished')
       : t('多智能体协作 · ${deduped.length} 个子智能体已完成', 'Agents · ${deduped.length} completed');
+}
+
+bool _isVisibleActivityEntry(WorkTimelineEntry entry) => switch (entry) {
+  ToolCallEntry() => true,
+  ExplorationGroupEntry() => true,
+  ReasoningEntry() => entry.text.trim().isNotEmpty || !entry.completed,
+  _ => false,
+};
+
+/// Returns true when an execution timeline [entry] is still actively running.
+bool workActivityEntryIsRunning(WorkTimelineEntry entry) => switch (entry) {
+  ToolCallEntry(:final call) => call.isRunning,
+  ExplorationGroupEntry(:final group) => group.isRunning,
+  ReasoningEntry(:final completed) => !completed,
+  _ => false,
+};
+
+/// Returns true when an execution timeline [entry] ended in an error state.
+bool workActivityEntryIsError(WorkTimelineEntry entry) => switch (entry) {
+  ToolCallEntry(:final call) => call.isError,
+  ExplorationGroupEntry(:final group) => group.calls.any((c) => c.isError),
+  _ => false,
+};
+
+/// Concise single-line summary for a collapsed group of consecutive remote
+/// tool, MCP, shell command, exploration, and reasoning entries.
+String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
+  final visible = entries.where(_isVisibleActivityEntry).toList();
+  if (visible.isEmpty) return t('远端执行', 'Execution');
+
+  var toolCount = 0;
+  var commandCount = 0;
+  var exploreCount = 0;
+  var reasoningCount = 0;
+  var doneCount = 0;
+  String activeLabel = '';
+
+  for (final entry in visible) {
+    final running = workActivityEntryIsRunning(entry);
+    if (!running) doneCount++;
+    switch (entry) {
+      case ToolCallEntry(:final call):
+        final kindLower = call.kind.trim().toLowerCase();
+        if (kindLower == 'shell') {
+          commandCount++;
+          if (running) {
+            final cmd = call.argsPreview.replaceAll(RegExp(r'\s+'), ' ').trim();
+            activeLabel = cmd.isNotEmpty
+                ? cmd
+                : (call.title.trim().isNotEmpty ? call.title.trim() : t('运行命令', 'Command'));
+          }
+        } else {
+          toolCount++;
+          if (running) {
+            activeLabel = call.title.trim().isNotEmpty ? call.title.trim() : _defaultToolLabel(kindLower);
+          }
+        }
+      case ExplorationGroupEntry():
+        exploreCount++;
+        if (running) activeLabel = t('探查仓库', 'Exploring');
+      case ReasoningEntry():
+        reasoningCount++;
+        if (running) activeLabel = t('深度思考', 'Thinking');
+      default:
+        break;
+    }
+  }
+
+  final total = visible.length;
+  if (doneCount < total) {
+    if (activeLabel.isNotEmpty) {
+      return t('正在调用 · $activeLabel ($doneCount/$total)', 'Running · $activeLabel ($doneCount/$total)');
+    }
+    return t('正在执行 · $total 项步骤', 'Running · $total steps');
+  }
+
+  if (toolCount > 0 && commandCount == 0 && exploreCount == 0 && reasoningCount == 0) {
+    return t('工具调用 · $toolCount 项', 'Tool calls · $toolCount');
+  }
+  if (commandCount > 0 && toolCount == 0 && exploreCount == 0 && reasoningCount == 0) {
+    return t('命令执行 · $commandCount 项', 'Commands · $commandCount');
+  }
+
+  final parts = <String>[
+    if (toolCount > 0) t('$toolCount 工具', '$toolCount tool${toolCount == 1 ? '' : 's'}'),
+    if (commandCount > 0) t('$commandCount 命令', '$commandCount cmd${commandCount == 1 ? '' : 's'}'),
+    if (exploreCount > 0) t('$exploreCount 探查', '$exploreCount explore'),
+    if (reasoningCount > 0) t('$reasoningCount 思考', '$reasoningCount thought${reasoningCount == 1 ? '' : 's'}'),
+  ];
+  return t('远端执行 · ${parts.join(' · ')}', 'Execution · ${parts.join(' · ')}');
 }
 
 /// Icon matching a [WorkToolCall.kind].
@@ -364,6 +459,7 @@ class WorkReasoningTile extends StatefulWidget {
     this.expanded,
     this.onToggleExpanded,
     this.hideHeader = false,
+    this.embedded = false,
   });
 
   final ReasoningEntry entry;
@@ -371,6 +467,7 @@ class WorkReasoningTile extends StatefulWidget {
   final bool? expanded;
   final VoidCallback? onToggleExpanded;
   final bool hideHeader;
+  final bool embedded;
 
   @override
   State<WorkReasoningTile> createState() => _WorkReasoningTileState();
@@ -410,7 +507,9 @@ class _WorkReasoningTileState extends State<WorkReasoningTile> {
 
     final expanded = _isExpanded;
     final effortLabel = _effortBadgeLabel(entry.reasoningEffort);
-    final bg = scheme.primary.withValues(alpha: thinking ? (dark ? 0.11 : 0.065) : (dark ? 0.08 : 0.04));
+    final bg = widget.embedded
+        ? (thinking || expanded ? scheme.primary.withValues(alpha: dark ? 0.08 : 0.045) : Colors.transparent)
+        : scheme.primary.withValues(alpha: thinking ? (dark ? 0.11 : 0.065) : (dark ? 0.08 : 0.04));
     final border = mew.cardBorder.withValues(alpha: dark ? 0.78 : 0.85);
     final radius = widget.hideHeader
         ? const BorderRadius.vertical(bottom: Radius.circular(16))
@@ -453,6 +552,81 @@ class _WorkReasoningTileState extends State<WorkReasoningTile> {
       );
     }
 
+    final headerAndBody = Material(
+      type: MaterialType.transparency,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: _toggle,
+            child: Padding(
+              padding: widget.embedded
+                  ? const EdgeInsets.fromLTRB(12, 9, 10, 9)
+                  : const EdgeInsets.fromLTRB(11, 8, 9, 8),
+              child: Row(
+                children: [
+                  if (thinking)
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    )
+                  else
+                    Icon(Icons.psychology_alt_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.85)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      workReasoningSummary(entry),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: thinking ? scheme.primary : scheme.onSurface.withValues(alpha: 0.84),
+                        fontWeight: FontWeight.w600,
+                        fontSize: widget.embedded ? 12.0 : 12.2,
+                      ),
+                    ),
+                  ),
+                  if (effortLabel != null) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      effortLabel,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.75),
+                        fontWeight: FontWeight.w600,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  AnimatedRotation(
+                    turns: expanded ? 0.5 : 0,
+                    duration: MewMotion.duration(context, MewMotion.fast),
+                    curve: MewMotion.decelerate,
+                    child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _maybeAnimatedSize(
+            context,
+            expanded
+                ? Container(
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
+                    ),
+                    child: bodyContent,
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
+      ),
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(key: ValueKey('work-reasoning-${entry.id}'), color: bg, child: headerAndBody);
+    }
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 7),
       child: Container(
@@ -463,74 +637,7 @@ class _WorkReasoningTileState extends State<WorkReasoningTile> {
           border: Border.all(color: border, width: 0.75),
         ),
         clipBehavior: Clip.antiAlias,
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              InkWell(
-                onTap: _toggle,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(11, 8, 9, 8),
-                  child: Row(
-                    children: [
-                      if (thinking)
-                        SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
-                        )
-                      else
-                        Icon(Icons.psychology_alt_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.85)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          workReasoningSummary(entry),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: thinking ? scheme.primary : scheme.onSurface.withValues(alpha: 0.84),
-                            fontWeight: FontWeight.w600,
-                            fontSize: 12.2,
-                          ),
-                        ),
-                      ),
-                      if (effortLabel != null) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          effortLabel,
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant.withValues(alpha: 0.75),
-                            fontWeight: FontWeight.w600,
-                            fontSize: 10.5,
-                          ),
-                        ),
-                      ],
-                      const SizedBox(width: 4),
-                      AnimatedRotation(
-                        turns: expanded ? 0.5 : 0,
-                        duration: MewMotion.duration(context, MewMotion.fast),
-                        curve: MewMotion.decelerate,
-                        child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              _maybeAnimatedSize(
-                context,
-                expanded
-                    ? Container(
-                        decoration: BoxDecoration(
-                          border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
-                        ),
-                        child: bodyContent,
-                      )
-                    : const SizedBox(width: double.infinity),
-              ),
-            ],
-          ),
-        ),
+        child: headerAndBody,
       ),
     );
   }
@@ -731,12 +838,14 @@ class ExplorationGroupCard extends StatefulWidget {
     this.expanded,
     this.onToggleExpanded,
     this.hideHeader = false,
+    this.embedded = false,
   });
 
   final WorkExplorationGroup group;
   final bool? expanded;
   final VoidCallback? onToggleExpanded;
   final bool hideHeader;
+  final bool embedded;
 
   @override
   State<ExplorationGroupCard> createState() => _ExplorationGroupCardState();
@@ -764,9 +873,11 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
     final g = widget.group;
     final durationMs = g.totalDurationMs;
     final expanded = _isExpanded;
-    final bg = g.isRunning
-        ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.065)
-        : mew.cardSurface.withValues(alpha: dark ? 0.65 : 0.72);
+    final bg = widget.embedded
+        ? (g.isRunning || expanded ? scheme.primary.withValues(alpha: dark ? 0.08 : 0.045) : Colors.transparent)
+        : (g.isRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.065)
+              : mew.cardSurface.withValues(alpha: dark ? 0.65 : 0.72));
     final border = mew.cardBorder.withValues(alpha: dark ? 0.80 : 0.88);
     final radius = widget.hideHeader
         ? const BorderRadius.vertical(bottom: Radius.circular(16))
@@ -840,6 +951,81 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
       );
     }
 
+    final headerAndBody = Material(
+      type: MaterialType.transparency,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: _toggle,
+            child: Padding(
+              padding: widget.embedded
+                  ? const EdgeInsets.fromLTRB(12, 9, 10, 9)
+                  : const EdgeInsets.fromLTRB(11, 8, 9, 8),
+              child: Row(
+                children: [
+                  if (g.isRunning)
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    )
+                  else
+                    Icon(Icons.travel_explore_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.88)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      workExplorationSummary(g),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: scheme.onSurface.withValues(alpha: 0.88),
+                        fontWeight: FontWeight.w600,
+                        fontSize: widget.embedded ? 12.0 : 12.2,
+                      ),
+                    ),
+                  ),
+                  if (durationMs > 0) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      _formatDuration(durationMs),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: 10.8,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  AnimatedRotation(
+                    turns: expanded ? 0.5 : 0,
+                    duration: MewMotion.duration(context, MewMotion.fast),
+                    curve: MewMotion.decelerate,
+                    child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _maybeAnimatedSize(
+            context,
+            expanded
+                ? Container(
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
+                    ),
+                    child: bodyContent,
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
+      ),
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(key: ValueKey('exploration-group-${g.id}'), color: bg, child: headerAndBody);
+    }
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 7),
       child: Container(
@@ -850,74 +1036,7 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
           border: Border.all(color: border, width: 0.75),
         ),
         clipBehavior: Clip.antiAlias,
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              InkWell(
-                onTap: _toggle,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(11, 8, 9, 8),
-                  child: Row(
-                    children: [
-                      if (g.isRunning)
-                        SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
-                        )
-                      else
-                        Icon(Icons.travel_explore_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.88)),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          workExplorationSummary(g),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.onSurface.withValues(alpha: 0.88),
-                            fontWeight: FontWeight.w600,
-                            fontSize: 12.2,
-                          ),
-                        ),
-                      ),
-                      if (durationMs > 0) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          _formatDuration(durationMs),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                            fontSize: 10.8,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                      const SizedBox(width: 4),
-                      AnimatedRotation(
-                        turns: expanded ? 0.5 : 0,
-                        duration: MewMotion.duration(context, MewMotion.fast),
-                        curve: MewMotion.decelerate,
-                        child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              _maybeAnimatedSize(
-                context,
-                expanded
-                    ? Container(
-                        decoration: BoxDecoration(
-                          border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
-                        ),
-                        child: bodyContent,
-                      )
-                    : const SizedBox(width: double.infinity),
-              ),
-            ],
-          ),
-        ),
+        child: headerAndBody,
       ),
     );
   }
@@ -930,12 +1049,22 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
 /// terminal surface (`mew.codeSurface`) with header copy action, `$ command`,
 /// full selectable output, and truncation note.
 class WorkShellCard extends StatefulWidget {
-  const WorkShellCard({super.key, required this.call, this.expanded, this.onToggleExpanded, this.hideHeader = false});
+  const WorkShellCard({
+    super.key,
+    required this.call,
+    this.expanded,
+    this.onToggleExpanded,
+    this.hideHeader = false,
+    this.embedded = false,
+    this.onDownloadFile,
+  });
 
   final WorkToolCall call;
   final bool? expanded;
   final VoidCallback? onToggleExpanded;
   final bool hideHeader;
+  final bool embedded;
+  final Future<void> Function(String path)? onDownloadFile;
 
   @override
   State<WorkShellCard> createState() => _WorkShellCardState();
@@ -965,6 +1094,9 @@ class _WorkShellCardState extends State<WorkShellCard> {
       if (commandText.isNotEmpty) '\$ $commandText',
       if (combinedOut.isNotEmpty) combinedOut,
     ].join('\n');
+    final downloadablePaths = (widget.onDownloadFile != null && !c.isRunning && combinedOut.isNotEmpty)
+        ? extractDownloadableFilePaths(combinedOut)
+        : const <String>[];
 
     return Container(
       color: mew.codeSurface,
@@ -1062,6 +1194,17 @@ class _WorkShellCardState extends State<WorkShellCard> {
                     c.summary?.isNotEmpty == true ? c.summary! : t('无终端输出', 'No output'),
                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                   ),
+                if (downloadablePaths.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final filePath in downloadablePaths)
+                        _DownloadFileChip(path: filePath, onDownload: () => widget.onDownloadFile!(filePath)),
+                    ],
+                  ),
+                ],
                 if (c.truncated) ...[
                   const SizedBox(height: 7),
                   Row(
@@ -1098,11 +1241,15 @@ class _WorkShellCardState extends State<WorkShellCard> {
         : c.isRunning
         ? scheme.primary
         : scheme.onSurfaceVariant;
-    final headerBg = c.isError
-        ? scheme.error.withValues(alpha: dark ? 0.12 : 0.065)
-        : c.isRunning
-        ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
-        : mew.codeSurface.withValues(alpha: dark ? 0.72 : 0.85);
+    final headerBg = widget.embedded
+        ? (c.isError
+              ? scheme.error.withValues(alpha: dark ? 0.08 : 0.045)
+              : (c.isRunning || expanded ? scheme.primary.withValues(alpha: dark ? 0.08 : 0.04) : Colors.transparent))
+        : (c.isError
+              ? scheme.error.withValues(alpha: dark ? 0.12 : 0.065)
+              : c.isRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
+              : mew.codeSurface.withValues(alpha: dark ? 0.72 : 0.85));
     final border = c.isError ? scheme.error.withValues(alpha: 0.36) : mew.cardBorder.withValues(alpha: 0.85);
     final hasNonZeroExit = c.exitCode != null && c.exitCode != 0;
 
@@ -1127,6 +1274,86 @@ class _WorkShellCardState extends State<WorkShellCard> {
       );
     }
 
+    final headerAndBody = Material(
+      type: MaterialType.transparency,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: _toggle,
+            child: Padding(
+              padding: widget.embedded
+                  ? const EdgeInsets.fromLTRB(12, 9, 10, 9)
+                  : const EdgeInsets.fromLTRB(11, 8, 9, 8),
+              child: Row(
+                children: [
+                  if (c.isRunning)
+                    SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    )
+                  else
+                    Icon(workToolKindIcon(c.kind), size: 15, color: accent),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      workShellSummary(c),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontSize: widget.embedded ? 12.0 : 12.2,
+                        fontWeight: FontWeight.w600,
+                        color: c.isError ? scheme.error : scheme.onSurface.withValues(alpha: 0.88),
+                        fontFamily: c.kind.trim().toLowerCase() == 'shell' ? 'monospace' : null,
+                        fontFamilyFallback: c.kind.trim().toLowerCase() == 'shell' ? const ['Menlo', 'Courier'] : null,
+                      ),
+                    ),
+                  ),
+                  if (hasNonZeroExit) ...[
+                    const SizedBox(width: 6),
+                    MewPillBadge(label: 'exit ${c.exitCode}', color: scheme.error, compact: true),
+                  ] else if (c.durationMs != null && c.durationMs! > 0) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      _formatDuration(c.durationMs!),
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: scheme.onSurfaceVariant,
+                        fontSize: 10.8,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                  const SizedBox(width: 4),
+                  AnimatedRotation(
+                    turns: expanded ? 0.5 : 0,
+                    duration: MewMotion.duration(context, MewMotion.fast),
+                    curve: MewMotion.decelerate,
+                    child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          _maybeAnimatedSize(
+            context,
+            expanded
+                ? Container(
+                    decoration: BoxDecoration(
+                      border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
+                    ),
+                    child: _buildExpandedBody(context, c, border),
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
+      ),
+    );
+
+    if (widget.embedded) {
+      return ColoredBox(key: ValueKey('work-shell-card-${c.callId}'), color: headerBg, child: headerAndBody);
+    }
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 7),
       child: Container(
@@ -1137,81 +1364,7 @@ class _WorkShellCardState extends State<WorkShellCard> {
           border: Border.all(color: border, width: 0.75),
         ),
         clipBehavior: Clip.antiAlias,
-        child: Material(
-          type: MaterialType.transparency,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              InkWell(
-                onTap: _toggle,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(11, 8, 9, 8),
-                  child: Row(
-                    children: [
-                      if (c.isRunning)
-                        SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
-                        )
-                      else
-                        Icon(workToolKindIcon(c.kind), size: 15, color: accent),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          workShellSummary(c),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            fontSize: 12.2,
-                            fontWeight: FontWeight.w600,
-                            color: c.isError ? scheme.error : scheme.onSurface.withValues(alpha: 0.88),
-                            fontFamily: c.kind.trim().toLowerCase() == 'shell' ? 'monospace' : null,
-                            fontFamilyFallback: c.kind.trim().toLowerCase() == 'shell'
-                                ? const ['Menlo', 'Courier']
-                                : null,
-                          ),
-                        ),
-                      ),
-                      if (hasNonZeroExit) ...[
-                        const SizedBox(width: 6),
-                        MewPillBadge(label: 'exit ${c.exitCode}', color: scheme.error, compact: true),
-                      ] else if (c.durationMs != null && c.durationMs! > 0) ...[
-                        const SizedBox(width: 6),
-                        Text(
-                          _formatDuration(c.durationMs!),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: scheme.onSurfaceVariant,
-                            fontSize: 10.8,
-                            fontFeatures: const [FontFeature.tabularFigures()],
-                          ),
-                        ),
-                      ],
-                      const SizedBox(width: 4),
-                      AnimatedRotation(
-                        turns: expanded ? 0.5 : 0,
-                        duration: MewMotion.duration(context, MewMotion.fast),
-                        curve: MewMotion.decelerate,
-                        child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              _maybeAnimatedSize(
-                context,
-                expanded
-                    ? Container(
-                        decoration: BoxDecoration(
-                          border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
-                        ),
-                        child: _buildExpandedBody(context, c, border),
-                      )
-                    : const SizedBox(width: double.infinity),
-              ),
-            ],
-          ),
-        ),
+        child: headerAndBody,
       ),
     );
   }
@@ -1551,6 +1704,291 @@ class _AgentGroupRow extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Multi-agent-style collapsible card grouping consecutive remote tool, MCP,
+/// shell command, exploration, and reasoning entries into one calm disclosure
+/// strip.
+///
+/// Expanding reveals compact nested expandable rows separated by hairline
+/// dividers; tapping any row toggles its detailed output, payload, or thought
+/// inline via [WorkShellCard], [ExplorationGroupCard], or [WorkReasoningTile].
+class WorkActivityGroupCard extends StatefulWidget {
+  const WorkActivityGroupCard({
+    super.key,
+    required this.entries,
+    this.groupId = '',
+    this.expanded,
+    this.onToggleExpanded,
+    this.hideHeader = false,
+    this.onDownloadFile,
+  });
+
+  final List<WorkTimelineEntry> entries;
+  final String groupId;
+  final bool? expanded;
+  final VoidCallback? onToggleExpanded;
+  final bool hideHeader;
+  final Future<void> Function(String path)? onDownloadFile;
+
+  @override
+  State<WorkActivityGroupCard> createState() => _WorkActivityGroupCardState();
+}
+
+class _WorkActivityGroupCardState extends State<WorkActivityGroupCard> {
+  bool _localExpanded = false;
+  final Set<String> _expandedRowIds = <String>{};
+
+  bool get _isExpanded => widget.expanded ?? _localExpanded;
+
+  void _toggle() {
+    if (widget.onToggleExpanded != null) {
+      widget.onToggleExpanded!();
+      return;
+    }
+    setState(() => _localExpanded = !_localExpanded);
+  }
+
+  void _toggleRow(String rowId) {
+    setState(() {
+      if (!_expandedRowIds.add(rowId)) {
+        _expandedRowIds.remove(rowId);
+      }
+    });
+  }
+
+  Widget _buildExpandedList(BuildContext context, List<WorkTimelineEntry> visible) {
+    final mew = MewThemeColors.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var i = 0; i < visible.length; i++) ...[
+          _buildNestedRow(visible[i]),
+          if (i < visible.length - 1)
+            Divider(height: 1, indent: 36, endIndent: 12, color: mew.subtleBorder.withValues(alpha: 0.9)),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildNestedRow(WorkTimelineEntry entry) {
+    final rowId = _activityEntryKey(entry);
+    final rowExpanded = _expandedRowIds.contains(rowId);
+    return switch (entry) {
+      ToolCallEntry(:final call) => WorkShellCard(
+        call: call,
+        embedded: true,
+        expanded: rowExpanded,
+        onToggleExpanded: () => _toggleRow(rowId),
+        onDownloadFile: widget.onDownloadFile,
+      ),
+      ExplorationGroupEntry(:final group) => ExplorationGroupCard(
+        group: group,
+        embedded: true,
+        expanded: rowExpanded,
+        onToggleExpanded: () => _toggleRow(rowId),
+      ),
+      ReasoningEntry() => WorkReasoningTile(
+        entry: entry,
+        embedded: true,
+        expanded: rowExpanded,
+        onToggleExpanded: () => _toggleRow(rowId),
+      ),
+      _ => const SizedBox.shrink(),
+    };
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final visible = widget.entries.where(_isVisibleActivityEntry).toList();
+    if (visible.isEmpty) return const SizedBox.shrink();
+
+    final anyRunning = visible.any(workActivityEntryIsRunning);
+    final anyError = visible.any(workActivityEntryIsError);
+    final durationMs = _activityTotalDurationMs(visible);
+    final expanded = _isExpanded;
+    final keyId = widget.groupId.isNotEmpty ? widget.groupId : visible.first.id;
+    final accent = anyError ? scheme.error : (anyRunning ? scheme.primary : scheme.onSurfaceVariant);
+    final bg = anyError
+        ? scheme.error.withValues(alpha: dark ? 0.12 : 0.065)
+        : (anyRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
+              : mew.cardSurface.withValues(alpha: dark ? 0.72 : 0.80));
+    final bodyBg = mew.cardSurface.withValues(alpha: dark ? 0.84 : 0.92);
+    final border = anyError
+        ? scheme.error.withValues(alpha: 0.36)
+        : (anyRunning
+              ? scheme.primary.withValues(alpha: dark ? 0.34 : 0.24)
+              : mew.cardBorder.withValues(alpha: dark ? 0.82 : 0.90));
+
+    if (widget.hideHeader) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: CustomPaint(
+          foregroundPainter: _BottomRoundedBorderPainter(color: border, radius: 16.0),
+          child: Container(
+            key: ValueKey('activity-group-$keyId'),
+            width: double.infinity,
+            decoration: BoxDecoration(
+              color: bodyBg,
+              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(16)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Material(type: MaterialType.transparency, child: _buildExpandedList(context, visible)),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Container(
+        key: ValueKey('activity-group-$keyId'),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: border, width: 0.75),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              InkWell(
+                onTap: _toggle,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(11, 8, 9, 8),
+                  child: Row(
+                    children: [
+                      if (anyRunning)
+                        SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                        )
+                      else
+                        Icon(Icons.handyman_outlined, size: 15, color: accent),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          workActivityGroupSummary(visible),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontSize: 12.2,
+                            fontWeight: FontWeight.w600,
+                            color: anyError
+                                ? scheme.error
+                                : (anyRunning ? scheme.onSurface : scheme.onSurface.withValues(alpha: 0.88)),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                      if (durationMs > 0) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          _formatDuration(durationMs),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontSize: 10.8,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 4),
+                      AnimatedRotation(
+                        turns: expanded ? 0.5 : 0,
+                        duration: MewMotion.duration(context, MewMotion.fast),
+                        curve: MewMotion.decelerate,
+                        child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              _maybeAnimatedSize(
+                context,
+                expanded
+                    ? Container(
+                        decoration: BoxDecoration(
+                          color: bodyBg,
+                          border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
+                        ),
+                        child: _buildExpandedList(context, visible),
+                      )
+                    : const SizedBox(width: double.infinity),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BottomRoundedBorderPainter extends CustomPainter {
+  const _BottomRoundedBorderPainter({required this.color, required this.radius});
+
+  final Color color;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const stroke = 0.75;
+    final half = stroke / 2;
+    final r = radius.clamp(0.0, size.width / 2);
+    final path = Path()
+      ..moveTo(half, 0)
+      ..lineTo(half, size.height - r)
+      ..arcToPoint(Offset(r, size.height - half), radius: Radius.circular(r), clockwise: false)
+      ..lineTo(size.width - r, size.height - half)
+      ..arcToPoint(Offset(size.width - half, size.height - r), radius: Radius.circular(r), clockwise: false)
+      ..lineTo(size.width - half, 0);
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke;
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  bool shouldRepaint(covariant _BottomRoundedBorderPainter oldDelegate) =>
+      oldDelegate.color != color || oldDelegate.radius != radius;
+}
+
+String _activityEntryKey(WorkTimelineEntry entry) => switch (entry) {
+  ToolCallEntry(:final call) => 'tool:${call.callId}',
+  ExplorationGroupEntry(:final group) => 'explore:${group.id}',
+  ReasoningEntry() => 'reason:${entry.id}',
+  _ => 'entry:${entry.id}',
+};
+
+int _activityTotalDurationMs(List<WorkTimelineEntry> entries) {
+  var total = 0;
+  for (final entry in entries) {
+    switch (entry) {
+      case ToolCallEntry(:final call):
+        final d = call.durationMs;
+        if (d != null && d > 0) {
+          total += d;
+        } else if (call.completedAtMs != null && call.completedAtMs! >= call.startedAtMs) {
+          total += call.completedAtMs! - call.startedAtMs;
+        }
+      case ExplorationGroupEntry(:final group):
+        final d = group.totalDurationMs;
+        if (d > 0) total += d;
+      case ReasoningEntry(:final durationMs):
+        if (durationMs != null && durationMs > 0) total += durationMs;
+      default:
+        break;
+    }
+  }
+  return total;
 }
 
 /// Compact warm code diff summary card displaying `+N -M` badges, blast radius,

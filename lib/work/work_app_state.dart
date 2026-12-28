@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/accent_colors.dart';
@@ -1632,6 +1634,18 @@ class WorkAppState extends ChangeNotifier {
     await _closeTransport(nodeId).timeout(const Duration(seconds: 2), onTimeout: () {});
   }
 
+  bool _isPreRestartStage(String stage) => stage == 'staged' || stage == 'switching' || stage == 'restarting';
+
+  bool _isInFlightUpgradeStage(String stage) =>
+      stage == 'downloading' ||
+      stage == 'verifying' ||
+      stage == 'extracting' ||
+      stage == 'draining' ||
+      _isPreRestartStage(stage);
+
+  bool _isTransientUpgradeTransportError(Object error) =>
+      error is TimeoutException || error is SocketException || error is http.ClientException || error is HttpException;
+
   Future<bool> _maybeCompleteUpgradeFromVersion(
     String nodeId, {
     WorkNodeCapabilities? liveCaps,
@@ -1640,8 +1654,8 @@ class WorkAppState extends ChangeNotifier {
   }) async {
     final progress = _updateProgressByNode[nodeId];
     if (progress == null || progress.isTerminal) return false;
-    final isRestarting = progress.stage == 'switching' || progress.stage == 'restarting';
-    if (!isRestarting) return false;
+    final isRestarting = _isPreRestartStage(progress.stage);
+    if (!isRestarting && !(forceCompleteWhenActive && !progress.isTerminal)) return false;
 
     final liveVer = (liveCaps?.packVersion.trim().isNotEmpty ?? false)
         ? liveCaps!.packVersion.trim()
@@ -1747,6 +1761,7 @@ class WorkAppState extends ChangeNotifier {
           await _completeNodeUpgrade(nodeId, liveCaps: liveCaps);
           return;
         }
+        shouldResetTransport = true;
       } catch (_) {
         sawDisconnect = true;
         shouldResetTransport = true;
@@ -1910,7 +1925,13 @@ class WorkAppState extends ChangeNotifier {
         );
       } catch (e) {
         final stage = _updateProgressByNode[nodeId]?.stage ?? '';
-        if (stage == 'switching' || stage == 'restarting' || _remoteRestartSignaled.contains(nodeId)) {
+        final isPreRestart = _isPreRestartStage(stage) || _remoteRestartSignaled.contains(nodeId);
+        final isTransientTransport = _isTransientUpgradeTransportError(e);
+        final isInFlightUpgrade = _isInFlightUpgradeStage(stage);
+        final isProxyGatewayDrop = e is ApiException && (e.status == 502 || e.status == 503 || e.status == 504);
+        final hasExplicitApiError =
+            e is ApiException && !isProxyGatewayDrop && e.status != null && e.status! >= 400 && e.status! < 600;
+        if (isTransientTransport || isPreRestart || (isInFlightUpgrade && !hasExplicitApiError)) {
           sawRestartSignal = true;
         } else {
           if (!_disposed) {
@@ -1931,7 +1952,7 @@ class WorkAppState extends ChangeNotifier {
           : ((targetVersion?.trim().isNotEmpty ?? false) ? targetVersion!.trim() : previousAvailable);
 
       final prePollStage = _updateProgressByNode[nodeId]?.stage ?? '';
-      if (prePollStage == 'switching' || prePollStage == 'restarting' || _remoteRestartSignaled.contains(nodeId)) {
+      if (_isPreRestartStage(prePollStage) || _remoteRestartSignaled.contains(nodeId)) {
         sawRestartSignal = true;
       }
 
@@ -1971,7 +1992,7 @@ class WorkAppState extends ChangeNotifier {
       );
       notifyListeners();
 
-      const maxAttempts = 20;
+      const maxAttempts = 30;
       var shouldResetTransport = sawRestartSignal || _remoteRestartSignaled.contains(nodeId);
       for (var attempt = 0; attempt < maxAttempts; attempt++) {
         if (_disposed) return;
@@ -2023,7 +2044,7 @@ class WorkAppState extends ChangeNotifier {
               expectedVer.isNotEmpty &&
               compareWorkSemver(liveCaps.packVersion, expectedVer) < 0) {
             unchangedLiveCount++;
-            if (unchangedLiveCount >= 3) {
+            if (unchangedLiveCount >= 6) {
               _updateProgressByNode[nodeId] = WorkUpdateProgress(
                 stage: 'failed',
                 progress: 1.0,
@@ -2034,6 +2055,7 @@ class WorkAppState extends ChangeNotifier {
               return;
             }
           }
+          shouldResetTransport = true;
         } catch (_) {
           sawRestartSignal = true;
           shouldResetTransport = true;
@@ -2412,8 +2434,25 @@ class WorkAppState extends ChangeNotifier {
         await db.saveWorkNode(updated);
         _upsertNodeInMemory(updated);
         notifyListeners();
-        if (!_activeManualUpgrades.contains(nodeId)) {
-          await _maybeCompleteUpgradeFromVersion(nodeId, liveCaps: caps);
+        final activeProgress = _updateProgressByNode[nodeId];
+        if (activeProgress != null && !activeProgress.isTerminal) {
+          final liveVer = caps.packVersion.trim().isNotEmpty
+              ? caps.packVersion.trim()
+              : (caps.packStatus?.currentVersion.trim() ?? '');
+          final targetVer = activeProgress.version.trim();
+          final preVer = _preUpgradeVersions[nodeId] ?? '';
+          final reachedUpgraded =
+              liveVer.isNotEmpty &&
+              ((targetVer.isNotEmpty &&
+                      compareWorkSemver(liveVer, targetVer) >= 0 &&
+                      (preVer.isEmpty || compareWorkSemver(liveVer, preVer) > 0)) ||
+                  (preVer.isNotEmpty && compareWorkSemver(liveVer, preVer) > 0));
+          await _maybeCompleteUpgradeFromVersion(
+            nodeId,
+            liveCaps: caps,
+            packStatus: caps.packStatus,
+            forceCompleteWhenActive: reachedUpgraded,
+          );
         }
       }
     } catch (_) {}
@@ -2558,7 +2597,7 @@ class WorkAppState extends ChangeNotifier {
       case 'pack.update_progress':
         final progress = WorkUpdateProgress.fromJson(p);
         final existing = _updateProgressByNode[nodeId];
-        final isRestartStage = progress.stage == 'switching' || progress.stage == 'restarting';
+        final isRestartStage = _isPreRestartStage(progress.stage);
         final livePackVer = _currentKnownLiveVersion(nodeId);
 
         // Never let stale/late progress events overwrite an already-completed upgrade.

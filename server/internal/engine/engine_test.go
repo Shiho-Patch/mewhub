@@ -713,17 +713,19 @@ func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	goBinDir := filepath.Join(fakeHome, "go", "bin")
+	optGoBinDir := filepath.Join(fakeHome, ".local", "opt", "go", "bin")
+	optNodeBinDir := filepath.Join(fakeHome, ".local", "opt", "node", "bin")
 	localBinDir := filepath.Join(fakeHome, ".local", "bin")
 	cargoBinDir := filepath.Join(fakeHome, ".cargo", "bin")
 	nvmOld := filepath.Join(fakeHome, ".nvm", "versions", "node", "v20.9.0", "bin")
 	nvmNew := filepath.Join(fakeHome, ".nvm", "versions", "node", "v22.10.0", "bin")
-	for _, d := range []string{goBinDir, localBinDir, cargoBinDir, nvmOld, nvmNew} {
+	for _, d := range []string{goBinDir, optGoBinDir, optNodeBinDir, localBinDir, cargoBinDir, nvmOld, nvmNew} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 	}
 
-	realRelease := filepath.Join(root, "releases", "2.3.1")
+	realRelease := filepath.Join(root, "releases", "2.3.2")
 	realBinDir := filepath.Join(realRelease, "bin")
 	realCodexPath := filepath.Join(realRelease, "codex-path")
 	if err := os.MkdirAll(realBinDir, 0o755); err != nil {
@@ -802,9 +804,18 @@ func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 		}
 		seen[c] = true
 	}
-	for _, wantDir := range []string{goBinDir, localBinDir, cargoBinDir, nvmNew} {
+	for _, wantDir := range []string{goBinDir, optGoBinDir, optNodeBinDir, localBinDir, cargoBinDir, nvmNew} {
 		if !seen[filepath.Clean(wantDir)] {
 			t.Fatalf("expected toolchain dir %q in PATH %v", wantDir, parts)
+		}
+	}
+	candSet := map[string]bool{}
+	for _, c := range standardToolchainPathCandidates(fakeHome) {
+		candSet[filepath.Clean(c)] = true
+	}
+	for _, sysDir := range []string{"/usr/local/go/bin", "/usr/local/node/bin", optGoBinDir, optNodeBinDir} {
+		if !candSet[filepath.Clean(sysDir)] {
+			t.Fatalf("expected toolchain candidate %q in %v", sysDir, standardToolchainPathCandidates(fakeHome))
 		}
 	}
 	if seen[filepath.Clean(nvmOld)] {

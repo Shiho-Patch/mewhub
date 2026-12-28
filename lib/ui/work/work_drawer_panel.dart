@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -17,9 +18,19 @@ import 'work_node_detail_page.dart';
 import 'work_node_switcher_popover.dart';
 import 'work_project_sheets.dart';
 
-enum _WorkSessionMenuAction { pin, rename, branch, archive, delete }
+enum _WorkSessionMenuAction { markRead, pin, rename, branch, archive, delete }
 
-enum _WorkWorkspaceMenuAction { newTask, rename, edit, adopt, gitWorkflow, storage, remove, clearScratch }
+enum _WorkWorkspaceMenuAction {
+  markProjectRead,
+  newTask,
+  rename,
+  edit,
+  adopt,
+  gitWorkflow,
+  storage,
+  remove,
+  clearScratch,
+}
 
 SettingsStore? _maybeWatchSettingsStore(BuildContext context) {
   try {
@@ -308,21 +319,40 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     return groups;
   }
 
+  bool _isSessionUnread(WorkAppState work, WorkSession session) {
+    final controller = work.controllerForSession(session.id);
+    final live = controller?.session ?? session;
+    final state = controller != null ? controller.sessionState : live.state;
+    final activeAgents = controller != null ? controller.activeAgentCount : live.activeAgentCount;
+    final isRunning = state.isActive || activeAgents > 0;
+    return !isRunning && live.hasUnreadCompletion;
+  }
+
   Future<void> _folderMenu(BuildContext anchorContext, WorkAppState work, _FolderGroup folder) async {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(HapticFeedback.mediumImpact());
     final anchorRect = anchorRectOf(anchorContext);
     final ws = folder.workspace;
+    final unreadSessions = folder.sessions.where((s) => _isSessionUnread(work, s)).toList();
+    final hasUnread = unreadSessions.isNotEmpty;
+    final markProjectReadAction = CompactPopoverAction(
+      key: const ValueKey('work-ws-action-mark-read'),
+      value: _WorkWorkspaceMenuAction.markProjectRead,
+      icon: Icons.done_all_rounded,
+      label: t('此项目内已读', 'Mark project as read'),
+    );
     setState(() => _workspaceMenuOpenId = folder.id);
     _WorkWorkspaceMenuAction? action;
     try {
       final actions = ws != null
           ? [
+              if (hasUnread) markProjectReadAction,
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-new'),
                 value: _WorkWorkspaceMenuAction.newTask,
                 icon: Icons.add_task_rounded,
                 label: t('在此项目新建任务', 'New task here'),
+                dividerBefore: hasUnread,
               ),
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-rename'),
@@ -360,11 +390,13 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             ]
           : folder.isNoProject
           ? [
+              if (hasUnread) markProjectReadAction,
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-new'),
                 value: _WorkWorkspaceMenuAction.newTask,
                 icon: Icons.add_task_rounded,
                 label: t('新建无项目任务', 'New scratch task'),
+                dividerBefore: hasUnread,
               ),
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-storage'),
@@ -383,11 +415,13 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                 ),
             ]
           : [
+              if (hasUnread) markProjectReadAction,
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-new'),
                 value: _WorkWorkspaceMenuAction.newTask,
                 icon: Icons.add_task_rounded,
                 label: t('在此目录新建任务', 'New task here'),
+                dividerBefore: hasUnread,
               ),
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-adopt'),
@@ -423,6 +457,19 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     }
     if (!mounted || action == null) return;
     switch (action) {
+      case _WorkWorkspaceMenuAction.markProjectRead:
+        for (final s in unreadSessions) {
+          final c = work.controllerForSession(s.id);
+          final live = c?.session ?? s;
+          final seq = math.max(live.lastCompletedSeq, live.lastAckedSeq);
+          await work.markSessionRead(s.id, seq: seq > 0 ? seq : null);
+        }
+        if (mounted) {
+          toast(
+            context,
+            t('已将本项目内 ${unreadSessions.length} 条对话标为已读', 'Marked ${unreadSessions.length} conversations as read'),
+          );
+        }
       case _WorkWorkspaceMenuAction.newTask:
         await _createSession(work, workspacePath: folder.id);
       case _WorkWorkspaceMenuAction.rename:
@@ -658,6 +705,8 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(HapticFeedback.mediumImpact());
     final anchorRect = anchorRectOf(rowContext);
+    final controller = work.controllerForSession(session.id);
+    final isUnread = _isSessionUnread(work, session);
     setState(() => _menuOpenId = session.id);
     _WorkSessionMenuAction? action;
     try {
@@ -666,11 +715,19 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         anchorRect: anchorRect,
         menuKey: const ValueKey('work-session-popover'),
         actions: [
+          if (isUnread)
+            CompactPopoverAction(
+              key: const ValueKey('work-action-mark-read'),
+              value: _WorkSessionMenuAction.markRead,
+              icon: Icons.mark_chat_read_outlined,
+              label: t('已读', 'Mark as read'),
+            ),
           CompactPopoverAction(
             key: const ValueKey('work-action-pin'),
             value: _WorkSessionMenuAction.pin,
             icon: session.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
             label: session.pinned ? MewL10n.unpinAction : MewL10n.pinAction,
+            dividerBefore: isUnread,
           ),
           CompactPopoverAction(
             key: const ValueKey('work-action-rename'),
@@ -707,6 +764,10 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     }
     if (!mounted || action == null) return;
     switch (action) {
+      case _WorkSessionMenuAction.markRead:
+        final live = (work.controllerForSession(session.id) ?? controller)?.session ?? session;
+        final seq = math.max(live.lastCompletedSeq, live.lastAckedSeq);
+        await work.markSessionRead(session.id, seq: seq > 0 ? seq : null);
       case _WorkSessionMenuAction.pin:
         await work.togglePinSession(session.id);
       case _WorkSessionMenuAction.rename:
@@ -819,10 +880,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final allExpanded =
         allFolders.isNotEmpty && allFolders.every((f) => _isFolderExpanded(activeNodeId, f.id, isDesktop));
     final runningSessions = activeNode == null ? const <WorkSession>[] : work.runningSessionsForNode(activeNodeId);
-    final runningIds = runningSessions.map((s) => s.id).toSet();
-    final unreadCompletedSessions = activeNode == null
-        ? const <WorkSession>[]
-        : work.unreadCompletedSessionsForNode(activeNodeId).where((s) => !runningIds.contains(s.id)).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -969,17 +1026,11 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             ),
           ),
 
-        // Live activity strip for running & completed-unread tasks
-        if (activeNode != null && (runningSessions.isNotEmpty || unreadCompletedSessions.isNotEmpty))
+        // Live activity strip for running tasks only
+        if (activeNode != null && runningSessions.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-            child: _buildActivityStrip(
-              context,
-              work: work,
-              workspaces: workspaces,
-              runningSessions: runningSessions,
-              unreadCompletedSessions: unreadCompletedSessions,
-            ),
+            child: _buildActivityStrip(context, work: work, workspaces: workspaces, runningSessions: runningSessions),
           ),
 
         // Vertical Collapsible Project Folder Tree
@@ -1039,15 +1090,14 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     required WorkAppState work,
     required List<WorkWorkspaceInfo> workspaces,
     required List<WorkSession> runningSessions,
-    required List<WorkSession> unreadCompletedSessions,
   }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final tint = runningSessions.isNotEmpty ? scheme.primary : mew.success;
+    final tint = scheme.primary;
 
-    Widget row(WorkSession s, {required bool running}) {
+    Widget row(WorkSession s) {
       final projectLabel = _workspaceLabelFor(s, workspaces);
       final titleText = s.title.trim().isEmpty ? t('未命名任务', 'Untitled task') : s.title.trim();
       final combined = projectLabel.isNotEmpty ? '$projectLabel · $titleText' : titleText;
@@ -1067,14 +1117,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
             child: Row(
               children: [
-                if (running)
-                  _PulsingDot(color: scheme.primary)
-                else
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
-                  ),
+                _PulsingDot(color: scheme.primary),
                 const SizedBox(width: 7),
                 Expanded(
                   child: Text(
@@ -1108,54 +1151,24 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (runningSessions.isNotEmpty) ...[
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                child: Row(
-                  children: [
-                    Icon(Icons.bolt_rounded, size: 13.5, color: scheme.primary),
-                    const SizedBox(width: 4),
-                    Text(
-                      t('正在运行 (${runningSessions.length})', 'Running (${runningSessions.length})'),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: 10.8,
-                        fontWeight: FontWeight.w800,
-                        color: scheme.primary,
-                      ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+              child: Row(
+                children: [
+                  Icon(Icons.bolt_rounded, size: 13.5, color: scheme.primary),
+                  const SizedBox(width: 4),
+                  Text(
+                    t('正在运行 (${runningSessions.length})', 'Running (${runningSessions.length})'),
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10.8,
+                      fontWeight: FontWeight.w800,
+                      color: scheme.primary,
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
-              for (final s in runningSessions) row(s, running: true),
-            ],
-            if (runningSessions.isNotEmpty && unreadCompletedSessions.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
-                child: Divider(height: 1, color: mew.cardBorder.withValues(alpha: 0.7)),
-              ),
-            if (unreadCompletedSessions.isNotEmpty) ...[
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                child: Row(
-                  children: [
-                    Icon(Icons.check_circle_outline_rounded, size: 13.5, color: mew.success),
-                    const SizedBox(width: 4),
-                    Text(
-                      t(
-                        '已完成未读 (${unreadCompletedSessions.length})',
-                        'Completed unread (${unreadCompletedSessions.length})',
-                      ),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        fontSize: 10.8,
-                        fontWeight: FontWeight.w800,
-                        color: mew.success,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              for (final s in unreadCompletedSessions) row(s, running: false),
-            ],
+            ),
+            for (final s in runningSessions) row(s),
           ],
         ),
       ),

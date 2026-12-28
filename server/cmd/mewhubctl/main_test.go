@@ -92,6 +92,9 @@ func TestRenderSystemdUnitRootVsUser(t *testing.T) {
 	if !strings.Contains(userUnit, "WantedBy=default.target") {
 		t.Fatalf("non-root systemd user unit must use WantedBy=default.target:\n%s", userUnit)
 	}
+	if !strings.Contains(userUnit, "%h/.local/opt/go/bin") || !strings.Contains(userUnit, "%h/.local/opt/node/bin") {
+		t.Fatalf("non-root systemd user unit missing Go/Node PATH entries:\n%s", userUnit)
+	}
 
 	// Root system unit includes User= and WantedBy=multi-user.target.
 	rootUnit, err := renderSystemdUnit(paths, data, true)
@@ -100,6 +103,9 @@ func TestRenderSystemdUnitRootVsUser(t *testing.T) {
 	}
 	if !strings.Contains(rootUnit, "User=alice") || !strings.Contains(rootUnit, "WantedBy=multi-user.target") {
 		t.Fatalf("root systemd unit missing User= or WantedBy=multi-user.target:\n%s", rootUnit)
+	}
+	if !strings.Contains(rootUnit, "/usr/local/go/bin") || !strings.Contains(rootUnit, "/usr/local/node/bin") {
+		t.Fatalf("root systemd unit missing Go/Node PATH entries:\n%s", rootUnit)
 	}
 }
 
