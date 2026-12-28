@@ -546,13 +546,14 @@ func TestCodexExecArgsAndCollabNotificationInterception(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartWorker exec: %v", err)
 	}
+	t.Cleanup(func() { _ = w.Close() })
 	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "run test"}); err != nil {
 		t.Fatalf("StartTurn exec: %v", err)
 	}
 	waitFor(t, 2*time.Second, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		var spawned, completed bool
+		var spawned, completed, turnCompleted bool
 		for _, e := range events {
 			if e.Type == protocol.EventAgentSpawned {
 				spawned = true
@@ -560,8 +561,11 @@ func TestCodexExecArgsAndCollabNotificationInterception(t *testing.T) {
 			if e.Type == protocol.EventAgentCompleted {
 				completed = true
 			}
+			if e.Type == protocol.EventTurnCompleted {
+				turnCompleted = true
+			}
 		}
-		return spawned && completed
+		return spawned && completed && turnCompleted
 	}, "codex exec collab agent events")
 
 	rawArgs, _ := os.ReadFile(argsFile)
@@ -572,25 +576,27 @@ func TestCodexExecArgsAndCollabNotificationInterception(t *testing.T) {
 		}
 	}
 
-	// Verify app-server collabAgentToolCall interception too.
-	events = nil
+	// Verify app-server collabAgentToolCall interception too using an isolated slice
+	// so codexExecWorker callbacks can never race or pollute these assertions.
+	var appMu sync.Mutex
+	var appEvents []Event
 	aw := &codexAppServerWorker{
 		cfg:          LaunchConfig{SessionID: "ses_app_collab"},
 		pendingTurns: make(map[string]*pendingTurnMeta),
 		cb: Callbacks{
 			OnEvent: func(ev Event) {
-				mu.Lock()
-				events = append(events, ev)
-				mu.Unlock()
+				appMu.Lock()
+				appEvents = append(appEvents, ev)
+				appMu.Unlock()
 			},
 		},
 	}
 	aw.handleNotification("item/started", []byte(`{"turnId":"t1","item":{"id":"c1","type":"collabAgentToolCall","agentName":"Analyzer","role":"researcher","prompt":"inspect"}}`))
 	aw.handleNotification("item/completed", []byte(`{"turnId":"t1","item":{"id":"c1","type":"collabAgentToolCall","status":"failed","output":"err"}}`))
-	mu.Lock()
-	defer mu.Unlock()
-	if len(events) != 2 || events[0].Type != protocol.EventAgentSpawned || events[1].Type != protocol.EventAgentFailed {
-		t.Fatalf("unexpected appserver collab events: %+v", events)
+	appMu.Lock()
+	defer appMu.Unlock()
+	if len(appEvents) != 2 || appEvents[0].Type != protocol.EventAgentSpawned || appEvents[1].Type != protocol.EventAgentFailed {
+		t.Fatalf("unexpected appserver collab events: %+v", appEvents)
 	}
 }
 
