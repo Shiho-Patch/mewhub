@@ -80,6 +80,7 @@ type Manager struct {
 	agentKind       string
 	agentCLIVersion string
 	claudeVersion   string
+	openCodeVersion string
 	lastRawBytes    map[string][]byte // keyed by pack_version:pack_serial for signature verification
 	lastSigs     map[string]string // keyed by pack_version:pack_serial for verified manifest signatures
 	uploadMu     sync.Mutex
@@ -363,6 +364,19 @@ func (m *Manager) SetAgentRuntimeInfo(agentKind, agentCLIVersion, claudeVersion 
 	m.agentKind = strings.TrimSpace(agentKind)
 	m.agentCLIVersion = strings.TrimSpace(agentCLIVersion)
 	m.claudeVersion = strings.TrimSpace(claudeVersion)
+	if config.NormalizeAgentKind(m.agentKind) == config.AgentKindOpenCode {
+		m.openCodeVersion = m.agentCLIVersion
+	} else {
+		m.openCodeVersion = ""
+	}
+	m.mu.Unlock()
+}
+
+// SetOpenCodeVersion records the detected OpenCode CLI version reported in Status()
+// without modifying persisted updater-state.json.
+func (m *Manager) SetOpenCodeVersion(version string) {
+	m.mu.Lock()
+	m.openCodeVersion = strings.TrimSpace(version)
 	m.mu.Unlock()
 }
 
@@ -380,12 +394,17 @@ func (m *Manager) Status() PackStatus {
 }
 
 func (m *Manager) statusLocked() PackStatus {
+	codexVer := m.state.CodexVersion
+	if m.agentKind != "" && config.NormalizeAgentKind(m.agentKind) != config.AgentKindCodex {
+		codexVer = ""
+	}
 	return PackStatus{
 		CurrentVersion:   m.state.CurrentVersion,
 		PreviousVersion:  m.state.PreviousVersion,
-		CodexVersion:     m.state.CodexVersion,
+		CodexVersion:     codexVer,
 		AgentKind:        m.agentKind,
 		ClaudeVersion:    m.claudeVersion,
+		OpenCodeVersion:  m.openCodeVersion,
 		AgentCLIVersion:  m.agentCLIVersion,
 		Channel:          m.state.Channel,
 		PackSerial:       m.state.PackSerial,

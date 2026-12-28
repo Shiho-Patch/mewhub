@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -627,7 +628,7 @@ func TestCapabilitiesPayloadClaudeCode(t *testing.T) {
 		Hub:             hub,
 		Engines:         reg,
 		SandboxProbe:    sandbox.ProbeResult{Tier: sandbox.TierB},
-		PackVersion:     "2.4.0",
+		PackVersion:     "2.5.0",
 		AgentKind:       config.AgentKindClaude,
 		DefaultEngineID: engine.EngineClaudeCode,
 		ClaudeVersion:   "2.1.76",
@@ -650,6 +651,9 @@ func TestCapabilitiesPayloadClaudeCode(t *testing.T) {
 	if caps["agent_cli_version"] != "2.1.76" {
 		t.Fatalf("agent_cli_version=%v, want 2.1.76", caps["agent_cli_version"])
 	}
+	if caps["codex_version"] != "" {
+		t.Fatalf("expected empty codex_version on claude node, got %v", caps["codex_version"])
+	}
 	features, _ := caps["features"].([]string)
 	hasFeature := false
 	for _, f := range features {
@@ -665,7 +669,199 @@ func TestCapabilitiesPayloadClaudeCode(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected updater.PackStatus, got %T", caps["pack_status"])
 	}
-	if packSt.AgentKind != "claude" || packSt.ClaudeVersion != "2.1.76" || packSt.AgentCLIVersion != "2.1.76" {
+	if packSt.AgentKind != "claude" || packSt.ClaudeVersion != "2.1.76" || packSt.AgentCLIVersion != "2.1.76" || packSt.CodexVersion != "" {
 		t.Fatalf("unexpected fallback pack_status: %+v", packSt)
+	}
+}
+
+func TestOpenCodeCapabilitiesPackStatusAndTerminalsGuard(t *testing.T) {
+	tmp := t.TempDir()
+	paths := config.ResolvePathsForAgent(tmp, config.AgentKindOpenCode, "linux", 1000)
+	_ = paths.EnsureDirs()
+	cfg := config.DefaultConfig()
+	cfg.AgentKind = config.AgentKindOpenCode
+	cfg.DefaultEngine = engine.EngineOpenCode
+	cfg.ListenPort = config.DefaultOpenCodeListenPort
+	cfg.NodeID = "ed25519:opencode-caps-test"
+	_ = config.EnsureNodeKeys(cfg)
+	secret, _ := auth.GenerateAccessSecret()
+	cfg.AccessSecretHash, _ = auth.HashAccessSecret(secret)
+
+	store, err := protocol.OpenStore(protocol.StoreOptions{
+		DBPath:   paths.DBFile,
+		NodeID:   cfg.NodeID,
+		BlobsDir: paths.BlobsDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	hub := protocol.NewHub(store, protocol.HubOptions{CoalesceWindow: 10 * time.Millisecond})
+
+	reg := engine.NewRegistry()
+	reg.Register(&engine.OpenCodeAdapter{MewHubHome: tmp})
+	reg.Register(&engine.ShellAdapter{})
+
+	// 1. Fallback mode (Updater == nil) with OpenCodeVersion populated.
+	srvFallback := NewServer(Options{
+		Config:          cfg,
+		Paths:           paths,
+		Store:           store,
+		Hub:             hub,
+		Engines:         reg,
+		SandboxProbe:    sandbox.ProbeResult{Tier: sandbox.TierB},
+		PackVersion:     "2.5.0",
+		CodexVersion:    "0.180.0",
+		AgentKind:       config.AgentKindOpenCode,
+		DefaultEngineID: engine.EngineOpenCode,
+		OpenCodeVersion: "2.6.7",
+	})
+	defer func() {
+		srvFallback.Shutdown(context.Background())
+		_ = store.Close()
+	}()
+
+	caps := srvFallback.CapabilitiesPayload()
+	if caps["agent_kind"] != "opencode" || caps["default_engine_id"] != "opencode" {
+		t.Fatalf("unexpected opencode identity: agent_kind=%v default_engine_id=%v", caps["agent_kind"], caps["default_engine_id"])
+	}
+	if caps["opencode_version"] != "2.6.7" || caps["agent_cli_version"] != "2.6.7" {
+		t.Fatalf("unexpected opencode versions: opencode_version=%v agent_cli_version=%v", caps["opencode_version"], caps["agent_cli_version"])
+	}
+	if caps["codex_version"] != "" {
+		t.Fatalf("expected empty codex_version on fallback opencode node, got %v", caps["codex_version"])
+	}
+	features, _ := caps["features"].([]string)
+	hasOC := false
+	for _, f := range features {
+		if f == "opencode_v1" {
+			hasOC = true
+			break
+		}
+	}
+	if !hasOC {
+		t.Fatalf("expected opencode_v1 in features: %v", features)
+	}
+	packSt, ok := caps["pack_status"].(updater.PackStatus)
+	if !ok || packSt.AgentKind != "opencode" || packSt.OpenCodeVersion != "2.6.7" || packSt.AgentCLIVersion != "2.6.7" || packSt.CodexVersion != "" {
+		t.Fatalf("unexpected opencode fallback pack_status: %+v", caps["pack_status"])
+	}
+
+	// 2. Empty OpenCodeVersion must NOT fall back to codex_version.
+	srvEmpty := NewServer(Options{
+		Config:          cfg,
+		Paths:           paths,
+		Store:           store,
+		Hub:             hub,
+		Engines:         reg,
+		SandboxProbe:    sandbox.ProbeResult{Tier: sandbox.TierB},
+		PackVersion:     "2.5.0",
+		CodexVersion:    "0.180.0",
+		AgentKind:       config.AgentKindOpenCode,
+		DefaultEngineID: engine.EngineOpenCode,
+	})
+	emptyCaps := srvEmpty.CapabilitiesPayload()
+	if emptyCaps["agent_cli_version"] != "" || emptyCaps["opencode_version"] != "" || emptyCaps["codex_version"] != "" {
+		t.Fatalf("expected empty opencode_version/agent_cli_version/codex_version, got %+v", emptyCaps)
+	}
+
+	// 3. Updater-backed mode reports OpenCodeVersion and AgentCLIVersion via /api/v1/pack/status and /api/v1/capabilities.
+	upd := updater.NewManager(tmp, "2.5.0", "0.180.0", "stable", "", nil, nil)
+	upd.SetAgentRuntimeInfo(config.AgentKindOpenCode, "2.6.7", "")
+	upd.SetOpenCodeVersion("2.6.7")
+	authMgr, err := auth.NewManager(auth.ManagerOptions{
+		Config: cfg,
+		DB:     store.DB(),
+	})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+	srvUpd := NewServer(Options{
+		Config:          cfg,
+		Paths:           paths,
+		Auth:            authMgr,
+		Store:           store,
+		Hub:             hub,
+		Updater:         upd,
+		Engines:         reg,
+		SandboxProbe:    sandbox.ProbeResult{Tier: sandbox.TierB},
+		PackVersion:     "2.5.0",
+		CodexVersion:    "0.180.0",
+		AgentKind:       config.AgentKindOpenCode,
+		DefaultEngineID: engine.EngineOpenCode,
+		OpenCodeVersion: "2.6.7",
+	})
+	ts := httptest.NewServer(srvUpd.Handler())
+	defer ts.Close()
+
+	// Connect and call authenticated endpoints.
+	devEdPub, devEdPriv, _ := ed25519.GenerateKey(rand.Reader)
+	devXPriv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	devID := "dev_oc_caps"
+	connBody, _ := json.Marshal(auth.ConnectRequest{
+		AccessSecret: secret,
+		DeviceID:     devID,
+		Name:         "OC Caps Tester",
+		Platform:     "linux",
+		Ed25519Pub:   base64.RawURLEncoding.EncodeToString(devEdPub),
+		X25519Pub:    base64.RawURLEncoding.EncodeToString(devXPriv.PublicKey().Bytes()),
+	})
+	connResp, err := http.Post(ts.URL+"/api/v1/auth/connect", "application/json", bytes.NewReader(connBody))
+	if err != nil || connResp.StatusCode != http.StatusOK {
+		t.Fatalf("connect failed: resp=%v err=%v", connResp, err)
+	}
+	var connOut auth.ConnectResponse
+	_ = json.NewDecoder(connResp.Body).Decode(&connOut)
+	_ = connResp.Body.Close()
+
+	doAuthed := func(method, path string) *http.Response {
+		req, _ := http.NewRequest(method, ts.URL+path, nil)
+		req.Header.Set("Authorization", "Bearer "+connOut.AccessToken)
+		dpop, signErr := auth.SignDPoPHeader(devID, devEdPriv, method, path, time.Now().Unix(), "")
+		if signErr != nil {
+			t.Fatalf("SignDPoPHeader: %v", signErr)
+		}
+		req.Header.Set("X-MewHub-DPoP", dpop)
+		resp, reqErr := http.DefaultClient.Do(req)
+		if reqErr != nil {
+			t.Fatalf("%s %s: %v", method, path, reqErr)
+		}
+		return resp
+	}
+
+	psResp := doAuthed(http.MethodGet, "/api/v1/pack/status")
+	defer psResp.Body.Close()
+	if psResp.StatusCode != http.StatusOK {
+		t.Fatalf("pack/status HTTP %d", psResp.StatusCode)
+	}
+	var psOut map[string]any
+	_ = json.NewDecoder(psResp.Body).Decode(&psOut)
+	if psOut["agent_kind"] != "opencode" || psOut["opencode_version"] != "2.6.7" || psOut["agent_cli_version"] != "2.6.7" || psOut["codex_version"] != "" {
+		t.Fatalf("unexpected /api/v1/pack/status: %+v", psOut)
+	}
+
+	cResp := doAuthed(http.MethodGet, "/api/v1/capabilities")
+	defer cResp.Body.Close()
+	var cOut map[string]any
+	_ = json.NewDecoder(cResp.Body).Decode(&cOut)
+	if cOut["agent_kind"] != "opencode" || cOut["default_engine_id"] != "opencode" || cOut["opencode_version"] != "2.6.7" || cOut["agent_cli_version"] != "2.6.7" || cOut["codex_version"] != "" {
+		t.Fatalf("unexpected /api/v1/capabilities: %+v", cOut)
+	}
+
+	// 4. Background terminal (/ps) endpoints return 501 Not Implemented on non-Codex sessions.
+	ocSess, err := srvUpd.createSession(NoProjectWorkspaceID, "OC Session", engine.EngineOpenCode, "", "ask")
+	if err != nil {
+		t.Fatalf("createSession opencode: %v", err)
+	}
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/sessions/" + ocSess.SessionID + "/terminals"},
+		{http.MethodDelete, "/api/v1/sessions/" + ocSess.SessionID + "/terminals/proc_1"},
+		{http.MethodPost, "/api/v1/sessions/" + ocSess.SessionID + "/terminals/clean"},
+	} {
+		resp := doAuthed(tc.method, tc.path)
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotImplemented || !strings.Contains(string(body), "Codex CLI only") {
+			t.Fatalf("%s %s = HTTP %d body=%s, want 501 mentioning Codex CLI only", tc.method, tc.path, resp.StatusCode, string(body))
+		}
 	}
 }

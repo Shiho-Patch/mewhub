@@ -80,6 +80,7 @@ func (a *CodexAppServerAdapter) StartWorker(ctx context.Context, cfg LaunchConfi
 	w := &codexAppServerWorker{
 		cfg:              cfg,
 		cb:               cb,
+		activePolicy:     NormalizeApprovalPolicy(cfg.ApprovalPolicy),
 		pendingCalls:     make(map[int64]chan rpcResponseMsg),
 		pendingApproval:  make(map[string]*activeApproval),
 		pendingTurns:     make(map[string]*pendingTurnMeta),
@@ -155,6 +156,7 @@ type codexAppServerWorker struct {
 	closed           bool
 	threadID         string
 	activeTurnID     string
+	activePolicy     string
 	inPlanMode       bool
 	turnHistory      []string
 	pendingTurns     map[string]*pendingTurnMeta
@@ -176,6 +178,28 @@ type codexAppServerWorker struct {
 
 	apprMu          sync.Mutex
 	pendingApproval map[string]*activeApproval
+}
+
+func (w *codexAppServerWorker) currentApprovalPolicy() string {
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if strings.TrimSpace(w.activePolicy) != "" {
+		return NormalizeApprovalPolicy(w.activePolicy)
+	}
+	return NormalizeApprovalPolicy(w.cfg.ApprovalPolicy)
+}
+
+func (w *codexAppServerWorker) SetApprovalPolicy(policy string) {
+	norm := NormalizeApprovalPolicy(policy)
+	w.procMu.Lock()
+	w.activePolicy = norm
+	w.cfg.ApprovalPolicy = norm
+	w.cfg.SandboxMode = NormalizeCodexSandboxMode(norm, "")
+	cfgCopy := w.cfg
+	w.procMu.Unlock()
+	if cfgCopy.CodexHome != "" {
+		_, _ = WriteCodexConfigTOML(cfgCopy)
+	}
 }
 
 func (w *codexAppServerWorker) recordTurnHistoryLocked(turnID string) {
@@ -278,7 +302,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.4.0",
+			"version": "2.5.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -292,9 +316,22 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 
 	// Transparent wake: if sleeping worker had a previous threadID, automatically call thread/resume!
 	if savedThread != "" {
-		if _, err := w.callWithRetry(ctx, "thread/resume", map[string]any{
-			"threadId": savedThread,
-		}); err != nil {
+		pol := w.currentApprovalPolicy()
+		resumeParams := map[string]any{
+			"threadId":          savedThread,
+			"approvalPolicy":    NormalizeCodexApprovalPolicy(pol),
+			"approvalsReviewer": "user",
+			"sandbox":           NormalizeCodexSandboxMode(pol, w.cfg.SandboxMode),
+		}
+		if _, err := w.callWithRetry(ctx, "thread/resume", resumeParams); err != nil && isRPCCodeError(err, -32602) {
+			_, err = w.callWithRetry(ctx, "thread/resume", map[string]any{"threadId": savedThread})
+			if err != nil {
+				w.emit(protocol.EventSystemNotice, "", "", map[string]any{
+					"severity": "warning",
+					"message":  fmt.Sprintf("thread/resume after wake returned error: %v", err),
+				})
+			}
+		} else if err != nil {
 			w.emit(protocol.EventSystemNotice, "", "", map[string]any{
 				"severity": "warning",
 				"message":  fmt.Sprintf("thread/resume after wake returned error: %v", err),
@@ -388,10 +425,12 @@ func (w *codexAppServerWorker) StartThread(ctx context.Context) (string, error) 
 		return "", err
 	}
 	w.touch()
+	pol := w.currentApprovalPolicy()
 	params := map[string]any{
-		"cwd":            w.cfg.WorkspacePath,
-		"approvalPolicy": NormalizeCodexApprovalPolicy(w.cfg.ApprovalPolicy),
-		"sandbox":        NormalizeCodexSandboxMode(w.cfg.ApprovalPolicy, w.cfg.SandboxMode),
+		"cwd":               w.cfg.WorkspacePath,
+		"approvalPolicy":    NormalizeCodexApprovalPolicy(pol),
+		"approvalsReviewer": "user",
+		"sandbox":           NormalizeCodexSandboxMode(pol, w.cfg.SandboxMode),
 	}
 	if w.cfg.ModelID != "" {
 		params["model"] = w.cfg.ModelID
@@ -422,7 +461,16 @@ func (w *codexAppServerWorker) ResumeThread(ctx context.Context, threadID string
 		return w.ensureStarted(ctx)
 	}
 	w.touch()
-	_, err := w.callWithRetry(ctx, "thread/resume", map[string]any{"threadId": threadID})
+	pol := w.currentApprovalPolicy()
+	_, err := w.callWithRetry(ctx, "thread/resume", map[string]any{
+		"threadId":          threadID,
+		"approvalPolicy":    NormalizeCodexApprovalPolicy(pol),
+		"approvalsReviewer": "user",
+		"sandbox":           NormalizeCodexSandboxMode(pol, w.cfg.SandboxMode),
+	})
+	if err != nil && isRPCCodeError(err, -32602) {
+		_, err = w.callWithRetry(ctx, "thread/resume", map[string]any{"threadId": threadID})
+	}
 	return err
 }
 
@@ -740,15 +788,16 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 		}
 	}
 
-	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
-	if effectivePolicy == "" {
-		effectivePolicy = w.cfg.ApprovalPolicy
-	}
-	isPlanMode := strings.EqualFold(effectivePolicy, "plan")
+	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(req.ApprovalPolicy, w.currentApprovalPolicy()))
+	w.SetApprovalPolicy(effectivePolicy)
+	w.procMu.Lock()
+	sandboxMode := w.cfg.SandboxMode
+	w.procMu.Unlock()
+	isPlanMode := effectivePolicy == "plan"
 	var sandboxPolicy map[string]any
 	if sandbox.IsFullBypassPolicy(effectivePolicy) {
 		sandboxPolicy = map[string]any{"type": "dangerFullAccess"}
-	} else if isPlanMode {
+	} else if isPlanMode || NormalizeCodexSandboxMode(effectivePolicy, sandboxMode) == "read-only" {
 		sandboxPolicy = map[string]any{"type": "readOnly", "networkAccess": w.cfg.SandboxNetwork}
 	} else {
 		sandboxPolicy = map[string]any{"type": "workspaceWrite", "networkAccess": w.cfg.SandboxNetwork}
@@ -758,10 +807,11 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	}
 
 	params := map[string]any{
-		"threadId":       tid,
-		"input":          input,
-		"approvalPolicy": NormalizeCodexApprovalPolicy(effectivePolicy),
-		"sandboxPolicy":  sandboxPolicy,
+		"threadId":          tid,
+		"input":             input,
+		"approvalPolicy":    NormalizeCodexApprovalPolicy(effectivePolicy),
+		"approvalsReviewer": "user",
+		"sandboxPolicy":     sandboxPolicy,
 	}
 	if req.ModelID != "" {
 		params["model"] = req.ModelID
@@ -1004,6 +1054,18 @@ func buildServerRequestResponse(method string, rawParams map[string]any, decisio
 			"content": content,
 			"_meta":   nil,
 		}
+
+	case "execCommandApproval", "applyPatchApproval":
+		dec := "denied"
+		switch decLower {
+		case "allow_once", "accept", "approve", "approved":
+			dec = "approved"
+		case "allow_session", "acceptforsession", "allow_rule", "approved_for_session":
+			dec = "approved_for_session"
+		case "cancel", "abort":
+			dec = "abort"
+		}
+		return map[string]any{"decision": dec}
 
 	default:
 		return map[string]any{"decision": mapDecisionToCodex(decision)}
@@ -1325,18 +1387,39 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 		risk = sandbox.RiskAssessment{Level: sandbox.RiskL2, Reasons: []string{"external tool or permission request"}}
 	}
 
-	// Enforce auto-approval policy (user_input NEVER auto-approves, even in full_bypass!).
-	if kind != "user_input" && sandbox.ShouldAutoApprove(w.cfg.ApprovalPolicy, risk.Level) {
-		_ = w.sendJSONRPCResponse(msg.ID, buildServerRequestResponse(msg.Method, params, "allow_once", nil))
-		w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
-			"approval_id": "auto_" + uuid.NewString(),
-			"kind":        kind,
-			"method":      msg.Method,
-			"risk_level":  string(risk.Level),
-			"decision":    "allow_once",
-			"resolved_by": "policy_auto",
-		})
-		return
+	// Enforce approval policy (user_input NEVER auto-approves, and mcpServer/elicitation/request
+	// only auto-approves when requestedSchema == nil).
+	curPolicy := w.currentApprovalPolicy()
+	elicitationInteractive := msg.Method == "mcpServer/elicitation/request" && params != nil && params["requestedSchema"] != nil
+	if kind != "user_input" && !elicitationInteractive {
+		if curPolicy == "plan" && risk.Level != sandbox.RiskL0 {
+			_ = w.sendJSONRPCResponse(msg.ID, buildServerRequestResponse(msg.Method, params, "deny", nil))
+			w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
+				"approval_id": "plan_" + uuid.NewString(),
+				"kind":        kind,
+				"method":      msg.Method,
+				"risk_level":  string(risk.Level),
+				"decision":    "deny",
+				"resolved_by": "policy_plan",
+			})
+			return
+		}
+		if sandbox.ShouldAutoApprove(curPolicy, risk.Level) {
+			autoDec := "allow_once"
+			if sandbox.IsFullBypassPolicy(curPolicy) {
+				autoDec = "allow_session"
+			}
+			_ = w.sendJSONRPCResponse(msg.ID, buildServerRequestResponse(msg.Method, params, autoDec, nil))
+			w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
+				"approval_id": "auto_" + uuid.NewString(),
+				"kind":        kind,
+				"method":      msg.Method,
+				"risk_level":  string(risk.Level),
+				"decision":    autoDec,
+				"resolved_by": "policy_auto",
+			})
+			return
+		}
 	}
 
 	approvalID := "apr_" + uuid.NewString()

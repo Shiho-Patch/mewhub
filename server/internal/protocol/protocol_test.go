@@ -497,3 +497,175 @@ func TestWorkspaceSessionMatchingAdoptAndScratchNormalization(t *testing.T) {
 		t.Fatalf("second NormalizeScratchSessions = (%d, %v), want (0, nil)", nAgain, err)
 	}
 }
+
+func TestStoreCloudQueueCRUDAndSnapshotReset(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "queue.db")
+	st, err := OpenStore(StoreOptions{DBPath: dbPath, NodeID: "n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	hub := NewHub(st, HubOptions{ReplayWindow: 3})
+	defer hub.Close()
+
+	s1, err := st.CreateSession(Session{WorkspaceID: "ws1", Title: "Queue S1"})
+	if err != nil {
+		t.Fatalf("CreateSession s1: %v", err)
+	}
+	s2, err := st.CreateSession(Session{WorkspaceID: "ws1", Title: "Queue S2"})
+	if err != nil {
+		t.Fatalf("CreateSession s2: %v", err)
+	}
+
+	// Enqueue 3 messages on s1.
+	q1, err := st.EnqueueMessage(QueuedMessage{
+		SessionID:       s1.SessionID,
+		ClientMsgID:     "cmsg-1",
+		Prompt:          "first",
+		Images:          []string{"/tmp/a.png"},
+		ModelRef:        "p/m1",
+		ReasoningEffort: "high",
+		ExecutionTier:   "standard",
+		ApprovalPolicy:  "ask",
+	})
+	if err != nil || !strings.HasPrefix(q1.QueueID, "q_") || q1.Position != 1 {
+		t.Fatalf("Enqueue q1 unexpected: q=%+v err=%v", q1, err)
+	}
+
+	// Idempotent dedup on same (session_id, client_msg_id).
+	q1Dup, err := st.EnqueueMessage(QueuedMessage{
+		SessionID:   s1.SessionID,
+		ClientMsgID: "cmsg-1",
+		Prompt:      "first duplicate",
+	})
+	if err != nil || q1Dup.QueueID != q1.QueueID || q1Dup.Prompt != "first" {
+		t.Fatalf("expected idempotent dedup hit for q1, got q=%+v err=%v", q1Dup, err)
+	}
+
+	// Same client_msg_id on a different session is distinct.
+	qOther, err := st.EnqueueMessage(QueuedMessage{
+		SessionID:   s2.SessionID,
+		ClientMsgID: "cmsg-1",
+		Prompt:      "other session",
+	})
+	if err != nil || qOther.QueueID == q1.QueueID {
+		t.Fatalf("expected separate queue item for s2, got q=%+v err=%v", qOther, err)
+	}
+
+	q2, err := st.EnqueueMessage(QueuedMessage{SessionID: s1.SessionID, Prompt: "second"})
+	if err != nil || q2.Position != 2 {
+		t.Fatalf("Enqueue q2 unexpected: q=%+v err=%v", q2, err)
+	}
+	q3, err := st.EnqueueMessage(QueuedMessage{SessionID: s1.SessionID, Prompt: "third"})
+	if err != nil || q3.Position != 3 {
+		t.Fatalf("Enqueue q3 unexpected: q=%+v err=%v", q3, err)
+	}
+
+	// QueuedCount populated on GetSession, ListSessions, and CountQueuedMessages.
+	gotSess, err := st.GetSession(s1.SessionID)
+	if err != nil || gotSess.QueuedCount != 3 {
+		t.Fatalf("expected QueuedCount=3 on GetSession, got %+v err=%v", gotSess, err)
+	}
+	listSess, err := st.ListSessions(false)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	for _, s := range listSess {
+		if s.SessionID == s1.SessionID && s.QueuedCount != 3 {
+			t.Fatalf("expected QueuedCount=3 on ListSessions for s1, got %d", s.QueuedCount)
+		}
+		if s.SessionID == s2.SessionID && s.QueuedCount != 1 {
+			t.Fatalf("expected QueuedCount=1 on ListSessions for s2, got %d", s.QueuedCount)
+		}
+	}
+	if cnt, err := st.CountQueuedMessages(s1.SessionID); err != nil || cnt != 3 {
+		t.Fatalf("CountQueuedMessages = (%d, %v), want (3, nil)", cnt, err)
+	}
+
+	// UpdateQueuedMessage patches only specified fields and can clear Images.
+	newPrompt := "second edited"
+	emptyImgs := []string{}
+	newEffort := "ultra"
+	updated, err := st.UpdateQueuedMessage(s1.SessionID, q2.QueueID, QueuePatch{
+		Prompt:          &newPrompt,
+		Images:          &emptyImgs,
+		ReasoningEffort: &newEffort,
+	})
+	if err != nil || updated.Prompt != "second edited" || updated.ReasoningEffort != "ultra" || len(updated.Images) != 0 {
+		t.Fatalf("UpdateQueuedMessage unexpected: %+v err=%v", updated, err)
+	}
+
+	// Clear Images on q1 too while verifying partial patch preserves Prompt.
+	updQ1, err := st.UpdateQueuedMessage(s1.SessionID, q1.QueueID, QueuePatch{Images: &emptyImgs})
+	if err != nil || updQ1.Prompt != "first" || len(updQ1.Images) != 0 {
+		t.Fatalf("UpdateQueuedMessage clear images failed: %+v err=%v", updQ1, err)
+	}
+
+	// Snapshot reset includes queued_messages in FIFO order.
+	for i := 0; i < 6; i++ {
+		_, _ = hub.Publish(s1.SessionID, "t1", "", EventSystemNotice, map[string]any{"msg": "fill"})
+	}
+	sub, err := hub.Subscribe(s1.SessionID, 0)
+	if err != nil || sub.SnapshotReset == nil {
+		t.Fatalf("expected snapshot reset, sub=%+v err=%v", sub, err)
+	}
+	defer sub.Cancel()
+	var snap map[string]any
+	if err := json.Unmarshal(sub.SnapshotReset.Payload, &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	rawQM, err := json.Marshal(snap["queued_messages"])
+	if err != nil {
+		t.Fatalf("marshal queued_messages: %v", err)
+	}
+	var snapQM []QueuedMessage
+	if err := json.Unmarshal(rawQM, &snapQM); err != nil || len(snapQM) != 3 || snapQM[0].QueueID != q1.QueueID || snapQM[1].Prompt != "second edited" {
+		t.Fatalf("unexpected snapshot queued_messages: %+v err=%v", snapQM, err)
+	}
+
+	// DeleteQueuedMessage removes middle item and returns deleted + remaining.
+	del, rem, err := st.DeleteQueuedMessage(s1.SessionID, q2.QueueID)
+	if err != nil || del.QueueID != q2.QueueID || len(rem) != 2 || rem[0].QueueID != q1.QueueID || rem[1].QueueID != q3.QueueID {
+		t.Fatalf("DeleteQueuedMessage unexpected: del=%+v rem=%+v err=%v", del, rem, err)
+	}
+	if _, _, err := st.DeleteQueuedMessage(s1.SessionID, "q_missing"); err != ErrQueueItemNotFound {
+		t.Fatalf("expected ErrQueueItemNotFound, got %v", err)
+	}
+
+	// PopNextQueuedMessage atomically pops FIFO head.
+	head, remAfterPop, err := st.PopNextQueuedMessage(s1.SessionID)
+	if err != nil || head == nil || head.QueueID != q1.QueueID || len(remAfterPop) != 1 || remAfterPop[0].QueueID != q3.QueueID {
+		t.Fatalf("PopNextQueuedMessage unexpected: head=%+v rem=%+v err=%v", head, remAfterPop, err)
+	}
+
+	// RequeueMessageFront puts head back ahead of q3 preserving QueueID and CreatedAt.
+	requeued, err := st.RequeueMessageFront(*head)
+	if err != nil || requeued.QueueID != q1.QueueID || requeued.CreatedAt != q1.CreatedAt {
+		t.Fatalf("RequeueMessageFront unexpected: %+v err=%v", requeued, err)
+	}
+	itemsAfterRequeue, _ := st.ListQueuedMessages(s1.SessionID)
+	if len(itemsAfterRequeue) != 2 || itemsAfterRequeue[0].QueueID != q1.QueueID || itemsAfterRequeue[1].QueueID != q3.QueueID {
+		t.Fatalf("expected [q1, q3] after requeue front, got %+v", itemsAfterRequeue)
+	}
+
+	// Pop both, then empty pop returns (nil, [], nil).
+	_, _, _ = st.PopNextQueuedMessage(s1.SessionID)
+	_, _, _ = st.PopNextQueuedMessage(s1.SessionID)
+	emptyHead, emptyRem, err := st.PopNextQueuedMessage(s1.SessionID)
+	if err != nil || emptyHead != nil || len(emptyRem) != 0 {
+		t.Fatalf("expected empty pop (nil, [], nil), got (%+v, %+v, %v)", emptyHead, emptyRem, err)
+	}
+
+	// ClearSessionQueue clears only target session.
+	_, _ = st.EnqueueMessage(QueuedMessage{SessionID: s1.SessionID, Prompt: "clear me"})
+	if err := st.ClearSessionQueue(s1.SessionID); err != nil {
+		t.Fatalf("ClearSessionQueue: %v", err)
+	}
+	if cnt, _ := st.CountQueuedMessages(s1.SessionID); cnt != 0 {
+		t.Fatalf("expected s1 queue empty after clear, got %d", cnt)
+	}
+	if cnt2, _ := st.CountQueuedMessages(s2.SessionID); cnt2 != 1 {
+		t.Fatalf("expected s2 queue untouched after clearing s1, got %d", cnt2)
+	}
+}
+

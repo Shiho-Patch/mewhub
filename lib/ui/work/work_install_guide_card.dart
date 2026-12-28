@@ -96,7 +96,7 @@ class _QuickCtlCommand {
 }
 
 List<_QuickCtlCommand> _quickCtlCommandsFor(WorkDeployAgent agent) {
-  final prefix = agent == WorkDeployAgent.claude ? 'mewhubctl --agent claude' : 'mewhubctl';
+  final prefix = agent == WorkDeployAgent.codex ? 'mewhubctl' : 'mewhubctl --agent ${agent.wire}';
   return [
     _QuickCtlCommand(command: '$prefix status', labelZh: '查看服务状态与连接信息', labelEn: 'Daemon status & endpoint'),
     _QuickCtlCommand(command: '$prefix doctor', labelZh: '检查环境、沙箱与资源诊断', labelEn: 'Environment & sandbox diagnostics'),
@@ -401,7 +401,7 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                   selected: _agent == option,
                   showCheckmark: false,
                   avatar: Icon(
-                    option == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded,
+                    workDeployAgentIcon(option),
                     size: 15,
                     color: _agent == option ? workDeployAgentColor(context, option) : scheme.onSurfaceVariant,
                   ),
@@ -932,12 +932,12 @@ class _WorkInstallGuideCardState extends State<WorkInstallGuideCard> {
                                 const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
-                                    _agent == WorkDeployAgent.claude
-                                        ? t(
-                                            '常用管理命令速查（mewhubctl --agent claude）',
-                                            'Management commands cheat sheet (mewhubctl --agent claude)',
-                                          )
-                                        : t('常用管理命令速查（mewhubctl）', 'Management commands cheat sheet (mewhubctl)'),
+                                    _agent == WorkDeployAgent.codex
+                                        ? t('常用管理命令速查（mewhubctl）', 'Management commands cheat sheet (mewhubctl)')
+                                        : t(
+                                            '常用管理命令速查（mewhubctl --agent ${_agent.wire}）',
+                                            'Management commands cheat sheet (mewhubctl --agent ${_agent.wire})',
+                                          ),
                                     style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w600),
                                   ),
                                 ),

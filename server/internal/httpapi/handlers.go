@@ -177,9 +177,14 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request, _ *aut
 		return
 	}
 	approvals, _ := s.store.ListPendingApprovals(sid)
+	queued, _ := s.store.ListQueuedMessages(sid)
+	if queued == nil {
+		queued = []protocol.QueuedMessage{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"session":           sess,
 		"pending_approvals": approvals,
+		"queued_messages":   queued,
 	})
 }
 
@@ -315,6 +320,15 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
+	clientMsgID := strings.TrimSpace(req.ClientMsgID)
+	if clientMsgID != "" && s.store != nil {
+		if found, cached, err := s.store.CheckDedup(clientMsgID); err == nil && found {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write(cached)
+			return
+		}
+	}
 	prompt := req.Prompt
 	if prompt == "" {
 		prompt = req.Text
@@ -324,12 +338,190 @@ func (s *Server) handleStartTurnREST(w http.ResponseWriter, r *http.Request, _ *
 		modelRef = req.ModelID
 	}
 	images := mergeUniqueStrings(req.Images, req.Attachments)
-	res, err := s.startTurnWithTier(r.Context(), sid, prompt, images, modelRef, req.ReasoningEffort, req.ExecutionTier, req.ApprovalPolicy, req.ClientMsgID)
+	res, err := s.startTurnOrEnqueue(r.Context(), sid, prompt, images, modelRef, req.ReasoningEffort, req.ExecutionTier, req.ApprovalPolicy, clientMsgID)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
 		return
 	}
+	if clientMsgID != "" && s.store != nil {
+		_ = s.store.RecordDedup(clientMsgID, res)
+	}
 	writeJSON(w, http.StatusAccepted, res)
+}
+
+func (s *Server) handleListQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	if _, err := s.store.GetSession(sid); err != nil {
+		writeError(w, http.StatusNotFound, err.Error())
+		return
+	}
+	items, err := s.store.ListQueuedMessages(sid)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":   sid,
+		"items":        items,
+		"queued_count": len(items),
+	})
+}
+
+func (s *Server) handleEnqueueQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	var req struct {
+		Text            string   `json:"text"`
+		Prompt          string   `json:"prompt"`
+		Images          []string `json:"images"`
+		Attachments     []string `json:"attachments"`
+		ModelRef        string   `json:"model_ref"`
+		ModelID         string   `json:"model_id"`
+		ReasoningEffort string   `json:"reasoning_effort"`
+		ExecutionTier   string   `json:"execution_tier"`
+		ApprovalPolicy  string   `json:"approval_policy"`
+		ClientMsgID     string   `json:"client_msg_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	prompt := req.Prompt
+	if prompt == "" {
+		prompt = req.Text
+	}
+	modelRef := req.ModelRef
+	if modelRef == "" {
+		modelRef = req.ModelID
+	}
+	images := mergeUniqueStrings(req.Images, req.Attachments)
+	item, items, err := s.enqueueSessionMessage(sid, prompt, images, modelRef, req.ReasoningEffort, req.ExecutionTier, req.ApprovalPolicy, req.ClientMsgID)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"queued":     true,
+		"session_id": sid,
+		"queue_item": item,
+		"items":      items,
+	})
+}
+
+func (s *Server) handleEditQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	qid := r.PathValue("qid")
+	var req struct {
+		Prompt          *string   `json:"prompt"`
+		Text            *string   `json:"text"`
+		Images          *[]string `json:"images"`
+		Attachments     *[]string `json:"attachments"`
+		ModelRef        *string   `json:"model_ref"`
+		ModelID         *string   `json:"model_id"`
+		ReasoningEffort *string   `json:"reasoning_effort"`
+		ExecutionTier   *string   `json:"execution_tier"`
+		ApprovalPolicy  *string   `json:"approval_policy"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	promptPtr := req.Prompt
+	if promptPtr == nil {
+		promptPtr = req.Text
+	}
+	imagesPtr := req.Images
+	if imagesPtr == nil {
+		imagesPtr = req.Attachments
+	}
+	modelRefPtr := req.ModelRef
+	if modelRefPtr == nil {
+		modelRefPtr = req.ModelID
+	}
+	item, items, err := s.editQueuedMessage(sid, qid, protocol.QueuePatch{
+		Prompt:          promptPtr,
+		Images:          imagesPtr,
+		ModelRef:        modelRefPtr,
+		ReasoningEffort: req.ReasoningEffort,
+		ExecutionTier:   req.ExecutionTier,
+		ApprovalPolicy:  req.ApprovalPolicy,
+	})
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrQueueItemNotFound) || errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sid,
+		"queue_item": item,
+		"items":      items,
+	})
+}
+
+func (s *Server) handlePopQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	qid := r.PathValue("qid")
+	item, items, err := s.popQueuedMessage(sid, qid)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrQueueItemNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session_id": sid,
+		"queue_item": item,
+		"items":      items,
+	})
+}
+
+func (s *Server) handleDeleteQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	qid := r.PathValue("qid")
+	item, items, err := s.deleteQueuedMessage(sid, qid)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrQueueItemNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"deleted":    true,
+		"session_id": sid,
+		"queue_id":   qid,
+		"queue_item": item,
+		"items":      items,
+	})
+}
+
+func (s *Server) handleSteerQueueREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	sid := r.PathValue("sid")
+	qid := r.PathValue("qid")
+	res, err := s.steerQueuedMessage(r.Context(), sid, qid)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, protocol.ErrQueueItemNotFound) || errors.Is(err, protocol.ErrSessionNotFound) {
+			status = http.StatusNotFound
+		}
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleSteerREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -342,11 +534,12 @@ func (s *Server) handleSteerREST(w http.ResponseWriter, r *http.Request, _ *auth
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if err := s.steerSession(r.Context(), sid, req.TurnID, req.Text); err != nil {
+	res, err := s.steerSessionWithMode(r.Context(), sid, req.TurnID, req.Text)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleInterruptREST(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -3167,7 +3360,8 @@ func strFromAny(v any) string {
 
 func (s *Server) handleListBackgroundTerminals(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	sid := r.PathValue("sid")
-	if _, err := s.store.GetSession(sid); err != nil {
+	sess, err := s.store.GetSession(sid)
+	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
 			status = http.StatusNotFound
@@ -3181,6 +3375,10 @@ func (s *Server) handleListBackgroundTerminals(w http.ResponseWriter, r *http.Re
 
 	bw, ok := worker.(engine.BackgroundTerminalWorker)
 	if !ok {
+		if sess.EngineID != engine.EngineCodexAppServer && sess.EngineID != engine.EngineCodexExec {
+			writeError(w, http.StatusNotImplemented, fmt.Sprintf("background terminals (/ps) are not supported on %s sessions (supported on Codex CLI only)", sess.EngineID))
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"terminals": []map[string]any{}})
 		return
 	}
@@ -3202,7 +3400,8 @@ func (s *Server) handleTerminateBackgroundTerminal(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusBadRequest, "process_id is required")
 		return
 	}
-	if _, err := s.store.GetSession(sid); err != nil {
+	sess, err := s.store.GetSession(sid)
+	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
 			status = http.StatusNotFound
@@ -3216,6 +3415,10 @@ func (s *Server) handleTerminateBackgroundTerminal(w http.ResponseWriter, r *htt
 
 	bw, ok := worker.(engine.BackgroundTerminalWorker)
 	if !ok {
+		if sess.EngineID != engine.EngineCodexAppServer && sess.EngineID != engine.EngineCodexExec {
+			writeError(w, http.StatusNotImplemented, fmt.Sprintf("background terminals (/ps) are not supported on %s sessions (supported on Codex CLI only)", sess.EngineID))
+			return
+		}
 		writeError(w, http.StatusNotFound, "no active worker supporting background terminals")
 		return
 	}
@@ -3228,7 +3431,8 @@ func (s *Server) handleTerminateBackgroundTerminal(w http.ResponseWriter, r *htt
 
 func (s *Server) handleCleanBackgroundTerminals(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	sid := r.PathValue("sid")
-	if _, err := s.store.GetSession(sid); err != nil {
+	sess, err := s.store.GetSession(sid)
+	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
 			status = http.StatusNotFound
@@ -3245,6 +3449,9 @@ func (s *Server) handleCleanBackgroundTerminals(w http.ResponseWriter, r *http.R
 			writeError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+	} else if sess.EngineID != engine.EngineCodexAppServer && sess.EngineID != engine.EngineCodexExec {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf("background terminals (/ps) are not supported on %s sessions (supported on Codex CLI only)", sess.EngineID))
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

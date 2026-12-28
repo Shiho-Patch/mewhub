@@ -30,11 +30,11 @@ warn() { printf '[mewhub-install] WARNING: %s\n' "$*" >&2; }
 die()  { printf '[mewhub-install] ERROR: %s\n' "$*" >&2; exit 1; }
 
 agent_display_name() {
-  if [[ "$AGENT" == "claude" ]]; then
-    printf 'Claude Code'
-  else
-    printf 'Codex CLI'
-  fi
+  case "$AGENT" in
+    claude)   printf 'Claude Code' ;;
+    opencode) printf 'OpenCode' ;;
+    *)        printf 'Codex CLI' ;;
+  esac
 }
 
 usage() {
@@ -42,10 +42,11 @@ usage() {
 Usage: install-work.sh [OPTIONS]
 
 Options:
-  --agent <AGENT>        Agent runtime to install: codex or claude (default: codex)
-                         - codex:  port 8443, /opt/mewhub (or ~/.local/share/mewhub)
-                         - claude: port 8445, /opt/mewhub-claude (or ~/.local/share/mewhub-claude)
-  --port <PORT>          HTTPS/WSS listen port (default: 8443 for codex, 8445 for claude)
+  --agent <AGENT>        Agent runtime to install: codex, claude, or opencode (default: codex)
+                         - codex:    port 8443, /opt/mewhub (or ~/.local/share/mewhub)
+                         - claude:   port 8445, /opt/mewhub-claude (or ~/.local/share/mewhub-claude)
+                         - opencode: port 8447, /opt/mewhub-opencode (or ~/.local/share/mewhub-opencode)
+  --port <PORT>          HTTPS/WSS listen port (default: 8443 for codex, 8445 for claude, 8447 for opencode)
   --domain <DOMAIN>      Optional domain name for TLS certificate
   --mirror <PREFIX>      Optional GitHub download mirror prefix (e.g. https://ghproxy.net/)
   --channel <CHANNEL>    Release channel: stable or beta (default: stable)
@@ -65,7 +66,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --agent)
-      [[ $# -ge 2 ]] || die "--agent requires a value (codex or claude)"
+      [[ $# -ge 2 ]] || die "--agent requires a value (codex, claude, or opencode)"
       raw_agent="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
       case "$raw_agent" in
         codex|codex-cli|codex_cli)
@@ -74,8 +75,11 @@ while [[ $# -gt 0 ]]; do
         claude|claude-code|claude_code)
           AGENT="claude"
           ;;
+        opencode|open-code|open_code|opencode-ai)
+          AGENT="opencode"
+          ;;
         *)
-          die "Invalid --agent value: $2 (expected codex or claude)"
+          die "Invalid --agent value: $2 (expected codex, claude, or opencode)"
           ;;
       esac
       shift 2
@@ -187,6 +191,17 @@ detect_platform() {
         MEWHUB_HOME="/opt/mewhub-claude"
       else
         MEWHUB_HOME="${HOME}/.local/share/mewhub-claude"
+      fi
+    fi
+  elif [[ "$AGENT" == "opencode" ]]; then
+    if [[ "$PORT_EXPLICIT" == "false" ]]; then
+      PORT="8447"
+    fi
+    if [[ "$HOME_EXPLICIT" == "false" || -z "$MEWHUB_HOME" ]]; then
+      if [[ "$OS" == "linux" && "${EUID:-$(id -u)}" -eq 0 ]]; then
+        MEWHUB_HOME="/opt/mewhub-opencode"
+      else
+        MEWHUB_HOME="${HOME}/.local/share/mewhub-opencode"
       fi
     fi
   elif [[ -z "$MEWHUB_HOME" ]]; then
@@ -455,11 +470,11 @@ build_from_source_fallback() {
   )
   cp -R "$src_tmp/repo/server/templates/." "${rel_dir}/templates/" 2>/dev/null || true
   cp -R "$src_tmp/repo/server/pricing/." "${rel_dir}/pricing/" 2>/dev/null || true
-  if [[ "$AGENT" == "claude" ]]; then
-    printf '{"pack_version":"%s","pack_serial":1,"agent_kind":"claude"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json"
-  else
-    printf '{"pack_version":"%s","pack_serial":1,"codex_version":"external"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json"
-  fi
+  case "$AGENT" in
+    claude)   printf '{"pack_version":"%s","pack_serial":1,"agent_kind":"claude"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json" ;;
+    opencode) printf '{"pack_version":"%s","pack_serial":1,"agent_kind":"opencode"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json" ;;
+    *)        printf '{"pack_version":"%s","pack_serial":1,"codex_version":"external"}\n' "$PACK_VERSION" > "${rel_dir}/pack.json" ;;
+  esac
   rm -rf "$src_tmp"
   trap - RETURN
   RELEASE_DIR="$rel_dir"
@@ -766,6 +781,104 @@ install_claude_code_cli() {
   log "Verified Claude Code CLI: ${claude_ver} (${MEWHUB_HOME}/bin/claude)"
 }
 
+install_opencode_cli() {
+  resolve_toolchain_paths
+  export PATH="${BIN_DIR}:${NODE_ROOT}/bin:/usr/local/node/bin:${PATH}"
+
+  if ! node_is_ge_18 || ! command -v npm >/dev/null 2>&1; then
+    if [[ "$SKIP_TOOLCHAINS" == "true" ]]; then
+      warn "OpenCode CLI requires Node.js >= 18; installing Node.js v${NODE_VERSION} despite --skip-toolchains..."
+    else
+      log "Node.js >= 18 is missing or outdated; installing Node.js v${NODE_VERSION} for OpenCode CLI..."
+    fi
+    install_node_runtime "true"
+    export PATH="${BIN_DIR}:${NODE_ROOT}/bin:/usr/local/node/bin:${PATH}"
+    if ! node_is_ge_18 || ! command -v npm >/dev/null 2>&1; then
+      die "OpenCode CLI requires Node.js >= 18 and npm, but a compatible Node.js runtime could not be installed."
+    fi
+  fi
+
+  local npm_prefix_args=()
+  local effective_prefix=""
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    local cur_prefix
+    cur_prefix="$(npm prefix -g 2>/dev/null || true)"
+    if [[ -z "$cur_prefix" || ! -w "$cur_prefix" || ! -w "${cur_prefix}/lib/node_modules" || ! -w "${cur_prefix}/bin" ]]; then
+      mkdir -p "${HOME}/.local/bin" "${HOME}/.local/lib/node_modules"
+      effective_prefix="${HOME}/.local"
+      npm_prefix_args=(--prefix "$effective_prefix")
+      export PATH="${HOME}/.local/bin:${PATH}"
+    fi
+  fi
+
+  try_npm_pkg() {
+    local pkg="$1"
+    local npm_cmd=(npm install -g)
+    [[ ${#npm_prefix_args[@]} -gt 0 ]] && npm_cmd+=("${npm_prefix_args[@]}")
+    npm_cmd+=("$pkg")
+    if [[ -n "$MIRROR" ]]; then
+      "${npm_cmd[@]}" --registry=https://registry.npmmirror.com && return 0
+      warn "npmmirror install of ${pkg} failed; retrying with default npm registry..."
+      "${npm_cmd[@]}" && return 0
+    else
+      "${npm_cmd[@]}" && return 0
+      warn "Direct npm install of ${pkg} failed; retrying with --registry=https://registry.npmmirror.com..."
+      "${npm_cmd[@]}" --registry=https://registry.npmmirror.com && return 0
+    fi
+    return 1
+  }
+
+  local installed_pkg=""
+  log "Installing @opencode/cli@latest via npm..."
+  if try_npm_pkg "@opencode/cli@latest"; then
+    installed_pkg="@opencode/cli"
+  else
+    warn "@opencode/cli@latest install failed; falling back to opencode-ai@latest..."
+    if try_npm_pkg "opencode-ai@latest"; then
+      installed_pkg="opencode-ai"
+    fi
+  fi
+  [[ -n "$installed_pkg" ]] || die "Failed to install @opencode/cli@latest or opencode-ai@latest via npm."
+
+  local global_prefix
+  global_prefix="$(npm prefix -g 2>/dev/null || true)"
+  local postinstall_base="${effective_prefix:-$global_prefix}"
+  if [[ -n "$postinstall_base" && -f "${postinstall_base}/lib/node_modules/${installed_pkg}/postinstall.mjs" ]]; then
+    # npm v12+ may block postinstall scripts via allowScripts; run postinstall.mjs explicitly if needed.
+    if [[ ! -x "${postinstall_base}/bin/opencode" ]] || ! "${postinstall_base}/bin/opencode" --version >/dev/null 2>&1; then
+      log "Running ${installed_pkg} postinstall.mjs to finalize native binary..."
+      node "${postinstall_base}/lib/node_modules/${installed_pkg}/postinstall.mjs" || true
+    fi
+  fi
+
+  local opencode_bin=""
+  local cand
+  local candidates=()
+  [[ -n "$effective_prefix" ]] && candidates+=("${effective_prefix}/bin/opencode")
+  [[ -n "$global_prefix" ]] && candidates+=("${global_prefix}/bin/opencode")
+  candidates+=("${NODE_ROOT}/bin/opencode" "${HOME}/.opencode/bin/opencode" "$(command -v opencode 2>/dev/null || true)")
+  for cand in "${candidates[@]}"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      opencode_bin="$cand"
+      break
+    fi
+  done
+  [[ -n "$opencode_bin" ]] || die "OpenCode CLI installed via npm, but executable 'opencode' binary could not be located."
+
+  mkdir -p "${MEWHUB_HOME}/bin"
+  if [[ ! "$opencode_bin" -ef "${BIN_DIR}/opencode" ]]; then
+    ln -sf "$opencode_bin" "${BIN_DIR}/opencode"
+  fi
+  if [[ ! "$opencode_bin" -ef "${MEWHUB_HOME}/bin/opencode" ]]; then
+    ln -sf "$opencode_bin" "${MEWHUB_HOME}/bin/opencode"
+  fi
+
+  local opencode_ver
+  opencode_ver="$("${MEWHUB_HOME}/bin/opencode" --version 2>/dev/null)" \
+    || die "OpenCode CLI verification failed (${MEWHUB_HOME}/bin/opencode --version returned an error)."
+  log "Verified OpenCode CLI: ${opencode_ver} (${MEWHUB_HOME}/bin/opencode)"
+}
+
 main() {
   detect_platform
   detect_pkg_manager
@@ -842,7 +955,7 @@ main() {
     ln -sfn "$RELEASE_DIR" "${MEWHUB_HOME}/current"
   fi
 
-  # Expose mewhubctl (and mewhubctl-claude wrapper for Claude Code) on PATH without disturbing existing Codex installs.
+  # Expose mewhubctl (and mewhubctl-claude / mewhubctl-opencode wrappers) on PATH without disturbing existing Codex installs.
   if [[ -x "${MEWHUB_HOME}/current/bin/mewhubctl" ]]; then
     local ctl_bin_dir
     if [[ "${EUID:-$(id -u)}" -eq 0 && -d /usr/local/bin ]]; then
@@ -856,22 +969,25 @@ main() {
       ln -sf "${MEWHUB_HOME}/current/bin/mewhubctl" "${ctl_bin_dir}/mewhubctl"
     fi
 
-    if [[ "$AGENT" == "claude" ]]; then
-      local quoted_home
+    if [[ "$AGENT" == "claude" || "$AGENT" == "opencode" ]]; then
+      local quoted_home wrapper_path
       quoted_home="$(printf '%q' "$MEWHUB_HOME")"
-      cat >"${ctl_bin_dir}/mewhubctl-claude" <<EOF
+      wrapper_path="${ctl_bin_dir}/mewhubctl-${AGENT}"
+      cat >"$wrapper_path" <<EOF
 #!/usr/bin/env bash
 export MEWHUB_HOME=${quoted_home}
-exec ${quoted_home}/current/bin/mewhubctl --home ${quoted_home} --agent claude "\$@"
+exec ${quoted_home}/current/bin/mewhubctl --home ${quoted_home} --agent ${AGENT} "\$@"
 EOF
-      chmod 0755 "${ctl_bin_dir}/mewhubctl-claude"
-      log "Installed wrapper command: ${ctl_bin_dir}/mewhubctl-claude"
+      chmod 0755 "$wrapper_path"
+      log "Installed wrapper command: ${wrapper_path}"
     fi
   fi
 
   install_dev_toolchains
   if [[ "$AGENT" == "claude" ]]; then
     install_claude_code_cli
+  elif [[ "$AGENT" == "opencode" ]]; then
+    install_opencode_cli
   fi
 
   local ctl_bin="${MEWHUB_HOME}/current/bin/mewhubctl"

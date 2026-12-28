@@ -23,10 +23,12 @@ const (
 
 	DefaultListenAddr     = "0.0.0.0"
 	DefaultListenPort     = 8443
-	AgentKindCodex        = "codex"
-	AgentKindClaude       = "claude"
-	DefaultCodexListenPort  = 8443
-	DefaultClaudeListenPort = 8445
+	AgentKindCodex            = "codex"
+	AgentKindClaude           = "claude"
+	AgentKindOpenCode         = "opencode"
+	DefaultCodexListenPort    = 8443
+	DefaultClaudeListenPort   = 8445
+	DefaultOpenCodeListenPort = 8447
 	DefaultVaultMode      = "machine_sealed"
 	DefaultApprovalPolicy = "ask"
 	DefaultUpdateChannel           = "stable"
@@ -39,11 +41,13 @@ const (
 	DefaultIdleSleepSec            = 900
 )
 
-// NormalizeAgentKind canonicalizes an agent kind identifier to "claude" or "codex".
+// NormalizeAgentKind canonicalizes an agent kind identifier to "codex", "claude", or "opencode".
 func NormalizeAgentKind(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "claude", "claude-code", "claude_code":
 		return AgentKindClaude
+	case "opencode", "open-code", "open_code", "opencode-ai":
+		return AgentKindOpenCode
 	default:
 		return AgentKindCodex
 	}
@@ -51,18 +55,26 @@ func NormalizeAgentKind(raw string) string {
 
 // DefaultEngineForAgentKind returns the default engine ID for the normalized agent kind.
 func DefaultEngineForAgentKind(kind string) string {
-	if NormalizeAgentKind(kind) == AgentKindClaude {
+	switch NormalizeAgentKind(kind) {
+	case AgentKindClaude:
 		return "claude-code"
+	case AgentKindOpenCode:
+		return "opencode"
+	default:
+		return "codex-appserver"
 	}
-	return "codex-appserver"
 }
 
 // DefaultPortForAgentKind returns the default public HTTPS/WSS listen port for the agent kind.
 func DefaultPortForAgentKind(kind string) int {
-	if NormalizeAgentKind(kind) == AgentKindClaude {
+	switch NormalizeAgentKind(kind) {
+	case AgentKindClaude:
 		return DefaultClaudeListenPort
+	case AgentKindOpenCode:
+		return DefaultOpenCodeListenPort
+	default:
+		return DefaultCodexListenPort
 	}
-	return DefaultCodexListenPort
 }
 
 // WatchdogSafePortForListenPort returns the loopback safe-mode status port paired with listenPort.
@@ -122,22 +134,26 @@ func DefaultHomeForAgent(agentKind, goos string, euid int) string {
 	return ResolvePathsForAgent("", agentKind, goos, euid).HomeDir
 }
 
-// ResolvePathsForAgent resolves paths for either Codex (backward-compatible) or Claude Code instances.
-// When envHome is empty and agentKind normalizes to "claude", it uses /opt/mewhub-claude (with data under it)
-// on Linux root, or ~/.local/share/mewhub-claude otherwise.
+// ResolvePathsForAgent resolves paths for Codex (backward-compatible), Claude Code, or OpenCode instances.
+// When envHome is empty and agentKind normalizes to "claude" or "opencode", it uses
+// /opt/mewhub-<kind> (with data under it) on Linux root, or ~/.local/share/mewhub-<kind> otherwise.
 func ResolvePathsForAgent(envHome, agentKind, goos string, euid int) Paths {
-	if strings.TrimSpace(envHome) == "" && NormalizeAgentKind(agentKind) == AgentKindClaude {
-		var homeDir string
-		if goos == "linux" && euid == 0 {
-			homeDir = "/opt/mewhub-claude"
-		} else {
-			userHome, err := os.UserHomeDir()
-			if err != nil || userHome == "" {
-				userHome = "."
+	if strings.TrimSpace(envHome) == "" {
+		normalized := NormalizeAgentKind(agentKind)
+		if normalized == AgentKindClaude || normalized == AgentKindOpenCode {
+			dirName := "mewhub-" + normalized
+			var homeDir string
+			if goos == "linux" && euid == 0 {
+				homeDir = "/opt/" + dirName
+			} else {
+				userHome, err := os.UserHomeDir()
+				if err != nil || userHome == "" {
+					userHome = "."
+				}
+				homeDir = filepath.Join(userHome, ".local", "share", dirName)
 			}
-			homeDir = filepath.Join(userHome, ".local", "share", "mewhub-claude")
+			return buildPaths(homeDir, filepath.Join(homeDir, "data"))
 		}
-		return buildPaths(homeDir, filepath.Join(homeDir, "data"))
 	}
 	return ResolvePathsWithEnv(envHome, goos, euid)
 }
@@ -184,10 +200,13 @@ func buildPaths(homeDir, dataDir string) Paths {
 
 // ServiceSlugForInstance returns the systemd/launchd service name suffix for an instance.
 // It returns "" for the default Codex home, "claude" for the default Claude home or Claude agent,
-// or a sanitized basename slug for custom homes.
+// "opencode" for the default OpenCode home or OpenCode agent, or a sanitized basename slug for custom homes.
 func ServiceSlugForInstance(homeDir, agentKind string) string {
-	if NormalizeAgentKind(agentKind) == AgentKindClaude {
+	switch NormalizeAgentKind(agentKind) {
+	case AgentKindClaude:
 		return AgentKindClaude
+	case AgentKindOpenCode:
+		return AgentKindOpenCode
 	}
 	cleaned := strings.TrimSpace(homeDir)
 	if cleaned == "" {
@@ -198,16 +217,20 @@ func ServiceSlugForInstance(homeDir, agentKind string) string {
 		return ""
 	}
 	userHome, _ := os.UserHomeDir()
-	var defaultUserCodex, defaultUserClaude string
+	var defaultUserCodex, defaultUserClaude, defaultUserOpenCode string
 	if userHome != "" {
 		defaultUserCodex = filepath.Join(userHome, ".local", "share", "mewhub")
 		defaultUserClaude = filepath.Join(userHome, ".local", "share", "mewhub-claude")
+		defaultUserOpenCode = filepath.Join(userHome, ".local", "share", "mewhub-opencode")
 	}
 	if cleaned == "/opt/mewhub" || (defaultUserCodex != "" && cleaned == defaultUserCodex) {
 		return ""
 	}
 	if cleaned == "/opt/mewhub-claude" || (defaultUserClaude != "" && cleaned == defaultUserClaude) {
 		return AgentKindClaude
+	}
+	if cleaned == "/opt/mewhub-opencode" || (defaultUserOpenCode != "" && cleaned == defaultUserOpenCode) {
+		return AgentKindOpenCode
 	}
 	return sanitizeServiceSlug(filepath.Base(cleaned))
 }

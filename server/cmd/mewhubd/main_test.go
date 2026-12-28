@@ -23,7 +23,7 @@ func TestResolveDaemonAgentKindAndRegistration(t *testing.T) {
 	// Default Codex instance registers Codex adapters and NOT claude-code.
 	codexCfg := config.DefaultConfig()
 	updCodex := updater.NewManager(home, "2.3.2", "0.180.0", "stable", "", nil, nil)
-	regCodex, kindCodex, defCodex, _ := registerEnginesForAgent(context.Background(), paths, codexCfg, updCodex)
+	regCodex, kindCodex, defCodex, _, _ := registerEnginesForAgent(context.Background(), paths, codexCfg, updCodex)
 	if kindCodex != config.AgentKindCodex || defCodex != engine.EngineCodexAppServer {
 		t.Fatalf("unexpected codex resolution: kind=%q def=%q", kindCodex, defCodex)
 	}
@@ -44,7 +44,7 @@ func TestResolveDaemonAgentKindAndRegistration(t *testing.T) {
 	claudeCfg := config.DefaultConfig()
 	claudeCfg.DefaultEngine = engine.EngineClaudeCode
 	updClaude := updater.NewManager(home, "2.3.2", "0.180.0", "stable", "", nil, nil)
-	regClaude, kindClaude, defClaude, _ := registerEnginesForAgent(context.Background(), paths, claudeCfg, updClaude)
+	regClaude, kindClaude, defClaude, _, _ := registerEnginesForAgent(context.Background(), paths, claudeCfg, updClaude)
 	if kindClaude != config.AgentKindClaude || defClaude != engine.EngineClaudeCode {
 		t.Fatalf("unexpected claude resolution: kind=%q def=%q", kindClaude, defClaude)
 	}
@@ -63,7 +63,49 @@ func TestResolveDaemonAgentKindAndRegistration(t *testing.T) {
 	if _, ok := regClaude.Get(engine.EngineMock); !ok {
 		t.Fatalf("expected mock adapter registered on claude instance")
 	}
-	if st := updClaude.Status(); st.AgentKind != config.AgentKindClaude {
+	if st := updClaude.Status(); st.AgentKind != config.AgentKindClaude || st.CodexVersion != "" {
 		t.Fatalf("unexpected claude updater status: %+v", st)
+	}
+	if _, ok := regCodex.Get(engine.EngineOpenCode); ok {
+		t.Fatalf("did not expect opencode registered on codex instance")
+	}
+	if _, ok := regClaude.Get(engine.EngineOpenCode); ok {
+		t.Fatalf("did not expect opencode registered on claude instance")
+	}
+
+	// Dedicated OpenCode instance registers OpenCodeAdapter and NOT codex/claude-code.
+	ocCfg := config.DefaultConfig()
+	ocCfg.DefaultEngine = engine.EngineOpenCode
+	updOC := updater.NewManager(home, "2.5.0", "0.180.0", "stable", "", nil, nil)
+	regOC, kindOC, defOC, _, ocVer := registerEnginesForAgent(context.Background(), paths, ocCfg, updOC)
+	if kindOC != config.AgentKindOpenCode || defOC != engine.EngineOpenCode {
+		t.Fatalf("unexpected opencode resolution: kind=%q def=%q", kindOC, defOC)
+	}
+	if _, ok := regOC.Get(engine.EngineOpenCode); !ok {
+		t.Fatalf("expected opencode registered on opencode instance")
+	}
+	if _, ok := regOC.Get(engine.EngineCodexAppServer); ok {
+		t.Fatalf("did not expect codex-appserver registered on opencode instance")
+	}
+	if _, ok := regOC.Get(engine.EngineCodexExec); ok {
+		t.Fatalf("did not expect codex-exec registered on opencode instance")
+	}
+	if _, ok := regOC.Get(engine.EngineClaudeCode); ok {
+		t.Fatalf("did not expect claude-code registered on opencode instance")
+	}
+	if _, ok := regOC.Get(engine.EngineShell); !ok {
+		t.Fatalf("expected shell adapter registered on opencode instance")
+	}
+	if _, ok := regOC.Get(engine.EngineMock); !ok {
+		t.Fatalf("expected mock adapter registered on opencode instance")
+	}
+	if st := updOC.Status(); st.AgentKind != config.AgentKindOpenCode || st.OpenCodeVersion != ocVer || st.CodexVersion != "" {
+		t.Fatalf("unexpected opencode updater status: %+v (ocVer=%q)", st, ocVer)
+	}
+	if got, err := parseAgentFlag("open-code"); err != nil || got != config.AgentKindOpenCode {
+		t.Fatalf("parseAgentFlag(open-code) = (%q, %v), want opencode", got, err)
+	}
+	if _, err := parseAgentFlag("unknown"); err == nil {
+		t.Fatalf("expected error for unknown --agent flag")
 	}
 }

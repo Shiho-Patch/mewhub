@@ -72,6 +72,12 @@ class _WorkPageState extends State<WorkPage> {
   String? _selectedDiffPath;
   WorkSessionController? _boundController;
   final Set<String> _expandedBlockIds = <String>{};
+  List<WorkTimelineEntry>? _cachedRawEntries;
+  int _cachedRawEntriesLength = -1;
+  WorkTimelineEntry? _cachedLastEntry;
+  List<WorkAgentInfo> _cachedAgentsSnapshot = const [];
+  String? _cachedTimelineSessionId;
+  List<_TimelineBlock> _cachedBlocks = const [];
   List<WorkComposerAttachment> _pendingAttachments = const [];
   List<String> _workspaceFiles = const [];
   String? _workspaceFilesCacheKey;
@@ -99,6 +105,12 @@ class _WorkPageState extends State<WorkPage> {
     _boundController?.addListener(_onControllerChanged);
     if (prevSessionId != controller?.session.id) {
       _expandedBlockIds.clear();
+      _cachedRawEntries = null;
+      _cachedRawEntriesLength = -1;
+      _cachedLastEntry = null;
+      _cachedAgentsSnapshot = const [];
+      _cachedTimelineSessionId = null;
+      _cachedBlocks = const [];
       _pendingAttachments = const [];
       final nextKey = _currentWorkspaceCacheKey(controller);
       if (nextKey != _workspaceFilesCacheKey) {
@@ -470,7 +482,7 @@ class _WorkPageState extends State<WorkPage> {
         await _handleVisualCompatSlash(work, invocation);
         return;
       }
-      if (activeEngine.id == WorkCodingEngine.claudeCode.id &&
+      if (!_supportsBackgroundTerminals(activeEngine) &&
           invocation.kind == WorkSlashInvocationKind.skillOrPassthrough &&
           const {'ps', 'terminals', 'bg'}.contains(invocation.commandName)) {
         if (mounted) {
@@ -494,6 +506,38 @@ class _WorkPageState extends State<WorkPage> {
       });
     }
     await controller.sendTurn(prompt, attachments: readyPaths);
+    _toastControllerError(controller);
+  }
+
+  bool _supportsBackgroundTerminals(WorkCodingEngine engine) => engine.id == WorkCodingEngine.codex.id;
+
+  void _toastControllerError(WorkSessionController controller) {
+    if (!mounted) return;
+    final err = controller.lastError?.trim() ?? '';
+    if (err.isNotEmpty) {
+      toast(context, err, error: true);
+    }
+  }
+
+  Future<void> _steerQueuedMessage(WorkSessionController controller, String queueId) async {
+    await controller.steerQueuedMessage(queueId);
+    _toastControllerError(controller);
+  }
+
+  Future<void> _editQueuedMessage(WorkSessionController controller, WorkQueuedMessage item) async {
+    final popped = await controller.popQueuedMessage(item.queueId);
+    if (popped == null) {
+      _toastControllerError(controller);
+      return;
+    }
+    if (mounted) {
+      _composerKey.currentState?.setText(popped.prompt);
+    }
+  }
+
+  Future<void> _deleteQueuedMessage(WorkSessionController controller, String queueId) async {
+    await controller.deleteQueuedMessage(queueId);
+    _toastControllerError(controller);
   }
 
   WorkCodingEngine _resolveActiveEngine(WorkNode? activeNode, WorkSession? activeSession) =>
@@ -502,20 +546,21 @@ class _WorkPageState extends State<WorkPage> {
       : (activeNode?.codingEngine ?? WorkCodingEngine.codex);
 
   String _resolveProviderRoute(AppSettings settings, String modelRef, WorkCodingEngine engine) {
+    final usesVaultBridge = engine.id == WorkCodingEngine.claudeCode.id || engine.id == WorkCodingEngine.openCode.id;
     final trimmed = modelRef.trim();
     if (trimmed.contains('/')) {
       final providerId = trimmed.split('/').first.trim();
       for (final p in settings.providers) {
         if (p.id == providerId) {
           final name = p.name.trim().isNotEmpty ? p.name.trim() : p.id;
-          return engine.id == WorkCodingEngine.claudeCode.id ? '$name · Vault Bridge' : name;
+          return usesVaultBridge ? '$name · Vault Bridge' : name;
         }
       }
       if (providerId.isNotEmpty) {
-        return engine.id == WorkCodingEngine.claudeCode.id ? '$providerId · Vault Bridge' : providerId;
+        return usesVaultBridge ? '$providerId · Vault Bridge' : providerId;
       }
     }
-    return engine.id == WorkCodingEngine.claudeCode.id ? 'Zero-Leak Vault Bridge' : engine.shortName;
+    return usesVaultBridge ? 'Zero-Leak Vault Bridge' : engine.shortName;
   }
 
   Future<void> _showUndoTurnDialog(WorkSessionController controller) async {
@@ -650,6 +695,7 @@ class _WorkPageState extends State<WorkPage> {
           await target.sendTurn(
             'Draft a clear step-by-step implementation plan before making any code edits:\n\n${invocation.args}',
           );
+          _toastControllerError(target);
         } else {
           if (controller != null) {
             await controller.updateApprovalPolicy(WorkApprovalPolicy.plan);
@@ -669,6 +715,7 @@ class _WorkPageState extends State<WorkPage> {
               ? 'Inspect this repository and initialize or update a concise CLAUDE.md covering project layout, tech stack, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.'
               : 'Inspect this repository and initialize or update a concise AGENTS.md covering project layout, architecture, build/test commands, and coding conventions. Keep it direct, practical, and engineering-focused without redundant confirmation gates.',
         );
+        _toastControllerError(target);
       case WorkSlashCommandId.doctor:
         if (node == null) {
           if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
@@ -778,7 +825,7 @@ class _WorkPageState extends State<WorkPage> {
           });
         }
       case WorkSlashCommandId.ps:
-        if (isClaude) {
+        if (!_supportsBackgroundTerminals(engine)) {
           if (mounted) {
             toast(
               context,
@@ -937,12 +984,6 @@ class _WorkPageState extends State<WorkPage> {
     }
   }
 
-  Future<void> _steerTurn(WorkAppState work, String instruction) async {
-    final controller = work.activeSessionController;
-    if (controller == null) return;
-    await controller.steerTurn(instruction);
-  }
-
   Future<void> _sendReviewFeedback(WorkAppState work, String feedback) async {
     final controller = await _ensureActiveController(work);
     if (controller == null) return;
@@ -951,6 +992,7 @@ class _WorkPageState extends State<WorkPage> {
     } else {
       await controller.sendTurn(feedback);
     }
+    _toastControllerError(controller);
     if (mounted && _inspectorOpen) {
       setState(() => _inspectorOpen = false);
     }
@@ -2137,15 +2179,11 @@ class _WorkPageState extends State<WorkPage> {
     final showVersionBanner =
         !showLiveUpdate && assessment.hasMismatch && !work.isVersionNoticeDismissed(activeNode.id, noticeKey);
     final effectiveWid = isNoProject ? '.' : workspacePath;
-    final blocks = _groupTimelineEntries(
+    final blocks = _getMemoizedTimelineBlocks(
       entries,
       controller?.agents ?? const <WorkAgentInfo>[],
       currentSessionId: controller?.session.id,
     );
-    final missionAgentLabel = [
-      if (activeNode.name.trim().isNotEmpty) activeNode.name.trim(),
-      if (engineLabel.trim().isNotEmpty) engineLabel.trim(),
-    ].join(' · ');
 
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -2236,8 +2274,7 @@ class _WorkPageState extends State<WorkPage> {
               steps: planSteps,
               sessionState: sessionState,
               startedAt: controller?.session.updatedAt,
-              agentLabel: missionAgentLabel,
-              onSteer: isRunning ? (text) => _steerTurn(work, text) : null,
+              onStop: isRunning && controller != null ? () => unawaited(_showKillSwitchSheet(work, controller)) : null,
             ),
           ),
           Expanded(
@@ -2251,6 +2288,7 @@ class _WorkPageState extends State<WorkPage> {
                       node: activeNode,
                       workspacePath: isNoProject ? '' : workspacePath,
                       engineLabel: engineLabel,
+                      engineId: engineId,
                       onPickStarter: (prompt) => _composerKey.currentState?.setText(prompt),
                     ),
                   )
@@ -2260,17 +2298,16 @@ class _WorkPageState extends State<WorkPage> {
                     keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                     slivers: [
                       const SliverPadding(padding: EdgeInsets.only(top: 6)),
-                      for (final block in blocks)
-                        _buildTimelineBlockSliver(
-                          context: context,
-                          work: work,
-                          controller: controller,
-                          activeNode: activeNode,
-                          effectiveWid: effectiveWid,
-                          isGitWorkspace: isGitWorkspace,
-                          block: block,
-                          hasPermanentInspector: hasPermanentInspector,
-                        ),
+                      ..._buildTimelineSlivers(
+                        context: context,
+                        work: work,
+                        controller: controller,
+                        activeNode: activeNode,
+                        effectiveWid: effectiveWid,
+                        isGitWorkspace: isGitWorkspace,
+                        blocks: blocks,
+                        hasPermanentInspector: hasPermanentInspector,
+                      ),
                       const SliverPadding(padding: EdgeInsets.only(bottom: 14)),
                     ],
                   ),
@@ -2293,9 +2330,12 @@ class _WorkPageState extends State<WorkPage> {
               engineId: engineId,
               modelLabel: _resolveModelDisplay(context, work, controller, activeNode),
               pendingOutbox: outbox,
+              cloudQueue: controller?.cloudQueue ?? const [],
+              onSteerQueued: controller == null ? null : (queueId) => _steerQueuedMessage(controller, queueId),
+              onEditQueued: controller == null ? null : (item) => _editQueuedMessage(controller, item),
+              onDeleteQueued: controller == null ? null : (queueId) => _deleteQueuedMessage(controller, queueId),
               sendOnEnter: sendOnEnter,
               onSend: (text) => _sendPrompt(work, text),
-              onSteer: (text) => _steerTurn(work, text),
               onKillSwitch: () => unawaited(_showKillSwitchSheet(work, controller)),
               onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
               onExecutionTierChanged: (tier) => unawaited(_updateExecutionTier(work, controller, activeNode, tier)),
@@ -2318,12 +2358,181 @@ class _WorkPageState extends State<WorkPage> {
     );
   }
 
+  List<_TimelineBlock> _getMemoizedTimelineBlocks(
+    List<WorkTimelineEntry> entries,
+    List<WorkAgentInfo> agents, {
+    String? currentSessionId,
+  }) {
+    final lastEntry = entries.isEmpty ? null : entries.last;
+    final agentsMatch = _agentsSnapshotMatches(agents, _cachedAgentsSnapshot);
+    if (identical(entries, _cachedRawEntries) &&
+        entries.length == _cachedRawEntriesLength &&
+        identical(lastEntry, _cachedLastEntry) &&
+        _cachedTimelineSessionId == currentSessionId &&
+        agentsMatch) {
+      return _cachedBlocks;
+    }
+    final nextBlocks = _groupTimelineEntries(entries, agents, currentSessionId: currentSessionId);
+    _cachedRawEntries = entries;
+    _cachedRawEntriesLength = entries.length;
+    _cachedLastEntry = lastEntry;
+    _cachedAgentsSnapshot = List<WorkAgentInfo>.unmodifiable(agents);
+    _cachedTimelineSessionId = currentSessionId;
+    _cachedBlocks = nextBlocks;
+    return nextBlocks;
+  }
+
+  bool _agentsSnapshotMatches(List<WorkAgentInfo> a, List<WorkAgentInfo> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      final left = a[i];
+      final right = b[i];
+      if (!identical(left, right) &&
+          (left.agentId != right.agentId || left.status != right.status || left.updatedAtMs != right.updatedAtMs)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _isStickyExpandedBlock(_TimelineBlock block) {
+    if (!_expandedBlockIds.contains(block.id)) return false;
+    return switch (block) {
+      _AgentGroupTimelineBlock() => true,
+      _ActivityGroupTimelineBlock() => true,
+      _EntryTimelineBlock(:final entry) => switch (entry) {
+        ToolCallEntry() => true,
+        ExplorationGroupEntry() => true,
+        ReasoningEntry(:final text, :final completed) => text.trim().isNotEmpty || !completed,
+        _ => false,
+      },
+    };
+  }
+
+  List<Widget> _buildTimelineSlivers({
+    required BuildContext context,
+    required WorkAppState work,
+    required WorkSessionController? controller,
+    required WorkNode activeNode,
+    required String effectiveWid,
+    required bool isGitWorkspace,
+    required List<_TimelineBlock> blocks,
+    required bool hasPermanentInspector,
+  }) {
+    final slivers = <Widget>[];
+    var runStart = 0;
+
+    void flushNonStickyRun(int endExclusive) {
+      if (endExclusive <= runStart) return;
+      final run = blocks.sublist(runStart, endExclusive);
+      slivers.add(
+        SliverList.builder(
+          itemCount: run.length,
+          itemBuilder: (ctx, idx) {
+            final block = run[idx];
+            return RepaintBoundary(
+              key: ValueKey('timeline-block-${block.id}'),
+              child: _wrapReadableSliverChild(
+                _buildNonStickyTimelineBlock(
+                  context: ctx,
+                  work: work,
+                  controller: controller,
+                  activeNode: activeNode,
+                  effectiveWid: effectiveWid,
+                  isGitWorkspace: isGitWorkspace,
+                  block: block,
+                  hasPermanentInspector: hasPermanentInspector,
+                ),
+              ),
+            );
+          },
+        ),
+      );
+    }
+
+    for (var i = 0; i < blocks.length; i++) {
+      final block = blocks[i];
+      if (_isStickyExpandedBlock(block)) {
+        flushNonStickyRun(i);
+        slivers.add(
+          _buildStickyExpandedBlockSliver(
+            context: context,
+            work: work,
+            controller: controller,
+            activeNode: activeNode,
+            effectiveWid: effectiveWid,
+            isGitWorkspace: isGitWorkspace,
+            block: block,
+            hasPermanentInspector: hasPermanentInspector,
+          ),
+        );
+        runStart = i + 1;
+      }
+    }
+    flushNonStickyRun(blocks.length);
+    return slivers;
+  }
+
   Widget _wrapReadableSliverChild(Widget child) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 14),
     child: MewReadableColumn(maxWidth: kReadableWorkMaxWidth, child: child),
   );
 
-  Widget _buildTimelineBlockSliver({
+  Widget _buildNonStickyTimelineBlock({
+    required BuildContext context,
+    required WorkAppState work,
+    required WorkSessionController? controller,
+    required WorkNode activeNode,
+    required String effectiveWid,
+    required bool isGitWorkspace,
+    required _TimelineBlock block,
+    required bool hasPermanentInspector,
+  }) => switch (block) {
+    _AgentGroupTimelineBlock(:final groupId, :final agents) => WorkAgentGroupCard(
+      agents: agents,
+      groupId: groupId,
+      expanded: false,
+      onToggleExpanded: () => _toggleExpandedBlock(block.id),
+      onOpenAgent: (agent) => _openSubagentChat(work, controller, agent),
+    ),
+    _ActivityGroupTimelineBlock(:final groupId, :final entries) => WorkActivityGroupCard(
+      entries: entries,
+      groupId: groupId,
+      expanded: false,
+      onToggleExpanded: () => _toggleExpandedBlock(block.id),
+      onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
+    ),
+    _EntryTimelineBlock(:final entry) => switch (entry) {
+      ToolCallEntry(:final call) => WorkShellCard(
+        call: call,
+        expanded: false,
+        onToggleExpanded: () => _toggleExpandedBlock(block.id),
+      ),
+      ExplorationGroupEntry(:final group) => ExplorationGroupCard(
+        group: group,
+        expanded: false,
+        onToggleExpanded: () => _toggleExpandedBlock(block.id),
+      ),
+      ReasoningEntry() when entry.text.trim().isEmpty && entry.completed => const SizedBox.shrink(),
+      ReasoningEntry() => WorkReasoningTile(
+        entry: entry,
+        expanded: false,
+        onToggleExpanded: () => _toggleExpandedBlock(block.id),
+      ),
+      _ => _buildTimelineEntry(
+        context,
+        work,
+        controller,
+        activeNode,
+        effectiveWid,
+        isGitWorkspace,
+        entry,
+        hasPermanentInspector,
+      ),
+    },
+  };
+
+  Widget _buildStickyExpandedBlockSliver({
     required BuildContext context,
     required WorkAppState work,
     required WorkSessionController? controller,
@@ -2337,7 +2546,6 @@ class _WorkPageState extends State<WorkPage> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final isExpanded = _expandedBlockIds.contains(block.id);
 
     Widget buildSticky({
       required String summary,
@@ -2369,26 +2577,15 @@ class _WorkPageState extends State<WorkPage> {
           ),
         ),
         SliverToBoxAdapter(
-          child: _wrapReadableSliverChild(SizedBox(width: double.infinity, child: expandedBody)),
+          child: RepaintBoundary(
+            child: _wrapReadableSliverChild(SizedBox(width: double.infinity, child: expandedBody)),
+          ),
         ),
       ],
     );
 
     switch (block) {
       case _AgentGroupTimelineBlock(:final groupId, :final agents):
-        if (!isExpanded) {
-          return SliverToBoxAdapter(
-            child: _wrapReadableSliverChild(
-              WorkAgentGroupCard(
-                agents: agents,
-                groupId: groupId,
-                expanded: false,
-                onToggleExpanded: () => _toggleExpandedBlock(block.id),
-                onOpenAgent: (agent) => _openSubagentChat(work, controller, agent),
-              ),
-            ),
-          );
-        }
         final anyRunning = agents.any((a) => a.isActive);
         return buildSticky(
           summary: workAgentGroupSummary(agents),
@@ -2412,19 +2609,6 @@ class _WorkPageState extends State<WorkPage> {
           ),
         );
       case _ActivityGroupTimelineBlock(:final groupId, :final entries):
-        if (!isExpanded) {
-          return SliverToBoxAdapter(
-            child: _wrapReadableSliverChild(
-              WorkActivityGroupCard(
-                entries: entries,
-                groupId: groupId,
-                expanded: false,
-                onToggleExpanded: () => _toggleExpandedBlock(block.id),
-                onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
-              ),
-            ),
-          );
-        }
         final anyRunning = entries.any(workActivityEntryIsRunning);
         final anyError = entries.any(workActivityEntryIsError);
         return buildSticky(
@@ -2456,13 +2640,6 @@ class _WorkPageState extends State<WorkPage> {
         switch (entry) {
           case ToolCallEntry():
             final call = entry.call;
-            if (!isExpanded) {
-              return SliverToBoxAdapter(
-                child: _wrapReadableSliverChild(
-                  WorkShellCard(call: call, expanded: false, onToggleExpanded: () => _toggleExpandedBlock(block.id)),
-                ),
-              );
-            }
             return buildSticky(
               summary: workShellSummary(call),
               icon: workToolKindIcon(call.kind),
@@ -2484,17 +2661,6 @@ class _WorkPageState extends State<WorkPage> {
             );
           case ExplorationGroupEntry():
             final group = entry.group;
-            if (!isExpanded) {
-              return SliverToBoxAdapter(
-                child: _wrapReadableSliverChild(
-                  ExplorationGroupCard(
-                    group: group,
-                    expanded: false,
-                    onToggleExpanded: () => _toggleExpandedBlock(block.id),
-                  ),
-                ),
-              );
-            }
             return buildSticky(
               summary: workExplorationSummary(group),
               icon: Icons.travel_explore_rounded,
@@ -2513,20 +2679,6 @@ class _WorkPageState extends State<WorkPage> {
               ),
             );
           case ReasoningEntry():
-            if (entry.text.trim().isEmpty && entry.completed) {
-              return const SliverToBoxAdapter(child: SizedBox.shrink());
-            }
-            if (!isExpanded) {
-              return SliverToBoxAdapter(
-                child: _wrapReadableSliverChild(
-                  WorkReasoningTile(
-                    entry: entry,
-                    expanded: false,
-                    onToggleExpanded: () => _toggleExpandedBlock(block.id),
-                  ),
-                ),
-              );
-            }
             final thinking = !entry.completed;
             return buildSticky(
               summary: workReasoningSummary(entry),
@@ -2545,16 +2697,18 @@ class _WorkPageState extends State<WorkPage> {
             );
           default:
             return SliverToBoxAdapter(
-              child: _wrapReadableSliverChild(
-                _buildTimelineEntry(
-                  context,
-                  work,
-                  controller,
-                  activeNode,
-                  effectiveWid,
-                  isGitWorkspace,
-                  entry,
-                  hasPermanentInspector,
+              child: RepaintBoundary(
+                child: _wrapReadableSliverChild(
+                  _buildTimelineEntry(
+                    context,
+                    work,
+                    controller,
+                    activeNode,
+                    effectiveWid,
+                    isGitWorkspace,
+                    entry,
+                    hasPermanentInspector,
+                  ),
                 ),
               ),
             );
@@ -2725,7 +2879,7 @@ class _WorkPageState extends State<WorkPage> {
   }) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
-    final isCodex = engine.id != WorkCodingEngine.claudeCode.id;
+    final isCodex = _supportsBackgroundTerminals(engine);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -3566,12 +3720,14 @@ class _WorkEmptySessionStage extends StatelessWidget {
     required this.node,
     required this.workspacePath,
     required this.engineLabel,
+    this.engineId = '',
     required this.onPickStarter,
   });
 
   final WorkNode node;
   final String workspacePath;
   final String engineLabel;
+  final String engineId;
   final ValueChanged<String> onPickStarter;
 
   @override
@@ -3579,7 +3735,18 @@ class _WorkEmptySessionStage extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final cliVersion = node.activeAgentCliVersion.trim();
-    final isClaude = engineLabel == WorkCodingEngine.claudeCode.shortName;
+    final deployAgent = engineId.trim().isNotEmpty
+        ? WorkDeployAgent.fromEngineId(engineId)
+        : (engineLabel == WorkCodingEngine.claudeCode.shortName
+              ? WorkDeployAgent.claude
+              : (engineLabel == WorkCodingEngine.openCode.shortName
+                    ? WorkDeployAgent.opencode
+                    : WorkDeployAgent.codex));
+    final agentIcon = switch (deployAgent) {
+      WorkDeployAgent.claude => Icons.auto_awesome_outlined,
+      WorkDeployAgent.opencode => Icons.code_rounded,
+      WorkDeployAgent.codex => Icons.terminal_rounded,
+    };
     final agentPillLabel = cliVersion.isNotEmpty ? '$engineLabel $cliVersion' : engineLabel;
     final starters = [
       (Icons.architecture_rounded, t('梳理当前仓库核心架构并生成模块说明', 'Map the repository architecture and list core modules')),
@@ -3618,8 +3785,8 @@ class _WorkEmptySessionStage extends StatelessWidget {
                   if (agentPillLabel.isNotEmpty)
                     MewPillBadge(
                       label: agentPillLabel,
-                      icon: isClaude ? Icons.auto_awesome_outlined : Icons.code_rounded,
-                      color: workDeployAgentColor(context, isClaude ? WorkDeployAgent.claude : WorkDeployAgent.codex),
+                      icon: agentIcon,
+                      color: workDeployAgentColor(context, deployAgent),
                       compact: true,
                     ),
                 ],
@@ -3838,11 +4005,7 @@ class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
   Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) {
     final pinned = overlapsContent || shrinkOffset > 0;
     final theme = Theme.of(context);
-    final isDesktop =
-        defaultTargetPlatform == TargetPlatform.windows ||
-        defaultTargetPlatform == TargetPlatform.linux ||
-        defaultTargetPlatform == TargetPlatform.macOS;
-    final skipBlur = isDesktop || MewMotion.reduceMotion(context);
+    final skipBlur = MewDesktop.isDesktop || MewMotion.reduceMotion(context);
     final barRadius = pinned ? BorderRadius.circular(14) : const BorderRadius.vertical(top: Radius.circular(16));
 
     Widget bar = Container(
@@ -3857,7 +4020,13 @@ class _StickyCollapsibleHeaderDelegate extends SliverPersistentHeaderDelegate {
       child: Row(
         children: [
           if (isRunning)
-            SizedBox(width: 13, height: 13, child: CircularProgressIndicator(strokeWidth: 1.8, color: primaryColor))
+            RepaintBoundary(
+              child: SizedBox(
+                width: 13,
+                height: 13,
+                child: CircularProgressIndicator(strokeWidth: 1.8, color: primaryColor),
+              ),
+            )
           else
             Icon(icon, size: 15, color: isError ? accentColor : accentColor.withValues(alpha: 0.9)),
           const SizedBox(width: 8),

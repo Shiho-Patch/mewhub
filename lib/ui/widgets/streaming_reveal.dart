@@ -38,6 +38,7 @@ class StreamingReveal extends StatefulWidget {
 
 class StreamingRevealState extends State<StreamingReveal> with SingleTickerProviderStateMixin {
   static const _maxInterval = Duration(milliseconds: 16);
+  static const _minTickInterval = Duration(milliseconds: 24);
   static const _charsPerFrame = 6.0;
 
   /// Settled text shorter than this stays in the live tail, so short replies
@@ -46,7 +47,7 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
 
   late final Ticker _ticker;
   int _shown = 0;
-  Duration _last = Duration.zero;
+  Duration? _last;
 
   /// Characters that will never change again; rendered outside the live tail.
   int _settled = 0;
@@ -73,10 +74,12 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
       if (reduce) {
         _ticker.stop();
         _shown = widget.text.length;
+        _settled = 0;
       }
     }
     if (_reduceMotion && _shown < widget.text.length) {
       _shown = widget.text.length;
+      _settled = 0;
       _ticker.stop();
     }
   }
@@ -94,11 +97,14 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
     }
     if (total < _shown) {
       // The text was replaced (new branch or a provider reset): start over.
-      setState(() => _shown = total);
+      setState(() {
+        _shown = total;
+        _settled = 0;
+      });
       return;
     }
     if (_shown < total && !_ticker.isActive) {
-      _last = Duration.zero;
+      _last = null;
       _ticker.start();
     }
   }
@@ -116,7 +122,11 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
       if (mounted) setState(() {});
       return;
     }
-    final dt = _last == Duration.zero ? _maxInterval.inMicroseconds / 1000 : (elapsed - _last).inMicroseconds / 1000;
+    final last = _last;
+    if (last != null && elapsed - last < _minTickInterval) {
+      return;
+    }
+    final dt = last == null ? _maxInterval.inMicroseconds / 1000 : (elapsed - last).inMicroseconds / 1000;
     _last = elapsed;
     // A steady cadence near the model's own speed, speeding up when the buffer
     // runs far ahead so the caret never lags behind a finished reply.
@@ -128,18 +138,20 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
     if (next >= widget.text.length) _ticker.stop();
   }
 
-  /// Last paragraph break outside a fenced code block, leaving the tail whole.
-  int _settleBoundary() {
+  /// Last paragraph break outside a fenced code block up to [limit], leaving
+  /// the live tail whole and guaranteeing the returned boundary is `<= limit`.
+  int _settleBoundary(int limit) {
     final text = widget.text;
+    final start = _settled.clamp(0, limit);
     var fenced = false;
-    var boundary = 0;
-    for (var i = 0; i < text.length; i++) {
+    var boundary = start;
+    for (var i = start; i < limit; i++) {
       final n = text.codeUnitAt(i);
       if (i == 0 || text.codeUnitAt(i - 1) == 0x0A) {
         if (text.startsWith('```', i) || text.startsWith('~~~', i)) fenced = !fenced;
       }
       if (fenced) continue;
-      if (n == 0x0A && i + 1 < text.length && text.codeUnitAt(i + 1) == 0x0A) boundary = i + 2;
+      if (n == 0x0A && i + 1 < limit && text.codeUnitAt(i + 1) == 0x0A) boundary = i + 2;
     }
     return boundary;
   }
@@ -147,19 +159,22 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
   @override
   Widget build(BuildContext context) {
     final total = widget.text.length;
-    final shown = widget.text.length <= _shown ? total : _shown;
+    final shown = total <= _shown ? total : _shown;
     final live = widget.streaming && shown < total;
-    if (!live) _settled = 0;
-    if (live && shown - _settled > _settledFloor) {
-      final boundary = _settleBoundary();
+    if (!widget.streaming || _reduceMotion || total < _shown) {
+      _settled = 0;
+    }
+    if (widget.streaming && !_reduceMotion && shown - _settled > _settledFloor) {
+      final boundary = _settleBoundary(shown);
       // Only ever move forward, so a settled paragraph is parsed once and the
       // live tail stays short even for very long replies.
-      if (boundary > _settled) _settled = boundary;
+      if (boundary > _settled && boundary <= shown) _settled = boundary;
     }
-    if (shown < _settled) _settled = 0;
-    final settled = widget.text.substring(0, _settled.clamp(0, shown));
-    final tail = widget.text.substring(_settled.clamp(0, shown), shown);
-    Widget markdown(String data) => MarkdownView(
+    final settledEnd = _settled.clamp(0, shown);
+    final settled = widget.text.substring(0, settledEnd);
+    final tail = widget.text.substring(settledEnd, shown);
+    Widget markdown(String data, {Key? key}) => MarkdownView(
+      key: key,
       data: data,
       latex: widget.latex,
       codeWrap: widget.codeWrap,
@@ -168,8 +183,12 @@ class StreamingRevealState extends State<StreamingReveal> with SingleTickerProvi
       fontFamily: widget.fontFamily,
     );
     final children = <Widget>[];
-    if (settled.isNotEmpty) children.add(markdown(settled));
-    if (tail.isNotEmpty) children.add(markdown(tail));
+    if (settled.isNotEmpty) {
+      children.add(RepaintBoundary(key: ValueKey('settled-$settledEnd'), child: markdown(settled)));
+    }
+    if (tail.isNotEmpty) {
+      children.add(markdown(tail, key: const ValueKey('tail')));
+    }
     if (live) {
       children.add(
         Padding(

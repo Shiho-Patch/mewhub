@@ -832,8 +832,12 @@ func TestResolveCanonicalBinaryAndBuildSubprocessEnvPath(t *testing.T) {
 func TestV231DefaultAgentsMDChildIsolationCollabAndWarnings(t *testing.T) {
 	// 1. Default CODEX_HOME/AGENTS.md created, updated when managed, preserved when user-authored.
 	home := t.TempDir()
-	if _, err := WriteCodexConfigTOML(LaunchConfig{CodexHome: home, ExecutionTier: "ultra"}); err != nil {
+	cfgPath, err := WriteCodexConfigTOML(LaunchConfig{CodexHome: home, ExecutionTier: "ultra"})
+	if err != nil {
 		t.Fatalf("WriteCodexConfigTOML: %v", err)
+	}
+	if rawTOML, err := os.ReadFile(cfgPath); err != nil || !strings.Contains(string(rawTOML), `approvals_reviewer = "user"`) {
+		t.Fatalf("expected approvals_reviewer=user in config.toml, err=%v:\n%s", err, string(rawTOML))
 	}
 	agentsPath := filepath.Join(home, "AGENTS.md")
 	rawAgents, err := os.ReadFile(agentsPath)

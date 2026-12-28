@@ -407,7 +407,7 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
 
-    String? steered;
+    bool stopped = false;
     String? cancelledOutbox;
     String? sentReview;
     (String, int)? revertedHunk;
@@ -445,7 +445,7 @@ void main() {
                     WorkPlanStep(id: '2', title: 'Apply patch', status: WorkPlanStepStatus.inProgress),
                   ],
                   sessionState: WorkSessionState.running,
-                  onSteer: (text) async => steered = text,
+                  onStop: () => stopped = true,
                 ),
                 ExplorationGroupCard(
                   group: WorkExplorationGroup(
@@ -494,8 +494,6 @@ void main() {
                     ),
                   ],
                   onSend: (_) async {},
-                  onSteer: (_) async {},
-                  onKillSwitch: () {},
                   onPickModel: () {},
                   onCancelOutbox: (id) => cancelledOutbox = id,
                 ),
@@ -525,13 +523,17 @@ void main() {
     );
     await _frames(tester, 10);
 
-    // Expand MissionPlanPill and send mid-turn Steer.
+    // Expand MissionPlanPill: checklist visible, steer controls removed, stop button wired.
     await tester.tap(find.byKey(const ValueKey('mission-plan-pill')));
     await _frames(tester, 5);
-    await tester.enterText(find.byKey(const ValueKey('mission-plan-steer-input')), 'Use const constructors');
-    await tester.tap(find.byKey(const ValueKey('mission-plan-steer-send')));
+    expect(find.text('Inspect repository'), findsOneWidget);
+    expect(find.byKey(const ValueKey('mission-plan-steer-input')), findsNothing);
+    expect(find.byKey(const ValueKey('mission-plan-steer-send')), findsNothing);
+    expect(find.byKey(const ValueKey('work-composer-steer')), findsNothing);
+    expect(find.byKey(const ValueKey('work-composer-kill')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('mission-plan-stop-btn')));
     await _frames(tester, 5);
-    expect(steered, 'Use const constructors');
+    expect(stopped, isTrue);
 
     // Outbox dashed card cancel works.
     expect(find.byKey(const ValueKey('work-outbox-item-msg-1')), findsOneWidget);

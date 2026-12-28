@@ -47,6 +47,7 @@ type PackStatus struct {
 	CodexVersion     string       `json:"codex_version"`
 	AgentKind        string       `json:"agent_kind,omitempty"`
 	ClaudeVersion    string       `json:"claude_version,omitempty"`
+	OpenCodeVersion  string       `json:"opencode_version,omitempty"`
 	AgentCLIVersion  string       `json:"agent_cli_version,omitempty"`
 	Channel          string       `json:"channel"`
 	PackSerial       int64        `json:"pack_serial"`

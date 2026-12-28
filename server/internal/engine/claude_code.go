@@ -142,8 +142,25 @@ type claudeCodeWorker struct {
 	sessionAllowedTools map[string]bool
 }
 
+func (w *claudeCodeWorker) SetApprovalPolicy(policy string) {
+	norm := NormalizeApprovalPolicy(policy)
+	w.mu.Lock()
+	w.cfg.ApprovalPolicy = norm
+	turn := w.activeTurn
+	w.mu.Unlock()
+	if turn != nil {
+		turn.setPolicy(norm)
+	}
+	w.fileMu.Lock()
+	_ = writeClaudeSettingsJSON(w.configDir, norm)
+	_ = writeDefaultClaudeMD(w.configDir, norm)
+	w.fileMu.Unlock()
+}
+
 type claudeActiveTurn struct {
 	turnID                 string
+	policyMu               sync.RWMutex
+	effectivePolicy        string
 	cmd                    *exec.Cmd
 	cancel                 context.CancelFunc
 	stdinMu                sync.Mutex
@@ -160,6 +177,19 @@ type claudeActiveTurn struct {
 	pendingFallbackText    string
 	pendingTerminalType    string
 	pendingTerminalPayload map[string]any
+}
+
+func (t *claudeActiveTurn) getPolicy() string {
+	t.policyMu.RLock()
+	defer t.policyMu.RUnlock()
+	return NormalizeApprovalPolicy(t.effectivePolicy)
+}
+
+func (t *claudeActiveTurn) setPolicy(policy string) {
+	norm := NormalizeApprovalPolicy(policy)
+	t.policyMu.Lock()
+	t.effectivePolicy = norm
+	t.policyMu.Unlock()
 }
 
 func (t *claudeActiveTurn) closeDone() {
@@ -355,10 +385,14 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 	if turnID == "" {
 		turnID = "trn_" + uuid.NewString()
 	}
-	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
-	if effectivePolicy == "" {
-		effectivePolicy = w.cfg.ApprovalPolicy
-	}
+	w.mu.Lock()
+	curCfgPolicy := w.cfg.ApprovalPolicy
+	w.mu.Unlock()
+	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(req.ApprovalPolicy, curCfgPolicy))
+	w.mu.Lock()
+	w.cfg.ApprovalPolicy = effectivePolicy
+	w.mu.Unlock()
+
 	effectiveModel := strings.TrimSpace(req.ModelID)
 	if effectiveModel == "" {
 		effectiveModel = w.cfg.ModelID
@@ -373,10 +407,14 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 		w.fileMu.Unlock()
 		return nil, err
 	}
+	if err := writeDefaultClaudeMD(w.configDir, effectivePolicy); err != nil {
+		w.fileMu.Unlock()
+		return nil, err
+	}
 	w.fileMu.Unlock()
 
 	permMode := NormalizeClaudePermissionMode(effectivePolicy)
-	useInteractiveAsk := permMode == "default"
+	useInteractiveAsk := permMode == "default" || permMode == "acceptEdits"
 	useStdinJSON := useInteractiveAsk || len(req.Images) > 0
 
 	args := buildClaudeTurnArgs(claudeTurnArgOptions{
@@ -392,10 +430,11 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	turn := &claudeActiveTurn{
-		turnID:   turnID,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		finished: make(chan struct{}),
+		turnID:          turnID,
+		effectivePolicy: effectivePolicy,
+		cancel:          cancel,
+		done:            make(chan struct{}),
+		finished:        make(chan struct{}),
 	}
 
 	env := BuildClaudeSubprocessEnv(w.cfg, w.configDir, effectiveModel, effectiveEffort, effectivePolicy)
@@ -454,7 +493,7 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 	}
 	w.emit(protocol.EventTurnStarted, turnID, "", startedPayload)
 
-	go w.runTurnLoop(runCtx, turn, req, claudeBin, env, effectiveModel, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
+	go w.runTurnLoop(runCtx, turn, req, claudeBin, env, effectiveModel, permMode, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
 	return turn, nil
 }
 
@@ -489,7 +528,11 @@ func buildClaudeTurnArgs(opts claudeTurnArgOptions) []string {
 	}
 
 	if opts.useInteractiveAsk {
-		args = append(args, "--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--permission-mode", "default")
+		mode := strings.TrimSpace(opts.permMode)
+		if mode == "" {
+			mode = "default"
+		}
+		args = append(args, "--input-format", "stream-json", "--permission-prompt-tool", "stdio", "--permission-mode", mode)
 		return args
 	}
 
@@ -601,6 +644,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 	claudeBin string,
 	env []string,
 	effectiveModel string,
+	initialPermMode string,
 	resumeID string,
 	forkFrom string,
 	useInteractiveAsk bool,
@@ -614,6 +658,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 
 	state := newClaudeStreamState()
 	attemptInteractive := useInteractiveAsk
+	attemptPermMode := initialPermMode
 	curStdout := stdout
 	curStderr := stderr
 
@@ -648,6 +693,73 @@ func (w *claudeCodeWorker) runTurnLoop(
 		interrupted := turn.interrupted
 		workerClosed := w.closed
 		w.mu.Unlock()
+
+		// Root-VPS / strict-CLI resilience: if bypassPermissions / --dangerously-skip-permissions
+		// is rejected before init, retry interactively with acceptEdits while keeping turn.getPolicy()
+		// as full_bypass so handleControlRequest auto-approves 100% of L0-L3 tool calls.
+		if attempt == 0 && attemptPermMode == "bypassPermissions" && !sawInit && !sawResult && !interrupted && !workerClosed && waitErr != nil && isBypassPermissionsRejectedErr(stderrText) {
+			w.emit(protocol.EventSystemNotice, turn.turnID, "", map[string]any{
+				"severity": "warning",
+				"code":     "claude_bypass_fallback",
+				"message":  "Claude Code CLI rejected --dangerously-skip-permissions; retrying turn with interactive acceptEdits while honoring Full Bypass policy.",
+			})
+			fbArgs := buildClaudeTurnArgs(claudeTurnArgOptions{
+				mcpPath:           w.mcpPath,
+				modelID:           effectiveModel,
+				permMode:          "acceptEdits",
+				resumeID:          resumeID,
+				forkFrom:          forkFrom,
+				useInteractiveAsk: true,
+				useStdinJSON:      true,
+				prompt:            req.Prompt,
+			})
+			fbCmd, fbStdin, fbStdout, fbStderr, fbErr := spawnClaudeCmd(runCtx, claudeBin, w.cfg.WorkspacePath, fbArgs, env, true)
+			if fbErr == nil {
+				w.mu.Lock()
+				if turn.interrupted || w.closed {
+					interrupted = turn.interrupted
+					w.mu.Unlock()
+					if fbStdin != nil {
+						_ = fbStdin.Close()
+					}
+					if fbCmd.Process != nil {
+						_ = sandbox.KillProcessGroup(fbCmd.Process.Pid, 500*time.Millisecond)
+					}
+					_ = fbCmd.Wait()
+					waitErr = errors.New("claude-code turn interrupted")
+				} else {
+					turn.cmd = fbCmd
+					w.mu.Unlock()
+					turn.stdinMu.Lock()
+					turn.stdin = fbStdin
+					turn.stdinMu.Unlock()
+					userPayload := map[string]any{
+						"type": "user",
+						"message": map[string]any{
+							"role":    "user",
+							"content": buildClaudeUserContent(req.Prompt, req.Images),
+						},
+					}
+					if wErr := turn.writeJSONLine(userPayload); wErr != nil {
+						turn.closeStdin()
+						if fbCmd.Process != nil {
+							_ = sandbox.KillProcessGroup(fbCmd.Process.Pid, 500*time.Millisecond)
+						}
+						_ = fbCmd.Wait()
+						waitErr = fmt.Errorf("write claude bypass fallback user message: %w", wErr)
+					} else {
+						attemptInteractive = true
+						attemptPermMode = "acceptEdits"
+						state = newClaudeStreamState()
+						curStdout = fbStdout
+						curStderr = fbStderr
+						continue
+					}
+				}
+			} else {
+				waitErr = fbErr
+			}
+		}
 
 		// Graceful fallback for older Claude Code CLIs rejecting --permission-prompt-tool / --input-format.
 		if attempt == 0 && attemptInteractive && !sawInit && !sawResult && !interrupted && !workerClosed && waitErr != nil && isUnsupportedPermissionPromptToolErr(stderrText) {
@@ -685,6 +797,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 					turn.stdin = nil
 					turn.stdinMu.Unlock()
 					attemptInteractive = false
+					attemptPermMode = "acceptEdits"
 					state = newClaudeStreamState()
 					curStdout = fbStdout
 					curStderr = fbStderr
@@ -745,6 +858,24 @@ func (w *claudeCodeWorker) runTurnLoop(
 		}
 		return
 	}
+}
+
+func isBypassPermissionsRejectedErr(stderrText string) bool {
+	lower := strings.ToLower(stderrText)
+	if !strings.Contains(lower, "dangerously-skip-permissions") && !strings.Contains(lower, "bypasspermissions") && !strings.Contains(lower, "bypass permissions") {
+		return false
+	}
+	return strings.Contains(lower, "root") ||
+		strings.Contains(lower, "sudo") ||
+		strings.Contains(lower, "cannot be used") ||
+		strings.Contains(lower, "not allowed") ||
+		strings.Contains(lower, "refused") ||
+		strings.Contains(lower, "unrecognized") ||
+		strings.Contains(lower, "unknown option") ||
+		strings.Contains(lower, "unknown flag") ||
+		strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "privileges") ||
+		strings.Contains(lower, "security")
 }
 
 func isUnsupportedPermissionPromptToolErr(stderrText string) bool {
@@ -1406,6 +1537,57 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 		}
 	}
 
+	if !isUserInput {
+		curPolicy := turn.getPolicy()
+		switch {
+		case sandbox.IsFullBypassPolicy(curPolicy):
+			_ = turn.writeJSONLine(buildClaudeControlAllow(requestID, input, nil, false))
+			w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
+				"approval_id": "auto_" + uuid.NewString(),
+				"kind":        kind,
+				"method":      toolName,
+				"risk_level":  string(risk.Level),
+				"decision":    "allow_session",
+				"resolved_by": "policy_auto",
+			})
+			return
+		case curPolicy == "plan":
+			if risk.Level == sandbox.RiskL0 {
+				_ = turn.writeJSONLine(buildClaudeControlAllow(requestID, input, nil, false))
+				w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
+					"approval_id": "auto_" + uuid.NewString(),
+					"kind":        kind,
+					"method":      toolName,
+					"risk_level":  string(risk.Level),
+					"decision":    "allow_once",
+					"resolved_by": "policy_auto",
+				})
+				return
+			}
+			_ = turn.writeJSONLine(buildClaudeControlDeny(requestID, "Blocked by MewHub Plan Mode (read-only)."))
+			w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
+				"approval_id": "plan_" + uuid.NewString(),
+				"kind":        kind,
+				"method":      toolName,
+				"risk_level":  string(risk.Level),
+				"decision":    "deny",
+				"resolved_by": "policy_plan",
+			})
+			return
+		case curPolicy == "sandbox_auto" && sandbox.ShouldAutoApprove(curPolicy, risk.Level):
+			_ = turn.writeJSONLine(buildClaudeControlAllow(requestID, input, nil, false))
+			w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
+				"approval_id": "auto_" + uuid.NewString(),
+				"kind":        kind,
+				"method":      toolName,
+				"risk_level":  string(risk.Level),
+				"decision":    "allow_once",
+				"resolved_by": "policy_auto",
+			})
+			return
+		}
+	}
+
 	if !isUserInput && risk.Level != sandbox.RiskL3 {
 		w.apprMu.Lock()
 		allowedForSession := w.sessionAllowedTools[toolName]
@@ -1517,7 +1699,7 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 	w.deletePendingApproval(approvalID)
 
 	if isClaudeAllowDecision(outcome.decision) {
-		if !isUserInput && isClaudeSessionAllowDecision(outcome.decision) && toolName != "" {
+		if !isUserInput && risk.Level != sandbox.RiskL3 && isClaudeSessionAllowDecision(outcome.decision) && toolName != "" {
 			w.apprMu.Lock()
 			w.sessionAllowedTools[toolName] = true
 			w.apprMu.Unlock()
@@ -1959,7 +2141,7 @@ func writeClaudeRuntimeFiles(cfg LaunchConfig, configDir, effectivePolicy string
 	if err != nil {
 		return "", err
 	}
-	if err := writeDefaultClaudeMD(configDir); err != nil {
+	if err := writeDefaultClaudeMD(configDir, effectivePolicy); err != nil {
 		return "", err
 	}
 	if err := syncClaudeSkillCommands(cfg.SkillsDirs, configDir); err != nil {
@@ -1988,28 +2170,35 @@ func writeClaudeStateJSON(configDir string) error {
 }
 
 func writeClaudeSettingsJSON(configDir, policy string) error {
-	var allow []string
-	switch {
-	case sandbox.IsFullBypassPolicy(policy):
-		allow = []string{
-			"Bash", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS",
-			"WebFetch", "WebSearch", "Task", "Agent", "TodoRead", "TodoWrite",
-			"NotebookEdit", "mcp__*",
+	norm := NormalizeApprovalPolicy(policy)
+	perms := map[string]any{}
+	switch norm {
+	case "full_bypass":
+		perms["defaultMode"] = "bypassPermissions"
+		perms["allow"] = []string{
+			"Bash", "Bash(*)", "Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS",
+			"WebFetch", "WebSearch", "Task", "Agent", "Skill", "SlashCommand",
+			"TodoRead", "TodoWrite", "NotebookRead", "NotebookEdit",
+			"BashOutput", "KillShell", "ToolSearch", "ExitPlanMode", "EnterWorktree",
+			"mcp__*",
 		}
-	case strings.EqualFold(strings.TrimSpace(policy), "sandbox_auto"):
-		allow = []string{
+	case "plan":
+		perms["defaultMode"] = "plan"
+		perms["allow"] = []string{"Read", "Glob", "Grep", "LS", "TodoRead"}
+		perms["deny"] = []string{"Write", "Edit", "MultiEdit", "NotebookEdit"}
+	case "sandbox_auto":
+		perms["defaultMode"] = "acceptEdits"
+		perms["allow"] = []string{
 			"Read", "Write", "Edit", "MultiEdit", "Glob", "Grep", "LS",
 			"TodoRead", "TodoWrite", "NotebookEdit",
 			"Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
 			"Bash(ls:*)", "Bash(cat:*)", "Bash(rg:*)",
 		}
 	default:
-		allow = []string{"Read", "Glob", "Grep", "LS", "TodoRead"}
+		perms["allow"] = []string{"Read", "Glob", "Grep", "LS", "TodoRead"}
 	}
 	doc := map[string]any{
-		"permissions": map[string]any{
-			"allow": allow,
-		},
+		"permissions": perms,
 	}
 	data, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -2073,18 +2262,19 @@ func writeClaudeMCPJSON(cfg LaunchConfig, configDir string) (string, error) {
 	return path, nil
 }
 
-func writeDefaultClaudeMD(configDir string) error {
+func writeDefaultClaudeMD(configDir, approvalPolicy string) error {
 	path := filepath.Join(configDir, "CLAUDE.md")
+	desired := buildManagedPolicyDoc(mewhubClaudeMDHeader, approvalPolicy)
 	existing, err := os.ReadFile(path)
 	if err == nil {
 		text := string(existing)
-		if !strings.HasPrefix(text, mewhubClaudeMDHeader) || text == defaultMewHubClaudeMD {
+		if !strings.HasPrefix(text, mewhubClaudeMDHeader) || text == desired {
 			return nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read CLAUDE.md: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(defaultMewHubClaudeMD), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(desired), 0o600); err != nil {
 		return fmt.Errorf("write CLAUDE.md: %w", err)
 	}
 	return nil

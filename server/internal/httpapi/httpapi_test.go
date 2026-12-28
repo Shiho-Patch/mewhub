@@ -559,6 +559,9 @@ func TestModelResolutionProviderSwitchSessionBroadcastsAndPagination(t *testing.
 		t.Fatalf("expected turn.started with prompt/client_msg_id/model_ref, got %+v", evsAfterT1)
 	}
 
+	// Simulate turn 1 completion so turn 2 starts immediately instead of auto-enqueueing behind an active turn.
+	apiSrv.handleEngineEvent(sess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
+
 	// 4. Start turn 2 with a different provider -> closes worker 1 and creates worker 2 resuming threadID.
 	t2Resp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"switch provider","model_ref":"p-anthropic/claude-sonnet-4-6","client_msg_id":"cmsg-turn-2"}`))
 	if t2Resp.StatusCode != http.StatusAccepted {
@@ -782,13 +785,13 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		return r
 	}
 
-	// 1. Capabilities reports default PackVersion 2.4.0 & new features.
+	// 1. Capabilities reports default PackVersion 2.5.0 & new features.
 	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.4.0" {
-		t.Fatalf("expected pack_version 2.4.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.5.0" {
+		t.Fatalf("expected pack_version 2.5.0, got %v", caps["pack_version"])
 	}
 
 	// 2. _none scratch workspace works automatically when no workspaces exist.
@@ -894,8 +897,11 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 	_ = recSessResp.Body.Close()
 
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t1"}`)).Body.Close()
+	apiSrv.handleEngineEvent(recSess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t2","approval_policy":"full_bypass"}`)).Body.Close()
+	apiSrv.handleEngineEvent(recSess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t3","execution_tier":"ultra"}`)).Body.Close()
+	apiSrv.handleEngineEvent(recSess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+recSess.SessionID+"/turns", []byte(`{"prompt":"t4","reasoning_effort":"xhigh"}`)).Body.Close()
 	if len(recAdapter.workers) != 4 {
 		t.Fatalf("expected worker restarts on policy/tier/effort changes (4 workers), got %d", len(recAdapter.workers))
@@ -1152,7 +1158,9 @@ func TestV22ReasoningEffortSyncAndSkillsHardening(t *testing.T) {
 
 	// 5. turn.start switching between high and ultra restarts worker with updated execution_tier!
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn high"}`)).Body.Close()
+	apiSrv.handleEngineEvent(defSess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn ultra","reasoning_effort":"ultra"}`)).Body.Close()
+	apiSrv.handleEngineEvent(defSess.SessionID, engine.Event{Type: protocol.EventTurnCompleted})
 	_ = doAuthed(http.MethodPost, "/api/v1/sessions/"+defSess.SessionID+"/turns", []byte(`{"prompt":"turn back high","reasoning_effort":"high"}`)).Body.Close()
 	if len(recAdapter.workers) != 3 {
 		t.Fatalf("expected 3 worker launches across high -> ultra -> high, got %d", len(recAdapter.workers))

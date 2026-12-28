@@ -1204,6 +1204,7 @@ class _WorkAgentDoctorSheetState extends State<_WorkAgentDoctorSheet> {
           final online = connState == WorkConnectionState.connected || connState == WorkConnectionState.degradedSse;
           final latency = widget.work.latencyFor(node.id) ?? node.latencyMs;
           final isClaude = widget.engine.id == WorkCodingEngine.claudeCode.id;
+          final isOpenCode = widget.engine.id == WorkCodingEngine.openCode.id;
           final agentColor = _sheetAgentColor(context, widget.engine);
           final cliVer = node.activeAgentCliVersion.trim();
           final syncStatus = widget.work.syncStatusFor(node.id);
@@ -1242,6 +1243,8 @@ class _WorkAgentDoctorSheetState extends State<_WorkAgentDoctorSheet> {
           };
           final vaultBridgeText = isClaude
               ? '${_vaultModeLabel(node.vaultMode)} · ANTHROPIC_BASE_URL (mht_v1)'
+              : isOpenCode
+              ? '${_vaultModeLabel(node.vaultMode)} · opencode.json / MEWHUB_SESSION_TOKEN'
               : '${_vaultModeLabel(node.vaultMode)}${syncStatus != null ? ' · Rev ${syncStatus.revision}' : ''}';
 
           return Padding(

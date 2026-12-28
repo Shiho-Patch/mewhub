@@ -705,17 +705,24 @@ void main() {
     });
 
     test('WorkCodingEngine registry resolves built-in and custom engine IDs', () {
-      expect(kWorkBuiltInCodingEngines, [WorkCodingEngine.codex, WorkCodingEngine.claudeCode]);
+      expect(kWorkBuiltInCodingEngines, [
+        WorkCodingEngine.codex,
+        WorkCodingEngine.claudeCode,
+        WorkCodingEngine.openCode,
+      ]);
       expect(WorkCodingEngine.codex.available, isTrue);
       expect(WorkCodingEngine.codex.comingSoon, isFalse);
       expect(WorkCodingEngine.claudeCode.available, isTrue);
       expect(WorkCodingEngine.claudeCode.comingSoon, isFalse);
+      expect(WorkCodingEngine.openCode.available, isTrue);
+      expect(WorkCodingEngine.openCode.comingSoon, isFalse);
 
       expect(WorkCodingEngine.resolve(null).id, 'codex-appserver');
       expect(WorkCodingEngine.resolve('').id, 'codex-appserver');
       expect(WorkCodingEngine.resolve('codex-appserver').shortName, 'Codex CLI');
       expect(WorkCodingEngine.resolve('codex-exec').id, 'codex-appserver');
       expect(WorkCodingEngine.resolve('claude-code').shortName, 'Claude Code');
+      expect(WorkCodingEngine.resolve('opencode').shortName, 'OpenCode');
 
       final custom = WorkCodingEngine.resolve('  my-agent  ');
       expect(custom.id, 'my-agent');

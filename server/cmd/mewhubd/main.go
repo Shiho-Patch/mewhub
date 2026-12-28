@@ -32,10 +32,23 @@ import (
 )
 
 var (
-	version            = "2.4.0"
+	version            = "2.5.0"
 	codexVersion       = "0.180.0"
 	pinnedUpdatePubKey = ""
 )
+
+func parseAgentFlag(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "codex", "codex-cli", "codex_cli":
+		return config.AgentKindCodex, nil
+	case "claude", "claude-code", "claude_code":
+		return config.AgentKindClaude, nil
+	case "opencode", "open-code", "open_code", "opencode-ai":
+		return config.AgentKindOpenCode, nil
+	default:
+		return "", fmt.Errorf("invalid --agent value %q (expected codex, claude, or opencode)", raw)
+	}
+}
 
 func main() {
 	args := os.Args[1:]
@@ -45,6 +58,7 @@ func main() {
 
 	fs := flag.NewFlagSet("mewhubd", flag.ExitOnError)
 	homeFlag := fs.String("home", "", "Override MEWHUB_HOME directory")
+	agentFlag := fs.String("agent", "", "Override agent runtime (codex|claude|opencode)")
 	portFlag := fs.Int("port", 0, "Override listen port")
 	behindProxyFlag := fs.Bool("behind-proxy", false, "Run plain HTTP behind Nginx/Caddy reverse proxy")
 	selfTestFlag := fs.Bool("self-test", false, "Run offline smoke checks (config, SQLite WAL, vault, codex, sandbox) and exit")
@@ -56,19 +70,31 @@ func main() {
 		return
 	}
 
+	var agentOverride string
+	if strings.TrimSpace(*agentFlag) != "" {
+		parsed, err := parseAgentFlag(*agentFlag)
+		if err != nil {
+			log.Fatalf("mewhubd fatal: %v", err)
+		}
+		agentOverride = parsed
+	}
+
 	if *homeFlag != "" {
 		_ = os.Setenv("MEWHUB_HOME", *homeFlag)
 	}
-	paths := config.ResolvePaths()
+	paths := config.ResolvePathsForAgent("", agentOverride, "linux", os.Geteuid())
+	if *homeFlag != "" || strings.TrimSpace(os.Getenv("MEWHUB_HOME")) != "" {
+		paths = config.ResolvePaths()
+	}
 
 	if *selfTestFlag {
-		if err := runSelfTest(paths); err != nil {
+		if err := runSelfTestWithAgent(paths, agentOverride); err != nil {
 			log.Fatalf("mewhubd self-test FAILED: %v", err)
 		}
 		return
 	}
 
-	if err := runServe(paths, *portFlag, *behindProxyFlag); err != nil {
+	if err := runServe(paths, *portFlag, *behindProxyFlag, agentOverride); err != nil {
 		log.Fatalf("mewhubd fatal: %v", err)
 	}
 }
@@ -80,17 +106,22 @@ func resolveDaemonAgentKind(cfg *config.ServerConfig) string {
 	if strings.TrimSpace(cfg.AgentKind) != "" {
 		return config.NormalizeAgentKind(cfg.AgentKind)
 	}
-	if strings.EqualFold(strings.TrimSpace(cfg.DefaultEngine), engine.EngineClaudeCode) {
+	switch strings.ToLower(strings.TrimSpace(cfg.DefaultEngine)) {
+	case engine.EngineClaudeCode:
 		return config.AgentKindClaude
+	case engine.EngineOpenCode:
+		return config.AgentKindOpenCode
+	default:
+		return config.AgentKindCodex
 	}
-	return config.AgentKindCodex
 }
 
-func registerEnginesForAgent(ctx context.Context, paths config.Paths, cfg *config.ServerConfig, upd *updater.Manager) (reg *engine.Registry, agentKind, defaultEngineID, claudeVer string) {
+func registerEnginesForAgent(ctx context.Context, paths config.Paths, cfg *config.ServerConfig, upd *updater.Manager) (reg *engine.Registry, agentKind, defaultEngineID, claudeVer, openCodeVer string) {
 	agentKind = resolveDaemonAgentKind(cfg)
 	defaultEngineID = config.DefaultEngineForAgentKind(agentKind)
 	reg = engine.NewRegistry()
-	if agentKind == config.AgentKindClaude {
+	switch agentKind {
+	case config.AgentKindClaude:
 		claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
 		claudeVer = engine.DetectClaudeVersion(ctx, claudeBin)
 		reg.Register(&engine.ClaudeCodeAdapter{
@@ -101,7 +132,19 @@ func registerEnginesForAgent(ctx context.Context, paths config.Paths, cfg *confi
 			upd.SetAgentRuntimeInfo(config.AgentKindClaude, claudeVer, claudeVer)
 		}
 		log.Printf("mewhubd: agent=claude-code binary=%q version=%q", claudeBin, claudeVer)
-	} else {
+	case config.AgentKindOpenCode:
+		openCodeBin := engine.ResolveOpenCodeBinary("", paths.HomeDir)
+		openCodeVer = engine.DetectOpenCodeVersion(ctx, openCodeBin)
+		reg.Register(&engine.OpenCodeAdapter{
+			BinaryPath: openCodeBin,
+			MewHubHome: paths.HomeDir,
+		})
+		if upd != nil {
+			upd.SetAgentRuntimeInfo(config.AgentKindOpenCode, openCodeVer, "")
+			upd.SetOpenCodeVersion(openCodeVer)
+		}
+		log.Printf("mewhubd: agent=opencode binary=%q version=%q", openCodeBin, openCodeVer)
+	default:
 		codexBin := findCodexBinary(paths)
 		reg.Register(&engine.CodexAppServerAdapter{DefaultBinaryPath: codexBin})
 		reg.Register(&engine.CodexExecAdapter{DefaultBinaryPath: codexBin})
@@ -112,16 +155,19 @@ func registerEnginesForAgent(ctx context.Context, paths config.Paths, cfg *confi
 	}
 	reg.Register(&engine.ShellAdapter{})
 	reg.Register(&engine.MockAdapter{})
-	return reg, agentKind, defaultEngineID, claudeVer
+	return reg, agentKind, defaultEngineID, claudeVer, openCodeVer
 }
 
 func runSelfTest(paths config.Paths) error {
+	return runSelfTestWithAgent(paths, "")
+}
+
+func runSelfTestWithAgent(paths config.Paths, agentOverride string) error {
 	// If the target home is not writable or uninitialized during pre-switch CI smoke testing,
 	// run dry-run SQLite/vault checks inside an isolated temporary directory while still inspecting real config if present.
 	report := map[string]any{
-		"version":       version,
-		"codex_version": codexVersion,
-		"home_dir":      paths.HomeDir,
+		"version":  version,
+		"home_dir": paths.HomeDir,
 	}
 
 	agentKind := config.AgentKindCodex
@@ -140,7 +186,14 @@ func runSelfTest(paths config.Paths) error {
 	} else {
 		return fmt.Errorf("load config %s: %w", paths.ConfigFile, err)
 	}
+	if agentOverride != "" {
+		agentKind = agentOverride
+	}
+	if agentKind == config.AgentKindCodex {
+		report["codex_version"] = codexVersion
+	}
 	report["agent_kind"] = agentKind
+	report["default_engine_id"] = config.DefaultEngineForAgentKind(agentKind)
 
 	// Verify SQLite WAL migration and Vault store in a temporary smoke directory.
 	tmpDir, err := os.MkdirTemp("", "mewhubd-selftest-*")
@@ -171,7 +224,8 @@ func runSelfTest(paths config.Paths) error {
 	report["vault_mode"] = vs.Summary().Mode
 
 	// Check active agent CLI binary presence (non-fatal warning in minimal dev containers, verified if present).
-	if agentKind == config.AgentKindClaude {
+	switch agentKind {
+	case config.AgentKindClaude:
 		claudePath := engine.ResolveClaudeBinary("", paths.HomeDir)
 		if claudePath != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -188,7 +242,24 @@ func runSelfTest(paths config.Paths) error {
 			report["claude_binary"] = ""
 			report["claude_warning"] = "claude binary not found in MEWHUB_HOME or standard paths"
 		}
-	} else {
+	case config.AgentKindOpenCode:
+		ocPath := engine.ResolveOpenCodeBinary("", paths.HomeDir)
+		if ocPath != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ver := engine.DetectOpenCodeVersion(ctx, ocPath)
+			cancel()
+			report["opencode_binary"] = ocPath
+			if ver != "" {
+				report["opencode_detected"] = ver
+				report["opencode_version"] = ver
+			} else {
+				report["opencode_warning"] = "opencode --version returned empty output"
+			}
+		} else {
+			report["opencode_binary"] = ""
+			report["opencode_warning"] = "opencode binary not found in MEWHUB_HOME or standard paths"
+		}
+	default:
 		codexPath := findCodexBinary(paths)
 		if codexPath != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -217,7 +288,7 @@ func runSelfTest(paths config.Paths) error {
 	return enc.Encode(report)
 }
 
-func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) error {
+func runServe(paths config.Paths, portOverride int, behindProxyOverride bool, agentOverride string) error {
 	if err := paths.EnsureDirs(); err != nil {
 		return fmt.Errorf("ensure dirs: %w", err)
 	}
@@ -228,6 +299,11 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 			return fmt.Errorf("load config: %w", err)
 		}
 		cfg = config.DefaultConfig()
+		if agentOverride != "" {
+			cfg.AgentKind = agentOverride
+			cfg.DefaultEngine = config.DefaultEngineForAgentKind(agentOverride)
+			cfg.ListenPort = config.DefaultPortForAgentKind(agentOverride)
+		}
 		if err := config.EnsureNodeKeys(cfg); err != nil {
 			return err
 		}
@@ -245,6 +321,10 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		}
 		log.Printf("mewhubd: initialized new config at %s (access secret: %s)", paths.ConfigFile, secret)
 	} else {
+		if agentOverride != "" {
+			cfg.AgentKind = agentOverride
+			cfg.DefaultEngine = config.DefaultEngineForAgentKind(agentOverride)
+		}
 		if err := config.EnsureNodeKeys(cfg); err != nil {
 			return err
 		}
@@ -311,10 +391,14 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 	if pubKey == "" {
 		pubKey = pinnedUpdatePubKey
 	}
+	effectiveCodexVer := ""
+	if resolveDaemonAgentKind(cfg) == config.AgentKindCodex {
+		effectiveCodexVer = codexVersion
+	}
 	updMgr := updater.NewManager(
 		paths.HomeDir,
 		version,
-		codexVersion,
+		effectiveCodexVer,
 		cfg.UpdateChannel,
 		pubKey,
 		func(ev updater.ProgressEvent) {
@@ -365,7 +449,7 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		return fmt.Errorf("init auth manager: %w", err)
 	}
 
-	reg, agentKind, defaultEngineID, claudeVer := registerEnginesForAgent(serveCtx, paths, cfg, updMgr)
+	reg, agentKind, defaultEngineID, claudeVer, openCodeVer := registerEnginesForAgent(serveCtx, paths, cfg, updMgr)
 
 	probe := sandbox.ProbeSandbox(serveCtx)
 	log.Printf("mewhubd: sandbox probe -> tier=%s (%s)", probe.Tier, probe.Details)
@@ -387,10 +471,11 @@ func runServe(paths config.Paths, portOverride int, behindProxyOverride bool) er
 		Previews:        workspace.NewPreviewManager(cfg.ListenPort),
 		SandboxProbe:    probe,
 		PackVersion:     version,
-		CodexVersion:    codexVersion,
+		CodexVersion:    effectiveCodexVer,
 		AgentKind:       agentKind,
 		DefaultEngineID: defaultEngineID,
 		ClaudeVersion:   claudeVer,
+		OpenCodeVersion: openCodeVer,
 	})
 	apiSrv.AnnounceStartupPackState(serveCtx)
 	updMgr.StartAutoUpdater(serveCtx, apiSrv.HasActiveTurns)

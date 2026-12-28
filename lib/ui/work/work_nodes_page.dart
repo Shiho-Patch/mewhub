@@ -25,10 +25,7 @@ bool get _supportsQrScanner =>
         defaultTargetPlatform == TargetPlatform.iOS ||
         defaultTargetPlatform == TargetPlatform.macOS);
 
-IconData _agentIcon(WorkDeployAgent agent) => switch (agent) {
-  WorkDeployAgent.codex => Icons.terminal_rounded,
-  WorkDeployAgent.claude => Icons.auto_awesome_rounded,
-};
+IconData _agentIcon(WorkDeployAgent agent) => workDeployAgentIcon(agent);
 
 /// Parsed host/address, port, and TLS scheme extracted from user input such as
 /// `work.example.com:8443`, `1.2.3.4:8445`, `https://work.example.com`, or
@@ -132,7 +129,7 @@ String applyWorkNodePort(String raw, int port) {
 }
 
 /// Lists configured remote MewHub Work nodes with live status, agent identity
-/// (Codex CLI vs Claude Code), endpoint separation, latency, security tier,
+/// (Codex CLI / Claude Code / OpenCode), endpoint separation, latency, security tier,
 /// WorkPack update indicators, and entry points to deployment and pairing.
 class WorkNodesPage extends StatelessWidget {
   const WorkNodesPage({super.key});
@@ -247,8 +244,8 @@ class WorkNodesPage extends StatelessWidget {
                                   const SizedBox(height: 4),
                                   Text(
                                     t(
-                                      '通过 SSH 自动部署或手动脚本启动服务端，端到端加密驱动远端 Codex CLI 与 Claude Code。',
-                                      'Deploy via SSH or shell script and drive remote Codex CLI & Claude Code over E2EE.',
+                                      '通过 SSH 自动部署或手动脚本启动服务端，端到端加密驱动远端 Codex CLI、Claude Code 与 OpenCode。',
+                                      'Deploy via SSH or shell script and drive remote Codex CLI, Claude Code & OpenCode over E2EE.',
                                     ),
                                     style: theme.textTheme.bodySmall?.copyWith(
                                       color: scheme.onSurfaceVariant,
@@ -267,6 +264,7 @@ class WorkNodesPage extends StatelessWidget {
                           children: const [
                             _AgentPillBadge(agent: WorkDeployAgent.codex, showPort: true),
                             _AgentPillBadge(agent: WorkDeployAgent.claude, showPort: true),
+                            _AgentPillBadge(agent: WorkDeployAgent.opencode, showPort: true),
                           ],
                         ),
                         const SizedBox(height: 18),
@@ -321,8 +319,8 @@ class WorkNodesPage extends StatelessWidget {
                         Expanded(
                           child: Text(
                             t(
-                              '同一台服务器支持并存部署 Codex CLI（:8443）与 Claude Code（:8445）两个隔离实例，互不干扰。',
-                              'Co-host Codex CLI (:8443) and Claude Code (:8445) as isolated instances on the same server.',
+                              '同一台服务器支持并存部署 Codex CLI（:8443）、Claude Code（:8445）与 OpenCode（:8447）三个隔离实例，互不干扰。',
+                              'Co-host Codex CLI (:8443), Claude Code (:8445), and OpenCode (:8447) as isolated instances on the same server.',
                             ),
                             style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
                           ),
@@ -411,7 +409,7 @@ class _NodesTopActionBar extends StatelessWidget {
           key: const ValueKey('work-nodes-deploy-btn'),
           icon: Icons.rocket_launch_rounded,
           title: t('部署新服务器', 'Deploy New Server'),
-          subtitle: t('SSH 自动 / 手动脚本 · Codex CLI 或 Claude Code', 'SSH auto / shell script · Codex CLI or Claude Code'),
+          subtitle: t('SSH 自动 / 手动脚本 · Codex / Claude / OpenCode', 'SSH auto / script · Codex / Claude / OpenCode'),
           primary: true,
           onTap: onDeploy,
         );
@@ -585,9 +583,24 @@ class _WorkNodeCard extends StatelessWidget {
         : node.packVersion;
     final cleanedPackVer = formatCleanWorkVersion(packVer);
     final displayPackVer = cleanedPackVer.startsWith('v') ? cleanedPackVer.substring(1) : cleanedPackVer;
-    final rawCliVer = (packStatus != null && packStatus.effectiveAgentCliVersion.isNotEmpty)
-        ? packStatus.effectiveAgentCliVersion
-        : node.activeAgentCliVersion;
+    final rawCliVer = switch (agent) {
+      WorkDeployAgent.claude =>
+        (packStatus != null && packStatus.claudeVersion.isNotEmpty)
+            ? packStatus.claudeVersion
+            : (packStatus != null && packStatus.agentCliVersion.isNotEmpty
+                  ? packStatus.agentCliVersion
+                  : node.activeAgentCliVersion),
+      WorkDeployAgent.opencode =>
+        (packStatus != null && packStatus.opencodeVersion.isNotEmpty)
+            ? packStatus.opencodeVersion
+            : (packStatus != null && packStatus.agentCliVersion.isNotEmpty
+                  ? packStatus.agentCliVersion
+                  : node.activeAgentCliVersion),
+      WorkDeployAgent.codex =>
+        (packStatus != null && packStatus.codexVersion.isNotEmpty)
+            ? packStatus.codexVersion
+            : (node.codexVersion.isNotEmpty ? node.codexVersion : node.activeAgentCliVersion),
+    };
     final conflicts = work.conflictsFor(node.id);
 
     final statusColor = isOnline
@@ -842,7 +855,7 @@ class _NodeCardActionChip extends StatelessWidget {
 
 /// Pure, distraction-free page for connecting an existing remote MewHub Work
 /// node via QR scan / pairing URI or manual endpoint + access secret entry.
-/// Complete with quick port chips (`:8443` / `:8445`), collapsible TLS & proxy
+/// Complete with quick port chips (`:8443` / `:8445` / `:8447`), collapsible TLS & proxy
 /// options, TOFU certificate verification, and initial E2EE sync allowlist.
 class WorkNodeConnectPage extends StatefulWidget {
   const WorkNodeConnectPage({super.key});
@@ -1128,7 +1141,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
         final hasPairHint =
             activePairHint.agentKind.trim().isNotEmpty ||
             activePairHint.engineId.trim().isNotEmpty ||
-            activePairHint.resolvedPort == WorkDeployAgent.claude.defaultPort;
+            WorkDeployAgent.fromPort(activePairHint.resolvedPort) != WorkDeployAgent.codex;
         final capsHaveAgent =
             (result.capabilities?.agentKind.trim().isNotEmpty ?? false) ||
             (result.capabilities?.defaultEngineId.trim().isNotEmpty ?? false);
@@ -1598,6 +1611,12 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
                       agent: WorkDeployAgent.claude,
                       selected: currentPort == WorkDeployAgent.claude.defaultPort,
                       onTap: () => _selectQuickPort(WorkDeployAgent.claude.defaultPort),
+                    ),
+                    _QuickPortChip(
+                      key: const ValueKey('work-connect-port-8447'),
+                      agent: WorkDeployAgent.opencode,
+                      selected: currentPort == WorkDeployAgent.opencode.defaultPort,
+                      onTap: () => _selectQuickPort(WorkDeployAgent.opencode.defaultPort),
                     ),
                   ],
                 ),

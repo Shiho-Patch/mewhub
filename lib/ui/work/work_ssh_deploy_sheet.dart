@@ -7,22 +7,33 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/i18n.dart';
+import '../../data/proxy_config.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
 
-/// Accessible accent tint distinguishing Codex CLI and Claude Code instances
-/// in both light and dark themes (WCAG AA >= 4.8:1).
+/// Accessible accent tint distinguishing Codex CLI, Claude Code, and OpenCode
+/// instances in both light and dark themes (WCAG AA >= 4.96:1 on light surfaces,
+/// >= 6.39:1 on dark raised surfaces).
 Color workDeployAgentColor(BuildContext context, WorkDeployAgent agent) {
   final dark = Theme.of(context).brightness == Brightness.dark;
   return switch (agent) {
     WorkDeployAgent.codex => dark ? const Color(0xFF7CA6FF) : const Color(0xFF2F5FD0),
     WorkDeployAgent.claude => dark ? const Color(0xFFEA9C6B) : const Color(0xFF9E4A1B),
+    WorkDeployAgent.opencode => dark ? const Color(0xFF4DD4AC) : const Color(0xFF0D745B),
   };
 }
+
+/// Shared icon representing a [WorkDeployAgent] across deploy, node, and badge UIs.
+IconData workDeployAgentIcon(WorkDeployAgent agent) => switch (agent) {
+  WorkDeployAgent.codex => Icons.terminal_rounded,
+  WorkDeployAgent.claude => Icons.auto_awesome_rounded,
+  WorkDeployAgent.opencode => Icons.code_rounded,
+};
 
 /// Normalizes a pasted SSH host input by stripping URL scheme, userinfo,
 /// trailing path, optional `:port`, and IPv6 brackets while preserving bare
@@ -104,22 +115,268 @@ class WorkDeployErrorBox extends StatelessWidget {
   }
 }
 
-/// Returns a bilingual warning when [port] collides with the opposite agent's
+/// Returns a bilingual warning when [port] collides with another agent's
 /// default public port or local watchdog port, or `null` when safe.
 String? workDeployPortConflictWarning(WorkDeployAgent agent, int port) {
-  if (agent == WorkDeployAgent.claude && (port == 8443 || port == 8444)) {
-    return t(
-      '端口 $port 已被 Codex CLI（:8443）及其本地守护进程（127.0.0.1:8444）默认占用，可能导致冲突。建议改用 :8445。',
-      'Port $port is reserved by Codex CLI (:8443) and its local watchdog (127.0.0.1:8444). Use :8445 instead.',
-    );
-  }
-  if (agent == WorkDeployAgent.codex && (port == 8445 || port == 8446)) {
-    return t(
-      '端口 $port 已被 Claude Code（:8445）及其本地守护进程（127.0.0.1:8446）默认占用，可能导致冲突。建议改用 :8443。',
-      'Port $port is reserved by Claude Code (:8445) and its local watchdog (127.0.0.1:8446). Use :8443 instead.',
-    );
+  for (final other in WorkDeployAgent.values) {
+    if (other == agent) continue;
+    if (port == other.defaultPort || port == other.safePort) {
+      return t(
+        '端口 $port 已被 ${other.displayName}（:${other.defaultPort}）及其本地守护进程（127.0.0.1:${other.safePort}）默认占用，可能导致冲突。建议改用 :${agent.defaultPort}。',
+        'Port $port is reserved by ${other.displayName} (:${other.defaultPort}) and its local watchdog (127.0.0.1:${other.safePort}). Use :${agent.defaultPort} instead.',
+      );
+    }
   }
   return null;
+}
+
+/// Shared auto-write helper connecting to a freshly deployed server URI over
+/// HTTPS (with SSH fingerprint trust and startup retries) and falling back to
+/// saving the node config locally if the external port is temporarily blocked.
+Future<({WorkNode? node, bool savedUnbound, String? warning})> connectOrSaveWorkPairUri(
+  WorkAppState work,
+  String rawUri, {
+  String? nameOverride,
+  ProxyConfig? proxy,
+  String? hostOverride,
+  int? portOverride,
+}) async {
+  final effectiveHost = (hostOverride != null && hostOverride.trim().isNotEmpty) ? hostOverride.trim() : null;
+  final portLabel = portOverride != null && portOverride > 0 ? ':$portOverride' : '';
+  try {
+    final result = await work.connectFromPairUri(
+      rawUri,
+      nameOverride: nameOverride,
+      proxy: proxy,
+      hostOverride: effectiveHost,
+      portOverride: portOverride,
+      trustFingerprintFromSsh: true,
+      maxRetries: 4,
+    );
+    if (result.node != null) {
+      return (node: result.node, savedUnbound: false, warning: null);
+    }
+    final saved = await work.saveUnboundNodeFromPairUri(
+      rawUri,
+      nameOverride: nameOverride,
+      hostOverride: effectiveHost,
+      portOverride: portOverride,
+      proxy: proxy,
+    );
+    return (
+      node: saved,
+      savedUnbound: true,
+      warning: t(
+        '已将节点写入云电脑，但证书指纹尚未完成握手确认，请检查网络或手动核对指纹。',
+        'Node saved to Cloud PC, but TLS handshake confirmation did not complete. Check connectivity or verify fingerprint manually.',
+      ),
+    );
+  } catch (e) {
+    try {
+      final saved = await work.saveUnboundNodeFromPairUri(
+        rawUri,
+        nameOverride: nameOverride,
+        hostOverride: effectiveHost,
+        portOverride: portOverride,
+        proxy: proxy,
+      );
+      return (
+        node: saved,
+        savedUnbound: true,
+        warning: t(
+          '直连 HTTPS${portLabel.isEmpty ? '' : ' $portLabel'} 失败（请检查云服务器安全组/防火墙是否已放行该端口），已自动将节点配置写入云电脑：$e',
+          'Direct HTTPS${portLabel.isEmpty ? '' : ' $portLabel'} connection failed (verify firewall/security group allows this port). Saved node config to Cloud PC: $e',
+        ),
+      );
+    } catch (saveErr) {
+      return (
+        node: null,
+        savedUnbound: false,
+        warning: t(
+          '服务端已部署，但自动写入节点失败（无需重装）：$saveErr（连接错误：$e）',
+          'Server deployed, but saving the node failed (no reinstall needed): $saveErr (connect error: $e)',
+        ),
+      );
+    }
+  }
+}
+
+/// Shared initial E2EE provider/MCP sync allowlist dialog displayed after a
+/// newly deployed node finishes live pairing.
+Future<void> showWorkInitialSyncAllowlistDialog(BuildContext context, WorkAppState work, WorkNode node) async {
+  final store = maybeReadSettingsStore(context);
+  if (store == null || !context.mounted) return;
+  final settings = store.value;
+  final enabledProviders = settings.providers.where((p) => p.enabled).toList();
+  final enabledMcps = settings.mcpServers.where((m) => m.enabled).toList();
+
+  final selectedProviders = <String>{
+    for (final p in enabledProviders)
+      if (p.keys.isNotEmpty) p.id,
+  };
+  final selectedMcps = <String>{for (final m in enabledMcps) m.id};
+  var syncSearch = settings.currentSearch != null;
+  var syncPrompts = settings.customPromptTemplates.isNotEmpty;
+
+  final shouldSync = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => StatefulBuilder(
+      builder: (ctx, setDialogState) {
+        final theme = Theme.of(ctx);
+        final scheme = theme.colorScheme;
+        return AlertDialog(
+          key: const ValueKey('work-initial-sync-dialog'),
+          title: Text(t('首次配置加密同步白名单', 'Initial E2EE Config Sync')),
+          content: SizedBox(
+            width: double.maxFinite,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 380),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t(
+                        '勾选需要同步到「${node.name}」（${node.deployAgent.displayName}）的本地模型供应商与扩展工具。仅勾选项目会通过端到端加密上传。',
+                        'Choose which local providers and tools to sync to "${node.name}" (${node.deployAgent.displayName}). Only checked items are uploaded via E2EE.',
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+                    ),
+                    const SizedBox(height: 10),
+                    if (enabledProviders.isNotEmpty) ...[
+                      Text(
+                        t('已启用供应商', 'Enabled providers'),
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      for (final p in enabledProviders)
+                        CheckboxListTile(
+                          key: ValueKey('initial-sync-provider-${p.id}'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          secondary: ProviderLogo(provider: p, size: 28),
+                          title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(
+                            p.keys.isNotEmpty
+                                ? t(
+                                    '${p.keys.length} 个 Key · ${p.models.length} 模型',
+                                    '${p.keys.length} key(s) · ${p.models.length} models',
+                                  )
+                                : t('尚未填 API Key', 'No API key yet'),
+                          ),
+                          value: selectedProviders.contains(p.id),
+                          onChanged: (v) => setDialogState(() {
+                            if (v == true) {
+                              selectedProviders.add(p.id);
+                            } else {
+                              selectedProviders.remove(p.id);
+                            }
+                          }),
+                        ),
+                    ],
+                    if (enabledMcps.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        'MCP',
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          color: scheme.primary,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      for (final m in enabledMcps)
+                        CheckboxListTile(
+                          key: ValueKey('initial-sync-mcp-${m.id}'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          subtitle: Text(m.url, maxLines: 1, overflow: TextOverflow.ellipsis),
+                          value: selectedMcps.contains(m.id),
+                          onChanged: (v) => setDialogState(() {
+                            if (v == true) {
+                              selectedMcps.add(m.id);
+                            } else {
+                              selectedMcps.remove(m.id);
+                            }
+                          }),
+                        ),
+                    ],
+                    const Divider(height: 16),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(t('同步联网搜索配置', 'Sync web search')),
+                      value: syncSearch,
+                      onChanged: (v) => setDialogState(() => syncSearch = v ?? false),
+                    ),
+                    CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(t('同步快捷指令与助手技能', 'Sync prompts & assistant skills')),
+                      value: syncPrompts,
+                      onChanged: (v) => setDialogState(() => syncPrompts = v ?? false),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('work-initial-sync-skip-btn'),
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text(t('稍后配置', 'Skip for now')),
+            ),
+            FilledButton.icon(
+              key: const ValueKey('work-initial-sync-confirm-btn'),
+              onPressed: () => Navigator.pop(ctx, true),
+              icon: const Icon(Icons.lock_outline_rounded, size: 17),
+              label: Text(t('一键加密同步', 'Encrypt & Sync')),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  if (shouldSync != true || !context.mounted) return;
+
+  store.update((s) {
+    final providersMap = Map<String, List<String>>.from(s.work.syncedProvidersByNode)
+      ..[node.id] = selectedProviders.toList();
+    final mcpMap = Map<String, List<String>>.from(s.work.syncedMcpByNode)..[node.id] = selectedMcps.toList();
+    final searchMap = Map<String, bool>.from(s.work.syncSearchByNode)..[node.id] = syncSearch;
+    final promptsMap = Map<String, bool>.from(s.work.syncPromptsByNode)..[node.id] = syncPrompts;
+    return s.copyWith(
+      work: s.work.copyWith(
+        syncedProvidersByNode: providersMap,
+        syncedMcpByNode: mcpMap,
+        syncSearchByNode: searchMap,
+        syncPromptsByNode: promptsMap,
+      ),
+    );
+  });
+
+  try {
+    final syncRes = await work.syncNodeNow(node.id, fullSnapshot: true);
+    if (context.mounted) {
+      toast(
+        context,
+        t(
+          '已完成首次加密同步（推送 ${syncRes.pushedEntityCount} 项）',
+          'Initial encrypted sync complete (${syncRes.pushedEntityCount} items)',
+        ),
+      );
+    }
+  } catch (e) {
+    if (context.mounted) {
+      toast(context, t('白名单已保存，但首次推送失败（稍后可重试）：$e', 'Allowlist saved; initial sync failed: $e'), error: true);
+    }
+  }
 }
 
 /// Canonical 6-stage SSH deployment checklist definitions.
@@ -156,12 +413,7 @@ class WorkDeployAgentBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final color = workDeployAgentColor(context, agent);
     final label = showPort ? '${agent.displayName} :${agent.defaultPort}' : agent.displayName;
-    return MewPillBadge(
-      label: label,
-      icon: agent == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded,
-      color: color,
-      compact: compact,
-    );
+    return MewPillBadge(label: label, icon: workDeployAgentIcon(agent), color: color, compact: compact);
   }
 }
 
@@ -235,6 +487,7 @@ Future<WorkNode?> showWorkSshDeploySheet(
   String? initialHost,
   int? initialPort,
   String? initialUser,
+  ProxyConfig? initialProxy,
   bool autoStart = false,
   WorkSshDeployer Function()? deployerFactory,
 }) {
@@ -251,6 +504,7 @@ Future<WorkNode?> showWorkSshDeploySheet(
       initialHost: initialHost,
       initialPort: initialPort,
       initialUser: initialUser,
+      initialProxy: initialProxy,
       autoStart: autoStart && initialConfig != null,
       deployerFactory: deployerFactory,
     ),
@@ -306,6 +560,7 @@ class _WorkSshDeploySheet extends StatefulWidget {
     this.initialHost,
     this.initialPort,
     this.initialUser,
+    this.initialProxy,
     this.autoStart = false,
     this.deployerFactory,
   });
@@ -315,6 +570,7 @@ class _WorkSshDeploySheet extends StatefulWidget {
   final String? initialHost;
   final int? initialPort;
   final String? initialUser;
+  final ProxyConfig? initialProxy;
   final bool autoStart;
   final WorkSshDeployer Function()? deployerFactory;
 
@@ -341,6 +597,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   bool _obscurePassphrase = true;
   bool _withDocker = false;
   bool _withDevTools = false;
+  bool _autoWriteNode = true;
   String _mirrorPrefix = '';
   bool _mirrorHydrated = false;
   String? _formError;
@@ -349,6 +606,9 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   StreamSubscription<WorkSshDeployProgress>? _deploySub;
   WorkSshDeployProgress? _progress;
   WorkNode? _pairedNode;
+  bool _savedUnbound = false;
+  String? _pendingPairUri;
+  bool _writingNode = false;
   String? _pairWarning;
   WorkDeployAgent? _runAgent;
   int? _runPort;
@@ -357,6 +617,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
   bool _deploying = false;
   bool _cancelling = false;
   bool _autoStarted = false;
+  bool _syncPromptShownForCurrentRun = false;
 
   @override
   void initState() {
@@ -535,6 +796,76 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     );
   }
 
+  void _continueWithAgent(WorkDeployAgent nextAgent) {
+    setState(() {
+      _agent = nextAgent;
+      _portManuallyEdited = false;
+      _listenPortCtrl.text = '${nextAgent.defaultPort}';
+      _nodeNameCtrl.clear();
+      _domainCtrl.clear();
+      _progress = null;
+      _pairedNode = null;
+      _savedUnbound = false;
+      _pendingPairUri = null;
+      _writingNode = false;
+      _pairWarning = null;
+      _runAgent = null;
+      _runPort = null;
+      _runHost = null;
+      _runSshPort = null;
+      _cancelling = false;
+      _formError = null;
+      _syncPromptShownForCurrentRun = false;
+    });
+  }
+
+  Future<void> _handleOneClickWriteNode() async {
+    final uri = _pendingPairUri;
+    final work = maybeReadWorkState(context);
+    if (uri == null || uri.isEmpty || work == null || _writingNode) return;
+    final runHost = _runHost ?? normalizeWorkSshHost(_hostCtrl.text);
+    final runPort = _runPort ?? _effectiveListenPort;
+    final domain = _domainCtrl.text.trim();
+    final hostOverride = domain.isNotEmpty ? domain : (runHost.isNotEmpty ? runHost : null);
+    final nameTrimmed = _nodeNameCtrl.text.trim();
+    setState(() => _writingNode = true);
+    try {
+      final res = await connectOrSaveWorkPairUri(
+        work,
+        uri,
+        nameOverride: nameTrimmed.isNotEmpty ? nameTrimmed : null,
+        proxy: widget.initialProxy,
+        hostOverride: hostOverride,
+        portOverride: runPort,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pairedNode = res.node;
+        _savedUnbound = res.savedUnbound;
+        _pairWarning = res.warning;
+        if (res.node != null) _pendingPairUri = null;
+      });
+      final node = res.node;
+      if (node != null) {
+        unawaited(HapticFeedback.mediumImpact());
+        toast(
+          context,
+          res.savedUnbound
+              ? t('已将「${node.name}」写入云电脑（待放行端口后连接）', 'Saved "${node.name}" to Cloud PC (open port to connect)')
+              : t('已将「${node.name}」写入云电脑', 'Saved "${node.name}" to Cloud PC'),
+        );
+        if (!res.savedUnbound && !_syncPromptShownForCurrentRun) {
+          _syncPromptShownForCurrentRun = true;
+          unawaited(showWorkInitialSyncAllowlistDialog(context, work, node));
+        }
+      } else if (res.warning != null) {
+        toast(context, res.warning!, error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _writingNode = false);
+    }
+  }
+
   void _startDeploy(WorkSshDeployConfig config) {
     FocusManager.instance.primaryFocus?.unfocus();
     unawaited(_deploySub?.cancel());
@@ -544,6 +875,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     final runPort = config.effectiveListenPort;
     final runHost = normalizeWorkSshHost(config.host);
     final runSshPort = config.sshPort;
+    final hostOverride = config.domain.trim().isNotEmpty ? config.domain.trim() : runHost;
 
     setState(() {
       _deployer = deployer;
@@ -554,7 +886,11 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
       _runHost = runHost;
       _runSshPort = runSshPort;
       _pairedNode = null;
+      _savedUnbound = false;
+      _pendingPairUri = null;
+      _writingNode = false;
       _pairWarning = null;
+      _syncPromptShownForCurrentRun = false;
       _progress = WorkSshDeployProgress(
         stage: WorkSshDeployStage.connecting,
         progress: 0.05,
@@ -564,23 +900,23 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
 
     final stream = deployer.deploy(
       config,
+      hasExistingSecret: (nodeId) => work?.hasLocalSecretForNode(nodeId) ?? false,
       onPairUriReady: (uri, nameOverride) async {
-        if (work == null) return;
-        try {
-          final result = await work.connectFromPairUri(uri, nameOverride: nameOverride);
-          if (result.node != null) {
-            _pairedNode = result.node;
-          } else if (result.requiresTofuConfirmation) {
-            _pairWarning = t(
-              '服务端已部署，但检测到证书指纹变动，请前往「连接已有节点」手动核对指纹并确认连接。',
-              'Server deployed, but TLS fingerprint confirmation is required — open Connect Node to verify and pair.',
-            );
-          }
-        } catch (e) {
-          _pairWarning = t(
-            '服务端已部署完成，但自动配对失败（无需重装）：$e',
-            'Server deployed, but auto-pairing failed (no reinstall needed): $e',
-          );
+        _pendingPairUri = uri;
+        if (!_autoWriteNode || work == null) return;
+        final res = await connectOrSaveWorkPairUri(
+          work,
+          uri,
+          nameOverride: nameOverride,
+          proxy: widget.initialProxy,
+          hostOverride: hostOverride,
+          portOverride: runPort,
+        );
+        _pairedNode = res.node;
+        _savedUnbound = res.savedUnbound;
+        _pairWarning = res.warning;
+        if (res.node != null) {
+          _pendingPairUri = null;
         }
       },
     );
@@ -590,6 +926,9 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
         if (!mounted) return;
         setState(() {
           _progress = snap;
+          if (_pairedNode == null && snap.extractedPairUri != null && snap.extractedPairUri!.isNotEmpty) {
+            _pendingPairUri = snap.extractedPairUri;
+          }
           if (snap.isTerminal) {
             _deploying = false;
             _cancelling = false;
@@ -598,20 +937,43 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
         _scrollLogsToBottom();
         if (snap.stage == WorkSshDeployStage.completed) {
           unawaited(HapticFeedback.mediumImpact());
-          toast(
-            context,
-            _pairedNode != null
-                ? t(
-                    '${runAgent.displayName} 部署完成并已自动连接「${_pairedNode!.name}」',
-                    '${runAgent.displayName} deployed & paired "${_pairedNode!.name}"',
-                  )
-                : _pairWarning != null
-                ? t(
-                    '${runAgent.displayName} 已部署完成，请手动完成配对',
-                    '${runAgent.displayName} deployed — please complete pairing manually',
-                  )
-                : t('${runAgent.displayName} 部署完成！请查看输出日志确认配对信息', '${runAgent.displayName} deployment complete'),
-          );
+          final paired = _pairedNode;
+          if (paired != null) {
+            toast(
+              context,
+              _savedUnbound
+                  ? t(
+                      '已自动将「${paired.name}」写入云电脑（待放行端口后连接）',
+                      'Saved "${paired.name}" to Cloud PC (open port to connect)',
+                    )
+                  : t('已自动将「${paired.name}」写入云电脑', 'Saved "${paired.name}" to Cloud PC'),
+            );
+            if (!_savedUnbound && !_syncPromptShownForCurrentRun && work != null) {
+              _syncPromptShownForCurrentRun = true;
+              unawaited(showWorkInitialSyncAllowlistDialog(context, work, paired));
+            }
+          } else if (_pendingPairUri != null) {
+            toast(
+              context,
+              t(
+                '${runAgent.displayName} 部署完成，点击「一键写入云电脑节点」即可添加',
+                '${runAgent.displayName} deployed — tap "Save Node to Cloud PC" to add it',
+              ),
+            );
+          } else if (_pairWarning != null) {
+            toast(
+              context,
+              t(
+                '${runAgent.displayName} 已部署完成，请手动完成配对',
+                '${runAgent.displayName} deployed — please complete pairing manually',
+              ),
+            );
+          } else {
+            toast(
+              context,
+              t('${runAgent.displayName} 部署完成！请查看输出日志确认配对信息', '${runAgent.displayName} deployment complete'),
+            );
+          }
         } else if (snap.stage == WorkSshDeployStage.failed) {
           toast(
             context,
@@ -742,19 +1104,26 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
             children: [
               LayoutBuilder(
                 builder: (context, constraints) {
-                  final compact = constraints.maxWidth < 360;
+                  final compact = constraints.maxWidth < 440;
                   return SizedBox(
                     width: double.infinity,
                     child: SegmentedButton<WorkDeployAgent>(
                       key: const ValueKey('ssh-sheet-agent-selector'),
                       showSelectedIcon: false,
+                      style: compact
+                          ? ButtonStyle(
+                              visualDensity: VisualDensity.compact,
+                              padding: const WidgetStatePropertyAll(EdgeInsets.symmetric(horizontal: 6, vertical: 6)),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                            )
+                          : null,
                       segments: [
                         for (final a in WorkDeployAgent.values)
                           ButtonSegment<WorkDeployAgent>(
                             value: a,
                             label: compact
                                 ? Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 2),
+                                    padding: const EdgeInsets.symmetric(vertical: 1),
                                     child: Column(
                                       mainAxisSize: MainAxisSize.min,
                                       children: [
@@ -762,11 +1131,11 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                                           a.displayName,
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                                          style: const TextStyle(fontSize: 11.2, fontWeight: FontWeight.w600),
                                         ),
                                         Text(
                                           ':${a.defaultPort}',
-                                          style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace'),
+                                          style: const TextStyle(fontSize: 10, fontFamily: 'monospace'),
                                         ),
                                       ],
                                     ),
@@ -1032,6 +1401,25 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                 Text(_formError!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
               ],
               const SizedBox(height: 10),
+              SwitchListTile.adaptive(
+                key: const ValueKey('ssh-sheet-auto-write-node-toggle'),
+                dense: true,
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                value: _autoWriteNode,
+                onChanged: (v) => setState(() => _autoWriteNode = v),
+                title: Text(
+                  t('部署完成后自动写入云电脑节点', 'Auto-save node to Cloud PC after deploy'),
+                  style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  t(
+                    '默认自动配对；若防火墙拦截端口则先写入节点配置',
+                    'Auto-pairs by default; saves config locally if firewall blocks the port',
+                  ),
+                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.3),
+                ),
+              ),
+              const SizedBox(height: 6),
               Text(
                 t(
                   'SSH 凭据仅在当前部署内存中使用，不会落盘或上传至任何第三方服务器。',
@@ -1079,7 +1467,7 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
     final runPort = _runPort ?? _effectiveListenPort;
     final runHost = _runHost ?? normalizeWorkSshHost(_hostCtrl.text);
     final runSshPort = _runSshPort ?? (int.tryParse(_sshPortCtrl.text.trim()) ?? 22);
-    final otherAgent = runAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
+    final otherAgents = WorkDeployAgent.values.where((a) => a != runAgent).toList();
 
     final statusColor = isDone ? mew.success : (isFailed ? scheme.error : (isCancelled ? mew.warning : scheme.primary));
 
@@ -1190,26 +1578,35 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                   Container(
                     padding: const EdgeInsets.all(12),
                     decoration: BoxDecoration(
-                      color: mew.success.withValues(alpha: 0.12),
+                      color: (_savedUnbound ? mew.warning : mew.success).withValues(alpha: 0.12),
                       borderRadius: MewRadius.rMd,
-                      border: Border.all(color: mew.success.withValues(alpha: 0.35)),
+                      border: Border.all(color: (_savedUnbound ? mew.warning : mew.success).withValues(alpha: 0.35)),
                     ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Icon(Icons.verified_rounded, color: mew.success, size: 20),
+                        Icon(
+                          _savedUnbound ? Icons.cloud_done_outlined : Icons.verified_rounded,
+                          color: _savedUnbound ? mew.warning : mew.success,
+                          size: 20,
+                        ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                t(
-                                  '已自动完成配对并设为当前云电脑：「${_pairedNode!.name}」',
-                                  'Auto-paired & activated "${_pairedNode!.name}"',
-                                ),
+                                _savedUnbound
+                                    ? t(
+                                        '已写入云电脑（待放行端口后连接）：「${_pairedNode!.name}」',
+                                        'Saved to Cloud PC (open port to connect): "${_pairedNode!.name}"',
+                                      )
+                                    : t(
+                                        '已自动写入云电脑并设为当前节点：「${_pairedNode!.name}」',
+                                        'Saved to Cloud PC & activated "${_pairedNode!.name}"',
+                                      ),
                                 style: theme.textTheme.bodySmall?.copyWith(
-                                  color: mew.success,
+                                  color: _savedUnbound ? mew.warning : mew.success,
                                   fontWeight: FontWeight.w700,
                                 ),
                               ),
@@ -1235,6 +1632,36 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                       ],
                     ),
                   ),
+                  if (_pairWarning != null) ...[
+                    const SizedBox(height: 8),
+                    WorkDeployWarningBanner(
+                      key: const ValueKey('ssh-deploy-pair-warning'),
+                      message: _pairWarning!,
+                      fixLabel: t('前往连接已有节点', 'Open Connect Node'),
+                      onFix: () => Navigator.of(context).pushNamed('/work/pair'),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                ] else if (isDone && _pendingPairUri != null) ...[
+                  WorkOneClickWriteNodeCard(
+                    buttonKey: const ValueKey('ssh-deploy-one-click-write-node-btn'),
+                    pairUri: _pendingPairUri!,
+                    fallbackAgent: runAgent,
+                    fallbackHost: runHost,
+                    fallbackPort: runPort,
+                    fallbackName: _nodeNameCtrl.text.trim(),
+                    writing: _writingNode,
+                    onWrite: _handleOneClickWriteNode,
+                  ),
+                  if (_pairWarning != null) ...[
+                    const SizedBox(height: 8),
+                    WorkDeployWarningBanner(
+                      key: const ValueKey('ssh-deploy-pair-warning'),
+                      message: _pairWarning!,
+                      fixLabel: t('前往连接已有节点', 'Open Connect Node'),
+                      onFix: () => Navigator.of(context).pushNamed('/work/pair'),
+                    ),
+                  ],
                   const SizedBox(height: 10),
                 ] else if (isDone && _pairWarning != null) ...[
                   WorkDeployWarningBanner(
@@ -1288,35 +1715,28 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                       icon: const Icon(Icons.check_rounded, size: 18),
                       label: Text(t('完成', 'Done')),
                     ),
-                    const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      key: const ValueKey('ssh-deploy-continue-other-agent-btn'),
-                      onPressed: () => setState(() {
-                        _agent = otherAgent;
-                        _portManuallyEdited = false;
-                        _listenPortCtrl.text = '${otherAgent.defaultPort}';
-                        _nodeNameCtrl.clear();
-                        _domainCtrl.clear();
-                        _progress = null;
-                        _pairedNode = null;
-                        _pairWarning = null;
-                        _runAgent = null;
-                        _runPort = null;
-                        _runHost = null;
-                        _runSshPort = null;
-                        _cancelling = false;
-                        _formError = null;
-                      }),
-                      icon: const Icon(Icons.add_circle_outline_rounded, size: 17),
-                      label: Text(
-                        t(
-                          '在此服务器继续部署 ${otherAgent.displayName} (:${otherAgent.defaultPort})',
-                          'Also deploy ${otherAgent.displayName} (:${otherAgent.defaultPort}) here',
+                    for (var i = 0; i < otherAgents.length; i++) ...[
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        key: i == 0
+                            ? const ValueKey('ssh-deploy-continue-other-agent-btn')
+                            : ValueKey('ssh-deploy-continue-agent-${otherAgents[i].wire}-btn'),
+                        onPressed: () => _continueWithAgent(otherAgents[i]),
+                        icon: Icon(
+                          workDeployAgentIcon(otherAgents[i]),
+                          size: 17,
+                          color: workDeployAgentColor(context, otherAgents[i]),
                         ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                        label: Text(
+                          t(
+                            '在此服务器继续部署 ${otherAgents[i].displayName} (:${otherAgents[i].defaultPort})',
+                            'Also deploy ${otherAgents[i].displayName} (:${otherAgents[i].defaultPort}) here',
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 )
               : Row(
@@ -1343,6 +1763,136 @@ class _WorkSshDeploySheetState extends State<_WorkSshDeploySheet> {
                 ),
         ),
       ],
+    );
+  }
+}
+
+/// Prominent one-click prompt card shown after deployment when auto-write was
+/// turned off or did not run yet, summarizing the target node name, agent
+/// badge, `host:port`, and TLS short fingerprint parsed from [pairUri].
+class WorkOneClickWriteNodeCard extends StatelessWidget {
+  const WorkOneClickWriteNodeCard({
+    super.key,
+    required this.buttonKey,
+    required this.pairUri,
+    required this.fallbackAgent,
+    required this.fallbackHost,
+    required this.fallbackPort,
+    this.fallbackName = '',
+    required this.writing,
+    required this.onWrite,
+  });
+
+  final Key buttonKey;
+  final String pairUri;
+  final WorkDeployAgent fallbackAgent;
+  final String fallbackHost;
+  final int fallbackPort;
+  final String fallbackName;
+  final bool writing;
+  final VoidCallback onWrite;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+
+    WorkPairPayload? parsed;
+    try {
+      parsed = parsePairUri(pairUri);
+    } catch (_) {
+      parsed = null;
+    }
+
+    final agent = parsed != null ? WorkDeployAgent.fromEngineId(parsed.resolvedEngineId) : fallbackAgent;
+    final host = (parsed != null && parsed.resolvedAddress.isNotEmpty) ? parsed.resolvedAddress : fallbackHost;
+    final port = (parsed != null && parsed.resolvedPort > 0) ? parsed.resolvedPort : fallbackPort;
+    final endpoint = host.isEmpty
+        ? ':$port'
+        : (host.contains(':') && !host.startsWith('[') ? '[$host]:$port' : '$host:$port');
+    final displayName = fallbackName.isNotEmpty
+        ? fallbackName
+        : (parsed != null && parsed.nodeName.trim().isNotEmpty ? parsed.nodeName.trim() : agent.displayName);
+    final fp = parsed?.shortFingerprint ?? '';
+
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: scheme.primaryContainer.withValues(alpha: theme.brightness == Brightness.dark ? 0.34 : 0.50),
+        borderRadius: MewRadius.rMd,
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.42)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              IconBadge(Icons.cloud_upload_outlined, color: scheme.primary, size: 32),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      t('部署已完成，是否写入云电脑节点？', 'Ready to add to Cloud PC'),
+                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                    Text(
+                      displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              WorkDeployAgentBadge(agent: agent, compact: true),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                decoration: BoxDecoration(
+                  color: mew.codeSurface,
+                  borderRadius: MewRadius.rSm,
+                  border: Border.all(color: mew.subtleBorder, width: 0.8),
+                ),
+                child: Text(
+                  endpoint,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontFamily: 'monospace',
+                    fontFamilyFallback: const ['Menlo', 'Courier'],
+                    fontWeight: FontWeight.w600,
+                    color: scheme.onSurface,
+                  ),
+                ),
+              ),
+              if (fp.isNotEmpty)
+                MewPillBadge(
+                  label: t('TLS 指纹 $fp', 'TLS $fp'),
+                  icon: Icons.verified_user_outlined,
+                  color: mew.success,
+                  compact: true,
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            key: buttonKey,
+            onPressed: writing ? null : onWrite,
+            icon: writing
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.add_to_queue_rounded, size: 18),
+            label: Text(writing ? t('正在写入云电脑…', 'Saving to Cloud PC…') : t('一键写入云电脑节点', 'Save Node to Cloud PC')),
+          ),
+        ],
+      ),
     );
   }
 }

@@ -264,7 +264,7 @@ func splitShellSegments(cmd string) []string {
 // IsFullBypassPolicy reports whether policy disables approval gating across all risk levels (L0..L3).
 func IsFullBypassPolicy(policy string) bool {
 	switch strings.ToLower(strings.TrimSpace(policy)) {
-	case "full_bypass", "never", "full_access", "yolo", "danger_full_access":
+	case "full_bypass", "fullbypass", "full-bypass", "never", "full_access", "yolo", "danger_full_access", "danger-full-access":
 		return true
 	default:
 		return false
@@ -281,7 +281,7 @@ func ShouldAutoApprove(policy string, level RiskLevel) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(policy)) {
-	case "sandbox_auto":
+	case "sandbox_auto", "sandboxauto", "auto":
 		return level == RiskL0 || level == RiskL1
 	case "plan", "ask", "":
 		return level == RiskL0

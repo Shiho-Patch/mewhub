@@ -13,7 +13,6 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
-import '../widgets/provider_logo.dart';
 import 'work_install_guide_card.dart';
 import 'work_ssh_deploy_sheet.dart';
 
@@ -46,7 +45,7 @@ class _QuickCtlItem {
 }
 
 List<_QuickCtlItem> _quickCtlItemsFor(WorkDeployAgent agent) {
-  final prefix = agent == WorkDeployAgent.claude ? 'mewhubctl --agent claude' : 'mewhubctl';
+  final prefix = agent == WorkDeployAgent.codex ? 'mewhubctl' : 'mewhubctl --agent ${agent.wire}';
   return [
     _QuickCtlItem(command: '$prefix status', labelZh: '查看服务状态与连接信息', labelEn: 'Daemon status & endpoint'),
     _QuickCtlItem(command: '$prefix doctor', labelZh: '检查环境、沙箱与资源诊断', labelEn: 'Environment & sandbox diagnostics'),
@@ -57,11 +56,12 @@ List<_QuickCtlItem> _quickCtlItemsFor(WorkDeployAgent agent) {
   ];
 }
 
-/// Standalone dual-agent Server Deployment Center (`/work/deploy`).
+/// Standalone 3-agent Server Deployment Center (`/work/deploy`).
 ///
-/// Deploys a single isolated agent instance per run (`Codex CLI` on `:8443` or
-/// `Claude Code` on `:8445`) via SSH auto-deploy or manual terminal script, and
-/// streamlines deploying the second agent side-by-side on the same server.
+/// Deploys a single isolated agent instance per run (`Codex CLI` on `:8443`,
+/// `Claude Code` on `:8445`, or `OpenCode` on `:8447`) via SSH auto-deploy or
+/// manual terminal script, and streamlines deploying additional agents
+/// side-by-side on the same server.
 class WorkServerDeployPage extends StatefulWidget {
   const WorkServerDeployPage({super.key, this.args, this.deployerFactory});
 
@@ -100,6 +100,8 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
   bool _obscurePassphrase = true;
   bool _withDevTools = false;
   bool _withDocker = false;
+  bool _agentDetailsExpanded = false;
+  bool _autoWriteNode = true;
   bool _advancedExpanded = false;
   bool _offlineExpanded = false;
   bool _cheatSheetExpanded = false;
@@ -119,6 +121,9 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
   StreamSubscription<WorkSshDeployProgress>? _deploySub;
   WorkSshDeployProgress? _progress;
   WorkNode? _pairedNode;
+  bool _savedUnbound = false;
+  String? _pendingPairUri;
+  bool _writingNode = false;
   String? _pairWarning;
   WorkDeployAgent? _runAgent;
   int? _runPort;
@@ -289,6 +294,9 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
       }
       _progress = null;
       _pairedNode = null;
+      _savedUnbound = false;
+      _pendingPairUri = null;
+      _writingNode = false;
       _pairWarning = null;
       _runAgent = null;
       _runPort = null;
@@ -307,9 +315,7 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
     });
   }
 
-  void _continueWithOtherAgent() {
-    final completedAgent = _runAgent ?? _agent;
-    final nextAgent = completedAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
+  void _continueWithAgent(WorkDeployAgent nextAgent) {
     setState(() {
       _agent = nextAgent;
       _portManuallyCustomized = false;
@@ -318,6 +324,9 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
       _domainCtrl.clear();
       _progress = null;
       _pairedNode = null;
+      _savedUnbound = false;
+      _pendingPairUri = null;
+      _writingNode = false;
       _pairWarning = null;
       _runAgent = null;
       _runPort = null;
@@ -437,6 +446,54 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
     );
   }
 
+  Future<void> _handleOneClickWriteNode() async {
+    final uri = _pendingPairUri;
+    final work = maybeReadWorkState(context);
+    if (uri == null || uri.isEmpty || work == null || _writingNode) return;
+    final clientProxy = _parseClientProxy(setValidationError: false);
+    final runHost = _runHost ?? normalizeWorkSshHost(_hostCtrl.text);
+    final runPort = _runPort ?? _effectivePort;
+    final domain = _domainCtrl.text.trim();
+    final hostOverride = domain.isNotEmpty ? domain : (runHost.isNotEmpty ? runHost : null);
+    final nameTrimmed = _nodeNameCtrl.text.trim();
+    setState(() => _writingNode = true);
+    try {
+      final res = await connectOrSaveWorkPairUri(
+        work,
+        uri,
+        nameOverride: nameTrimmed.isNotEmpty ? nameTrimmed : null,
+        proxy: clientProxy,
+        hostOverride: hostOverride,
+        portOverride: runPort,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pairedNode = res.node;
+        _savedUnbound = res.savedUnbound;
+        _pairWarning = res.warning;
+        if (res.node != null) _pendingPairUri = null;
+      });
+      final node = res.node;
+      if (node != null) {
+        unawaited(HapticFeedback.mediumImpact());
+        toast(
+          context,
+          res.savedUnbound
+              ? t('已将「${node.name}」写入云电脑（待放行端口后连接）', 'Saved "${node.name}" to Cloud PC (open port to connect)')
+              : t('已将「${node.name}」写入云电脑', 'Saved "${node.name}" to Cloud PC'),
+        );
+        if (!res.savedUnbound && !_syncPromptShownForCurrentRun) {
+          _syncPromptShownForCurrentRun = true;
+          unawaited(showWorkInitialSyncAllowlistDialog(context, work, node));
+        }
+      } else if (res.warning != null) {
+        toast(context, res.warning!, error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _writingNode = false);
+    }
+  }
+
   void _startDeploy() {
     final config = _buildValidatedConfig();
     if (config == null) return;
@@ -450,6 +507,7 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
     final runPort = config.effectiveListenPort;
     final runHost = normalizeWorkSshHost(config.host);
     final runSshPort = config.sshPort;
+    final hostOverride = config.domain.trim().isNotEmpty ? config.domain.trim() : runHost;
 
     setState(() {
       _deployer = deployer;
@@ -460,6 +518,9 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
       _runHost = runHost;
       _runSshPort = runSshPort;
       _pairedNode = null;
+      _savedUnbound = false;
+      _pendingPairUri = null;
+      _writingNode = false;
       _pairWarning = null;
       _syncPromptShownForCurrentRun = false;
       _progress = WorkSshDeployProgress(
@@ -471,20 +532,23 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
 
     final stream = deployer.deploy(
       config,
+      hasExistingSecret: (nodeId) => work?.hasLocalSecretForNode(nodeId) ?? false,
       onPairUriReady: (uri, nameOverride) async {
-        if (work == null) return;
-        try {
-          final result = await work.connectFromPairUri(uri, nameOverride: nameOverride, proxy: clientProxy);
-          if (result.node != null) {
-            _pairedNode = result.node;
-          } else if (result.requiresTofuConfirmation) {
-            _pairWarning = t(
-              '检测到证书指纹变动，请前往「连接已有节点」手动核对指纹并确认连接。',
-              'TLS fingerprint confirmation required — open Connect Node to verify and pair.',
-            );
-          }
-        } catch (e) {
-          _pairWarning = t('服务端已部署，但自动配对失败：$e', 'Server deployed, but auto-pairing failed: $e');
+        _pendingPairUri = uri;
+        if (!_autoWriteNode || work == null) return;
+        final res = await connectOrSaveWorkPairUri(
+          work,
+          uri,
+          nameOverride: nameOverride,
+          proxy: clientProxy,
+          hostOverride: hostOverride,
+          portOverride: runPort,
+        );
+        _pairedNode = res.node;
+        _savedUnbound = res.savedUnbound;
+        _pairWarning = res.warning;
+        if (res.node != null) {
+          _pendingPairUri = null;
         }
       },
     );
@@ -494,6 +558,9 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
         if (!mounted) return;
         setState(() {
           _progress = snap;
+          if (_pairedNode == null && snap.extractedPairUri != null && snap.extractedPairUri!.isNotEmpty) {
+            _pendingPairUri = snap.extractedPairUri;
+          }
           if (snap.isTerminal) {
             _deploying = false;
             _cancelling = false;
@@ -506,15 +573,25 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
           if (paired != null) {
             toast(
               context,
+              _savedUnbound
+                  ? t(
+                      '已自动将「${paired.name}」写入云电脑（待放行端口后连接）',
+                      'Saved "${paired.name}" to Cloud PC (open port to connect)',
+                    )
+                  : t('已自动将「${paired.name}」写入云电脑', 'Saved "${paired.name}" to Cloud PC'),
+            );
+            if (!_savedUnbound && !_syncPromptShownForCurrentRun && work != null) {
+              _syncPromptShownForCurrentRun = true;
+              unawaited(showWorkInitialSyncAllowlistDialog(context, work, paired));
+            }
+          } else if (_pendingPairUri != null) {
+            toast(
+              context,
               t(
-                '${runAgent.displayName} 部署完成并已连接「${paired.name}」',
-                '${runAgent.displayName} deployed & paired "${paired.name}"',
+                '${runAgent.displayName} 部署完成，点击「一键写入云电脑节点」即可添加',
+                '${runAgent.displayName} deployed — tap "Save Node to Cloud PC" to add it',
               ),
             );
-            if (!_syncPromptShownForCurrentRun && work != null) {
-              _syncPromptShownForCurrentRun = true;
-              unawaited(_showInitialSyncAllowlistDialog(work, paired));
-            }
           } else {
             toast(
               context,
@@ -601,182 +678,6 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
       toast(context, t('已复制离线安装命令', 'Copied offline install command'));
     } else {
       toast(context, t('已复制命令：$text', 'Copied: $text'));
-    }
-  }
-
-  Future<void> _showInitialSyncAllowlistDialog(WorkAppState work, WorkNode node) async {
-    final store = maybeReadSettingsStore(context);
-    if (store == null || !mounted) return;
-    final settings = store.value;
-    final enabledProviders = settings.providers.where((p) => p.enabled).toList();
-    final enabledMcps = settings.mcpServers.where((m) => m.enabled).toList();
-
-    final selectedProviders = <String>{
-      for (final p in enabledProviders)
-        if (p.keys.isNotEmpty) p.id,
-    };
-    final selectedMcps = <String>{for (final m in enabledMcps) m.id};
-    var syncSearch = settings.currentSearch != null;
-    var syncPrompts = settings.customPromptTemplates.isNotEmpty;
-
-    final shouldSync = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final theme = Theme.of(ctx);
-          final scheme = theme.colorScheme;
-          return AlertDialog(
-            key: const ValueKey('work-initial-sync-dialog'),
-            title: Text(t('首次配置加密同步白名单', 'Initial E2EE Config Sync')),
-            content: SizedBox(
-              width: double.maxFinite,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 380),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        t(
-                          '勾选需要同步到「${node.name}」（${node.deployAgent.displayName}）的本地模型供应商与扩展工具。仅勾选项目会通过端到端加密上传。',
-                          'Choose which local providers and tools to sync to "${node.name}" (${node.deployAgent.displayName}). Only checked items are uploaded via E2EE.',
-                        ),
-                        style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
-                      ),
-                      const SizedBox(height: 10),
-                      if (enabledProviders.isNotEmpty) ...[
-                        Text(
-                          t('已启用供应商', 'Enabled providers'),
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        const SizedBox(height: 4),
-                        for (final p in enabledProviders)
-                          CheckboxListTile(
-                            key: ValueKey('initial-sync-provider-${p.id}'),
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            secondary: ProviderLogo(provider: p, size: 28),
-                            title: Text(p.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(
-                              p.keys.isNotEmpty
-                                  ? t(
-                                      '${p.keys.length} 个 Key · ${p.models.length} 模型',
-                                      '${p.keys.length} key(s) · ${p.models.length} models',
-                                    )
-                                  : t('尚未填 API Key', 'No API key yet'),
-                            ),
-                            value: selectedProviders.contains(p.id),
-                            onChanged: (v) => setDialogState(() {
-                              if (v == true) {
-                                selectedProviders.add(p.id);
-                              } else {
-                                selectedProviders.remove(p.id);
-                              }
-                            }),
-                          ),
-                      ],
-                      if (enabledMcps.isNotEmpty) ...[
-                        const SizedBox(height: 8),
-                        Text(
-                          'MCP',
-                          style: theme.textTheme.labelMedium?.copyWith(
-                            color: scheme.primary,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        for (final m in enabledMcps)
-                          CheckboxListTile(
-                            key: ValueKey('initial-sync-mcp-${m.id}'),
-                            dense: true,
-                            contentPadding: EdgeInsets.zero,
-                            title: Text(m.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            subtitle: Text(m.url, maxLines: 1, overflow: TextOverflow.ellipsis),
-                            value: selectedMcps.contains(m.id),
-                            onChanged: (v) => setDialogState(() {
-                              if (v == true) {
-                                selectedMcps.add(m.id);
-                              } else {
-                                selectedMcps.remove(m.id);
-                              }
-                            }),
-                          ),
-                      ],
-                      const Divider(height: 16),
-                      CheckboxListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(t('同步联网搜索配置', 'Sync web search')),
-                        value: syncSearch,
-                        onChanged: (v) => setDialogState(() => syncSearch = v ?? false),
-                      ),
-                      CheckboxListTile(
-                        dense: true,
-                        contentPadding: EdgeInsets.zero,
-                        title: Text(t('同步快捷指令与助手技能', 'Sync prompts & assistant skills')),
-                        value: syncPrompts,
-                        onChanged: (v) => setDialogState(() => syncPrompts = v ?? false),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                key: const ValueKey('work-initial-sync-skip-btn'),
-                onPressed: () => Navigator.pop(ctx, false),
-                child: Text(t('稍后配置', 'Skip for now')),
-              ),
-              FilledButton.icon(
-                key: const ValueKey('work-initial-sync-confirm-btn'),
-                onPressed: () => Navigator.pop(ctx, true),
-                icon: const Icon(Icons.lock_outline_rounded, size: 17),
-                label: Text(t('一键加密同步', 'Encrypt & Sync')),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-
-    if (shouldSync != true || !mounted) return;
-
-    store.update((s) {
-      final providersMap = Map<String, List<String>>.from(s.work.syncedProvidersByNode)
-        ..[node.id] = selectedProviders.toList();
-      final mcpMap = Map<String, List<String>>.from(s.work.syncedMcpByNode)..[node.id] = selectedMcps.toList();
-      final searchMap = Map<String, bool>.from(s.work.syncSearchByNode)..[node.id] = syncSearch;
-      final promptsMap = Map<String, bool>.from(s.work.syncPromptsByNode)..[node.id] = syncPrompts;
-      return s.copyWith(
-        work: s.work.copyWith(
-          syncedProvidersByNode: providersMap,
-          syncedMcpByNode: mcpMap,
-          syncSearchByNode: searchMap,
-          syncPromptsByNode: promptsMap,
-        ),
-      );
-    });
-
-    try {
-      final syncRes = await work.syncNodeNow(node.id, fullSnapshot: true);
-      if (mounted) {
-        toast(
-          context,
-          t(
-            '已完成首次加密同步（推送 ${syncRes.pushedEntityCount} 项）',
-            'Initial encrypted sync complete (${syncRes.pushedEntityCount} items)',
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        toast(context, t('白名单已保存，但首次推送失败（稍后可重试）：$e', 'Allowlist saved; initial sync failed: $e'), error: true);
-      }
     }
   }
 
@@ -927,6 +828,7 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
   Widget _buildStep1AgentSelector(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final accent = workDeployAgentColor(context, _agent);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -934,74 +836,43 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
         _buildStepHeader(
           context,
           step: '1',
-          title: t('选择要部署的 Agent 服务端（单次仅部署一个独立实例）', 'Choose Agent server (one isolated instance per run)'),
+          title: t('选择要部署的 Agent 服务端（单次部署一个隔离实例）', 'Choose Agent server (one isolated instance per run)'),
         ),
         const SizedBox(height: 10),
-        LayoutBuilder(
-          builder: (context, constraints) {
-            final codexCard = _AgentProfileCard(
-              key: const ValueKey('deploy-agent-codex-card'),
-              agent: WorkDeployAgent.codex,
-              selected: _agent == WorkDeployAgent.codex,
-              description: t(
-                '内置 OpenAI Codex CLI 编程智能体，适合标准多文件研发与审阅。',
-                'Built-in OpenAI Codex CLI coding agent for multi-file engineering.',
-              ),
-              onTap: _deploying ? null : () => _selectAgent(WorkDeployAgent.codex),
-            );
-            final claudeCard = _AgentProfileCard(
-              key: const ValueKey('deploy-agent-claude-card'),
-              agent: WorkDeployAgent.claude,
-              selected: _agent == WorkDeployAgent.claude,
-              description: t(
-                '内置 Anthropic Claude Code CLI（自动安装 Node.js 22+ 与 @anthropic-ai/claude-code）。',
-                'Built-in Anthropic Claude Code CLI (auto-installs Node.js 22+ & @anthropic-ai/claude-code).',
-              ),
-              onTap: _deploying ? null : () => _selectAgent(WorkDeployAgent.claude),
-            );
-
-            if (constraints.maxWidth >= 520) {
-              return IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: codexCard),
-                    const SizedBox(width: 12),
-                    Expanded(child: claudeCard),
-                  ],
-                ),
-              );
-            }
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [codexCard, const SizedBox(height: 10), claudeCard],
-            );
-          },
-        ),
-        const SizedBox(height: 10),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerLow,
-            borderRadius: MewRadius.rSm,
-            border: Border.all(color: MewThemeColors.of(context).cardBorder, width: 0.85),
-          ),
+        _CompactAgentSegmentBar(selectedAgent: _agent, enabled: !_deploying, onSelect: _selectAgent),
+        const SizedBox(height: 6),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
           child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(Icons.info_outline_rounded, size: 16, color: scheme.primary),
-              const SizedBox(width: 8),
+              Icon(workDeployAgentIcon(_agent), size: 15, color: accent),
+              const SizedBox(width: 6),
               Expanded(
                 child: Text(
-                  t(
-                    '单次部署仅安装所选的一个 Agent（独立端口、目录与守护进程，互不覆盖）。如需在同一台服务器同时使用 Codex CLI 与 Claude Code，可分别选择两个 Agent 连续部署两次。',
-                    'Each run installs only the selected agent with its own port, directory, and daemon. To run both Codex CLI and Claude Code on the same server, deploy twice—once per agent.',
+                  '${_agent.displayName} · :${_agent.defaultPort}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelMedium?.copyWith(color: scheme.onSurface, fontWeight: FontWeight.w600),
+                ),
+              ),
+              InkWell(
+                key: const ValueKey('deploy-agent-details-toggle'),
+                borderRadius: MewRadius.rPill,
+                onTap: () => setState(() => _agentDetailsExpanded = !_agentDetailsExpanded),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  child: Text(
+                    _agentDetailsExpanded ? t('收起 ▴', 'Hide ▴') : t('详情 ▾', 'Details ▾'),
+                    style: theme.textTheme.labelSmall?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
                   ),
-                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.42),
                 ),
               ),
             ],
           ),
+        ),
+        _collapsible(
+          context,
+          child: _agentDetailsExpanded ? _AgentDetailsPanel(agent: _agent) : const SizedBox.shrink(),
         ),
       ],
     );
@@ -1170,9 +1041,11 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
                     decoration: InputDecoration(
                       isDense: true,
                       labelText: t('节点名称（可选）', 'Node name (opt)'),
-                      hintText: _agent == WorkDeployAgent.claude
-                          ? t('东京 Claude', 'Tokyo Claude')
-                          : t('东京 VPS', 'Tokyo VPS'),
+                      hintText: switch (_agent) {
+                        WorkDeployAgent.claude => t('东京 Claude', 'Tokyo Claude'),
+                        WorkDeployAgent.opencode => t('东京 OpenCode', 'Tokyo OpenCode'),
+                        WorkDeployAgent.codex => t('东京 VPS', 'Tokyo VPS'),
+                      },
                     ),
                   );
 
@@ -1475,11 +1348,33 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
           ),
         ),
 
+        const SizedBox(height: 10),
+        MewCard(
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+          borderRadius: MewRadius.rMd,
+          child: SwitchListTile.adaptive(
+            key: const ValueKey('deploy-auto-write-node-toggle'),
+            dense: true,
+            value: _autoWriteNode,
+            onChanged: _deploying ? null : (v) => setState(() => _autoWriteNode = v),
+            title: Text(
+              t('部署完成后自动写入云电脑节点', 'Auto-save node to Cloud PC after deploy'),
+              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w600),
+            ),
+            subtitle: Text(
+              t(
+                '自动完成 HTTPS 配对；若防火墙拦截端口则先保存节点配置',
+                'Auto-pairs via HTTPS; falls back to saving config if firewall blocks port',
+              ),
+              style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.3),
+            ),
+          ),
+        ),
         if (_formError != null) ...[
           const SizedBox(height: 10),
           Text(_formError!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
         ],
-        const SizedBox(height: 14),
+        const SizedBox(height: 12),
 
         // Primary Deploy CTA (or Cancel while running)
         if (_deploying)
@@ -1951,12 +1846,14 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final node = _pairedNode;
+    final pendingUri = _pendingPairUri;
     final runAgent = _runAgent ?? _agent;
     final runPort = _runPort ?? _effectivePort;
     final runHost = _runHost ?? normalizeWorkSshHost(_hostCtrl.text);
-    final other = runAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
+    final otherAgents = WorkDeployAgent.values.where((a) => a != runAgent).toList();
     final endpoint = node?.endpointLabel ?? '$runHost:$runPort';
     final fp = node?.shortFingerprint ?? '';
+    final accent = node != null && _savedUnbound ? mew.warning : mew.success;
 
     Widget summaryRow(String label, Widget value) => Padding(
       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1977,57 +1874,90 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
       key: const ValueKey('deploy-success-card'),
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: mew.success.withValues(alpha: 0.10),
+        color: accent.withValues(alpha: 0.10),
         borderRadius: MewRadius.rLg,
-        border: Border.all(color: mew.success.withValues(alpha: 0.42)),
+        border: Border.all(color: accent.withValues(alpha: 0.42)),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
             children: [
-              Icon(Icons.verified_rounded, color: mew.success, size: 22),
+              Icon(
+                node != null && _savedUnbound ? Icons.cloud_done_outlined : Icons.verified_rounded,
+                color: accent,
+                size: 22,
+              ),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
                   node != null
-                      ? t('部署完成并已自动连接', 'Deployed & Auto-Paired')
+                      ? (_savedUnbound
+                            ? t('部署完成并已写入云电脑（待放行端口）', 'Deployed & Saved (Open Port to Connect)')
+                            : t('部署完成并已自动连接', 'Deployed & Auto-Paired'))
                       : t('服务端部署已完成', 'Server Deployment Complete'),
-                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700, color: mew.success),
+                  style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700, color: accent),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          summaryRow(
-            t('节点名称', 'Node'),
-            Text(
-              node?.name ?? (_nodeNameCtrl.text.trim().isNotEmpty ? _nodeNameCtrl.text.trim() : runAgent.displayName),
-              style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700),
+          if (node == null && pendingUri != null) ...[
+            const SizedBox(height: 12),
+            WorkOneClickWriteNodeCard(
+              buttonKey: const ValueKey('deploy-one-click-write-node-btn'),
+              pairUri: pendingUri,
+              fallbackAgent: runAgent,
+              fallbackHost: runHost,
+              fallbackPort: runPort,
+              fallbackName: _nodeNameCtrl.text.trim(),
+              writing: _writingNode,
+              onWrite: _handleOneClickWriteNode,
             ),
-          ),
-          summaryRow(
-            'Agent',
-            Align(
-              alignment: Alignment.centerLeft,
-              child: WorkDeployAgentBadge(agent: node?.deployAgent ?? runAgent, compact: true),
-            ),
-          ),
-          summaryRow(
-            t('访问端点', 'Endpoint'),
-            Text(
-              endpoint,
-              style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', fontWeight: FontWeight.w600),
-            ),
-          ),
-          if (fp.isNotEmpty)
+          ] else ...[
+            const SizedBox(height: 12),
             summaryRow(
-              t('TLS 短指纹', 'TLS pin'),
+              t('节点名称', 'Node'),
               Text(
-                fp,
+                node?.name ?? (_nodeNameCtrl.text.trim().isNotEmpty ? _nodeNameCtrl.text.trim() : runAgent.displayName),
+                style: theme.textTheme.bodySmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+            ),
+            summaryRow(
+              'Agent',
+              Align(
+                alignment: Alignment.centerLeft,
+                child: WorkDeployAgentBadge(agent: node?.deployAgent ?? runAgent, compact: true),
+              ),
+            ),
+            summaryRow(
+              t('访问端点', 'Endpoint'),
+              Text(
+                endpoint,
                 style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', fontWeight: FontWeight.w600),
               ),
             ),
+            if (fp.isNotEmpty)
+              summaryRow(
+                t('TLS 短指纹', 'TLS pin'),
+                Text(
+                  fp,
+                  style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace', fontWeight: FontWeight.w600),
+                ),
+              ),
+            if (node != null && !_savedUnbound) ...[
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: MewPillBadge(
+                  key: const ValueKey('deploy-written-badge'),
+                  label: t('已写入云电脑', 'Saved to Cloud PC'),
+                  icon: Icons.check_circle_rounded,
+                  color: mew.success,
+                  compact: true,
+                ),
+              ),
+            ],
+          ],
           if (_pairWarning != null) ...[
             const SizedBox(height: 8),
             WorkDeployWarningBanner(
@@ -2037,27 +1967,43 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
             ),
           ],
           const SizedBox(height: 14),
-          FilledButton.icon(
-            key: const ValueKey('deploy-enter-workspace-btn'),
-            onPressed: _enterWorkspace,
-            icon: const Icon(Icons.arrow_forward_rounded, size: 18),
-            label: Text(t('进入工作台', 'Enter Workspace')),
-          ),
-          const SizedBox(height: 8),
-          FilledButton.tonalIcon(
-            key: const ValueKey('deploy-continue-other-agent-btn'),
-            onPressed: _continueWithOtherAgent,
-            icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
-            label: Text(
-              t(
-                '在此服务器继续部署 ${other.displayName} (:${other.defaultPort})',
-                'Deploy ${other.displayName} (:${other.defaultPort}) on this server',
-              ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+          if (node == null && pendingUri != null)
+            OutlinedButton.icon(
+              key: const ValueKey('deploy-enter-workspace-btn'),
+              onPressed: _enterWorkspace,
+              icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+              label: Text(t('进入工作台', 'Enter Workspace')),
+            )
+          else
+            FilledButton.icon(
+              key: const ValueKey('deploy-enter-workspace-btn'),
+              onPressed: _enterWorkspace,
+              icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+              label: Text(t('进入工作台', 'Enter Workspace')),
             ),
-          ),
-          if (node == null && _pairWarning == null) ...[
+          for (var i = 0; i < otherAgents.length; i++) ...[
+            const SizedBox(height: 8),
+            FilledButton.tonalIcon(
+              key: i == 0
+                  ? const ValueKey('deploy-continue-other-agent-btn')
+                  : ValueKey('deploy-continue-agent-${otherAgents[i].wire}-btn'),
+              onPressed: () => _continueWithAgent(otherAgents[i]),
+              icon: Icon(
+                workDeployAgentIcon(otherAgents[i]),
+                size: 18,
+                color: workDeployAgentColor(context, otherAgents[i]),
+              ),
+              label: Text(
+                t(
+                  '在此服务器继续部署 ${otherAgents[i].displayName} (:${otherAgents[i].defaultPort})',
+                  'Deploy ${otherAgents[i].displayName} (:${otherAgents[i].defaultPort}) on this server',
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+          if (node == null && pendingUri == null && _pairWarning == null) ...[
             const SizedBox(height: 6),
             TextButton.icon(
               onPressed: () => Navigator.of(context).pushNamed('/work/pair'),
@@ -2340,9 +2286,12 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
                       const SizedBox(width: 10),
                       Expanded(
                         child: Text(
-                          _agent == WorkDeployAgent.claude
-                              ? t('常用运维指令（mewhubctl --agent claude）', 'Ops Cheat Sheet (mewhubctl --agent claude)')
-                              : t('常用运维指令（mewhubctl）', 'Ops Cheat Sheet (mewhubctl)'),
+                          _agent == WorkDeployAgent.codex
+                              ? t('常用运维指令（mewhubctl）', 'Ops Cheat Sheet (mewhubctl)')
+                              : t(
+                                  '常用运维指令（mewhubctl --agent ${_agent.wire}）',
+                                  'Ops Cheat Sheet (mewhubctl --agent ${_agent.wire})',
+                                ),
                           style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
                         ),
                       ),
@@ -2364,11 +2313,11 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
                           children: [
                             const Divider(height: 1),
                             const SizedBox(height: 10),
-                            if (_agent == WorkDeployAgent.claude) ...[
+                            if (_agent != WorkDeployAgent.codex) ...[
                               Text(
                                 t(
-                                  '提示：服务器已自动创建快捷别名 mewhubctl-claude，等效于 mewhubctl --agent claude。',
-                                  'Tip: mewhubctl-claude is installed as an alias for mewhubctl --agent claude.',
+                                  '提示：服务器已自动创建快捷别名 mewhubctl-${_agent.wire}，等效于 mewhubctl --agent ${_agent.wire}。',
+                                  'Tip: mewhubctl-${_agent.wire} is installed as an alias for mewhubctl --agent ${_agent.wire}.',
                                 ),
                                 style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                               ),
@@ -2487,19 +2436,142 @@ class _WorkServerDeployPageState extends State<WorkServerDeployPage> {
   }
 }
 
-class _AgentProfileCard extends StatelessWidget {
-  const _AgentProfileCard({
+class _CompactAgentSegmentBar extends StatelessWidget {
+  const _CompactAgentSegmentBar({required this.selectedAgent, required this.enabled, required this.onSelect});
+
+  final WorkDeployAgent selectedAgent;
+  final bool enabled;
+  final ValueChanged<WorkDeployAgent> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final veryNarrow = constraints.maxWidth < 360;
+        return Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            borderRadius: MewRadius.rMd,
+            border: Border.all(color: mew.cardBorder, width: 0.85),
+          ),
+          child: Row(
+            children: [
+              for (var i = 0; i < WorkDeployAgent.values.length; i++) ...[
+                if (i > 0) const SizedBox(width: 4),
+                Expanded(
+                  child: _CompactAgentSegment(
+                    key: ValueKey('deploy-agent-${WorkDeployAgent.values[i].wire}-card'),
+                    agent: WorkDeployAgent.values[i],
+                    selected: WorkDeployAgent.values[i] == selectedAgent,
+                    veryNarrow: veryNarrow,
+                    dark: dark,
+                    onTap: enabled ? () => onSelect(WorkDeployAgent.values[i]) : null,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CompactAgentSegment extends StatelessWidget {
+  const _CompactAgentSegment({
     super.key,
     required this.agent,
     required this.selected,
-    required this.description,
+    required this.veryNarrow,
+    required this.dark,
     required this.onTap,
   });
 
   final WorkDeployAgent agent;
   final bool selected;
-  final String description;
+  final bool veryNarrow;
+  final bool dark;
   final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final accent = workDeployAgentColor(context, agent);
+    final shortLabel = switch (agent) {
+      WorkDeployAgent.codex => veryNarrow ? 'Codex' : agent.displayName,
+      WorkDeployAgent.claude => veryNarrow ? 'Claude' : agent.displayName,
+      WorkDeployAgent.opencode => agent.displayName,
+    };
+
+    return Material(
+      color: selected ? accent.withValues(alpha: dark ? 0.22 : 0.12) : Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: MewRadius.rSm,
+        side: BorderSide(color: selected ? accent.withValues(alpha: 0.85) : Colors.transparent, width: 1.25),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: veryNarrow ? 4 : 6, vertical: 7),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (!veryNarrow) ...[
+                    Icon(workDeployAgentIcon(agent), size: 14, color: selected ? accent : scheme.onSurfaceVariant),
+                    const SizedBox(width: 4),
+                  ],
+                  Flexible(
+                    child: Text(
+                      shortLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontSize: veryNarrow ? 11.2 : 12,
+                        fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                        color: selected ? accent : scheme.onSurface,
+                        height: 1.15,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                ':${agent.defaultPort}',
+                maxLines: 1,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontFamily: 'monospace',
+                  fontFamilyFallback: const ['Menlo', 'Courier'],
+                  fontSize: 10.2,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  color: selected ? accent : scheme.onSurfaceVariant,
+                  height: 1.1,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AgentDetailsPanel extends StatelessWidget {
+  const _AgentDetailsPanel({required this.agent});
+
+  final WorkDeployAgent agent;
 
   @override
   Widget build(BuildContext context) {
@@ -2507,65 +2579,67 @@ class _AgentProfileCard extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final accent = workDeployAgentColor(context, agent);
-    final isClaude = agent == WorkDeployAgent.claude;
-
-    return Material(
-      color: selected ? accent.withValues(alpha: 0.11) : scheme.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: MewRadius.rLg,
-        side: BorderSide(color: selected ? accent : mew.cardBorder, width: selected ? 1.6 : 0.9),
+    final cliDesc = switch (agent) {
+      WorkDeployAgent.codex => t(
+        '内置 OpenAI Codex CLI 编程智能体，适合标准多文件研发与审阅。',
+        'Built-in OpenAI Codex CLI coding agent for multi-file engineering.',
       ),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Column(
+      WorkDeployAgent.claude => t(
+        '内置 Anthropic Claude Code CLI（自动安装 Node.js 22+ 与 @anthropic-ai/claude-code）。',
+        'Built-in Anthropic Claude Code CLI (auto-installs Node.js 22+ & @anthropic-ai/claude-code).',
+      ),
+      WorkDeployAgent.opencode => t(
+        '内置 OpenCode CLI（自动安装 Node.js 22+ 与 @opencode/cli，零泄漏 Vault Bridge 鉴权）。',
+        'Built-in OpenCode CLI (auto-installs Node.js 22+ & @opencode/cli with zero-leak Vault Bridge).',
+      ),
+    };
+
+    return Container(
+      margin: const EdgeInsets.only(top: 6),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: MewRadius.rSm,
+        border: Border.all(color: mew.cardBorder, width: 0.85),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              MewPillBadge(label: ':${agent.defaultPort} / :${agent.safePort}', compact: true, color: accent),
+              MewPillBadge(label: agent.defaultHomeRoot, compact: true, color: scheme.onSurfaceVariant),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            agent.systemdUnit,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(fontFamily: 'monospace', color: scheme.onSurfaceVariant),
+          ),
+          const SizedBox(height: 6),
+          Text(cliDesc, style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurface, height: 1.4)),
+          const SizedBox(height: 8),
+          Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  IconBadge(isClaude ? Icons.auto_awesome_rounded : Icons.terminal_rounded, color: accent, size: 32),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      agent.displayName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w800),
-                    ),
+              Icon(Icons.info_outline_rounded, size: 15, color: scheme.primary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  t(
+                    '单次部署仅安装所选的一个 Agent（独立端口、目录与守护进程，互不覆盖）。如需在同一台服务器并存 Codex CLI（:8443）、Claude Code（:8445）与 OpenCode（:8447），可分别选择后连续部署。',
+                    'Each run installs only the selected agent with its own port, directory, and daemon. To coexist Codex CLI (:8443), Claude Code (:8445), and OpenCode (:8447) on one host, deploy once per agent.',
                   ),
-                  Icon(
-                    selected ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded,
-                    color: selected ? accent : scheme.onSurfaceVariant.withValues(alpha: 0.5),
-                    size: 20,
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 4,
-                children: [
-                  MewPillBadge(label: ':${agent.defaultPort}', compact: true, color: accent),
-                  MewPillBadge(label: agent.defaultHomeRoot, compact: true, color: scheme.onSurfaceVariant),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                agent.systemdUnit,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.labelSmall?.copyWith(fontFamily: 'monospace', color: scheme.onSurfaceVariant),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                description,
-                style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.38),
+                  style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.4),
+                ),
               ),
             ],
           ),
-        ),
+        ],
       ),
     );
   }

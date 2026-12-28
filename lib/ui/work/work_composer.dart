@@ -55,10 +55,11 @@ class _ActiveToken {
 }
 
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
-/// Codex native slash command palette (`Actions`), `@file` and `$skill`
+/// agent native slash command palette (`Actions`), `@file` and `$skill`
 /// autocomplete palettes, attachment chips, anchored [MewDropdownButton]
-/// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, mid-turn
-/// Steer, red Kill Switch, and dashed offline outbox queue cards (`work_outbox`).
+/// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, unified
+/// send button, floating [WorkCloudQueueBar] for queued turns, and dashed
+/// offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
   const WorkComposer({
     super.key,
@@ -67,14 +68,18 @@ class WorkComposer extends StatefulWidget {
     this.approvalPolicy = WorkApprovalPolicy.ask,
     required this.modelLabel,
     required this.onSend,
-    required this.onSteer,
-    required this.onKillSwitch,
+    this.onSteer,
+    this.onKillSwitch,
     required this.onPickModel,
     this.engineLabel = 'Codex CLI',
     this.engineId = 'codex-appserver',
     this.pendingOutbox = const [],
     this.onFlushOutbox,
     this.onCancelOutbox,
+    this.cloudQueue = const [],
+    this.onSteerQueued,
+    this.onEditQueued,
+    this.onDeleteQueued,
     this.sendOnEnter = false,
     this.reasoningEffort = WorkReasoningEffort.high,
     this.onReasoningChanged,
@@ -95,12 +100,16 @@ class WorkComposer extends StatefulWidget {
   final String engineLabel;
   final String engineId;
   final Future<void> Function(String text) onSend;
-  final Future<void> Function(String instruction) onSteer;
-  final VoidCallback onKillSwitch;
+  final Future<void> Function(String instruction)? onSteer;
+  final VoidCallback? onKillSwitch;
   final VoidCallback onPickModel;
   final List<WorkOutboxItem> pendingOutbox;
   final VoidCallback? onFlushOutbox;
   final ValueChanged<String>? onCancelOutbox;
+  final List<WorkQueuedMessage> cloudQueue;
+  final Future<void> Function(String queueId)? onSteerQueued;
+  final Future<void> Function(WorkQueuedMessage item)? onEditQueued;
+  final Future<void> Function(String queueId)? onDeleteQueued;
   final bool sendOnEnter;
   final WorkReasoningEffort reasoningEffort;
   final ValueChanged<WorkReasoningEffort>? onReasoningChanged;
@@ -123,6 +132,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   final LayerLink _composerLayerLink = LayerLink();
   final GlobalKey _composerCardKey = GlobalKey();
   final OverlayPortalController _paletteOverlayCtrl = OverlayPortalController();
+  final OverlayPortalController _queueOverlayCtrl = OverlayPortalController();
+  final LayerLink _queueLayerLink = LayerLink();
+  final GlobalKey _queueBarKey = GlobalKey();
   late final AnimationController _paletteAnimCtrl = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 130),
@@ -137,10 +149,13 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   bool _mentionDismissed = false;
   bool _skillDismissed = false;
   bool _paletteManualOpen = false;
+  bool _queueExpanded = false;
+  final Set<String> _busyQueueIds = <String>{};
   bool _workspaceFilesRequested = false;
   bool _hasOverlay = false;
   bool _wasAnyPaletteOpen = false;
   bool _overlayShowScheduled = false;
+  bool _queueOverlayShowScheduled = false;
   bool _metricsRefreshScheduled = false;
   double _topPadding = 0.0;
   double _cachedComposerWidth = 0.0;
@@ -187,6 +202,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     if (oldWidget.engineId != widget.engineId) {
       _activeSlashIndex = 0;
     }
+    if (widget.cloudQueue.length <= 1 && _queueExpanded) {
+      _queueExpanded = false;
+    }
   }
 
   @override
@@ -202,16 +220,27 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   }
 
   void _ensureOverlayShown() {
-    if (_overlayShowScheduled || _paletteOverlayCtrl.isShowing) return;
-    _overlayShowScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _overlayShowScheduled = false;
-      if (!mounted || _paletteOverlayCtrl.isShowing) return;
-      if (Overlay.maybeOf(context) != null) {
-        _paletteOverlayCtrl.show();
-        _refreshOverlayMetrics();
-      }
-    });
+    if (!_overlayShowScheduled && !_paletteOverlayCtrl.isShowing) {
+      _overlayShowScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _overlayShowScheduled = false;
+        if (!mounted || _paletteOverlayCtrl.isShowing) return;
+        if (Overlay.maybeOf(context) != null) {
+          _paletteOverlayCtrl.show();
+          _refreshOverlayMetrics();
+        }
+      });
+    }
+    if (!_queueOverlayShowScheduled && widget.cloudQueue.length > 1 && !_queueOverlayCtrl.isShowing) {
+      _queueOverlayShowScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _queueOverlayShowScheduled = false;
+        if (!mounted || _queueOverlayCtrl.isShowing || widget.cloudQueue.length <= 1) return;
+        if (Overlay.maybeOf(context) != null) {
+          _queueOverlayCtrl.show();
+        }
+      });
+    }
   }
 
   void _scheduleMetricsRefresh() {
@@ -242,6 +271,11 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   void _syncPaletteTransition(bool anyOpen, bool reduceMotion) {
     if (anyOpen && !_wasAnyPaletteOpen) {
       _wasAnyPaletteOpen = true;
+      if (_queueExpanded) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _queueExpanded) setState(() => _queueExpanded = false);
+        });
+      }
       if (reduceMotion) {
         _paletteAnimCtrl.value = 1.0;
       } else {
@@ -630,15 +664,12 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
       _paletteDismissed = false;
       _mentionDismissed = false;
       _skillDismissed = false;
+      _queueExpanded = false;
     });
     try {
       _text.clear();
       unawaited(HapticFeedback.lightImpact());
-      if (widget.isRunning && trimmed.isNotEmpty && !trimmed.startsWith('/')) {
-        await widget.onSteer(trimmed);
-      } else {
-        await widget.onSend(trimmed);
-      }
+      await widget.onSend(trimmed);
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -659,11 +690,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     final query = _activeSlashQuery;
     if (query == null) return false;
     final normalizedEngine = widget.engineId.trim().toLowerCase();
-    final isClaude =
-        normalizedEngine == WorkCodingEngine.claudeCode.id ||
-        normalizedEngine == 'claude' ||
-        normalizedEngine == 'claude_code';
-    if (!isClaude) return false;
+    if (normalizedEngine.isEmpty) return false;
+    final isCodex = WorkCodingEngine.resolve(normalizedEngine).id == WorkCodingEngine.codex.id;
+    if (isCodex) return false;
     return const {'ps', 'terminals', 'bg'}.contains(query.trim().toLowerCase());
   }
 
@@ -796,6 +825,11 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
       _scheduleMetricsRefresh();
     }
 
+    final showQueueExpanded = _queueExpanded && widget.cloudQueue.length > 1 && !anyPaletteOpen;
+    if (_hasOverlay && widget.cloudQueue.length > 1 && !_queueOverlayCtrl.isShowing) {
+      _ensureOverlayShown();
+    }
+
     final Widget composerCard = AnimatedContainer(
       key: const ValueKey('work-composer-card'),
       duration: MewMotion.duration(context, MewMotion.fast),
@@ -849,7 +883,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
               style: theme.textTheme.bodyLarge?.copyWith(fontSize: 15, height: 1.45),
               decoration: InputDecoration(
                 hintText: widget.isRunning
-                    ? t('输入纠偏指令，或 / 调用命令…', 'Steer mid-turn, or type / for actions…')
+                    ? t('输入消息加入云端队列，或 / 调用命令…', 'Send to cloud queue, or type / for actions…')
                     : (widget.isOnline
                           ? t('布置任务，或输入 / 查看命令…', 'Assign a task, or type / for actions…')
                           : t('离线中：发送后将自动加入待发队列…', 'Offline: messages queue automatically…')),
@@ -916,70 +950,139 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
                   ),
                 ),
                 const SizedBox(width: 8),
-                if (widget.isRunning) ...[
-                  if (_hasText) ...[
-                    FilledButton.tonalIcon(
-                      key: const ValueKey('work-composer-steer'),
-                      style: FilledButton.styleFrom(
-                        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                        visualDensity: VisualDensity.compact,
-                        shape: const StadiumBorder(),
+                Tooltip(
+                  message: widget.isRunning && widget.isOnline
+                      ? t('发送至云端队列', 'Send to cloud queue')
+                      : (widget.isOnline ? t('发送任务', 'Send task') : t('加入离线待发队列', 'Queue offline')),
+                  child: MewPressScale(
+                    onTap: canSend && !_sending ? _submit : null,
+                    scale: 0.9,
+                    child: AnimatedContainer(
+                      key: const ValueKey('work-composer-send'),
+                      duration: MewMotion.duration(context, MewMotion.fast),
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: canSend ? scheme.primary : scheme.surfaceContainerHigh,
+                        shape: BoxShape.circle,
                       ),
-                      onPressed: _sending ? null : _submit,
-                      icon: const Icon(Icons.alt_route_rounded, size: 15),
-                      label: Text(t('纠偏', 'Steer')),
-                    ),
-                    const SizedBox(width: 6),
-                  ],
-                  Tooltip(
-                    message: t('停止 / 紧急急停', 'Stop / Kill Switch'),
-                    child: MewPressScale(
-                      onTap: () {
-                        unfocus();
-                        widget.onKillSwitch();
-                      },
-                      scale: 0.9,
-                      child: Container(
-                        key: const ValueKey('work-composer-kill'),
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: scheme.error,
-                          shape: BoxShape.circle,
-                          boxShadow: MewShadows.soft(context),
-                        ),
-                        child: Icon(Icons.stop_rounded, size: 20, color: scheme.onError),
+                      child: Icon(
+                        widget.isOnline ? Icons.arrow_upward_rounded : Icons.schedule_send_rounded,
+                        size: 20,
+                        color: canSend ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
                       ),
                     ),
                   ),
-                ] else
-                  Tooltip(
-                    message: widget.isOnline ? t('发送任务', 'Send task') : t('加入离线待发队列', 'Queue offline'),
-                    child: MewPressScale(
-                      onTap: canSend && !_sending ? _submit : null,
-                      scale: 0.9,
-                      child: AnimatedContainer(
-                        key: const ValueKey('work-composer-send'),
-                        duration: MewMotion.duration(context, MewMotion.fast),
-                        width: 38,
-                        height: 38,
-                        decoration: BoxDecoration(
-                          color: canSend ? scheme.primary : scheme.surfaceContainerHigh,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(
-                          widget.isOnline ? Icons.arrow_upward_rounded : Icons.schedule_send_rounded,
-                          size: 20,
-                          color: canSend ? scheme.onPrimary : scheme.onSurfaceVariant.withValues(alpha: 0.55),
-                        ),
-                      ),
-                    ),
-                  ),
+                ),
               ],
             ),
           ),
         ],
       ),
+    );
+
+    final Widget? queueBarWidget = widget.cloudQueue.isEmpty
+        ? null
+        : WorkCloudQueueBar(
+            items: widget.cloudQueue,
+            expanded: showQueueExpanded,
+            busyIds: _busyQueueIds,
+            onToggleExpanded: widget.cloudQueue.length > 1
+                ? () {
+                    unawaited(HapticFeedback.selectionClick());
+                    setState(() => _queueExpanded = !_queueExpanded);
+                  }
+                : null,
+            onSteerQueued: widget.onSteerQueued == null
+                ? null
+                : (queueId) => _runQueueAction(queueId, () => widget.onSteerQueued!(queueId)),
+            onEditQueued: widget.onEditQueued == null
+                ? null
+                : (item) => _runQueueAction(item.queueId, () => widget.onEditQueued!(item)),
+            onDeleteQueued: widget.onDeleteQueued == null
+                ? null
+                : (queueId) => _runQueueAction(queueId, () => widget.onDeleteQueued!(queueId)),
+          );
+
+    final Widget? anchoredQueueWidget = queueBarWidget == null
+        ? null
+        : (_hasOverlay
+              ? OverlayPortal(
+                  controller: _queueOverlayCtrl,
+                  overlayChildBuilder: (overlayContext) {
+                    if (!showQueueExpanded) return const SizedBox.shrink();
+                    final media = MediaQuery.of(overlayContext);
+                    final width = _cachedComposerWidth > 0
+                        ? _cachedComposerWidth
+                        : (media.size.width - 24).clamp(0.0, double.infinity);
+                    final popover = _WorkCloudQueuePopover(
+                      items: widget.cloudQueue,
+                      busyIds: _busyQueueIds,
+                      onCollapse: () => setState(() => _queueExpanded = false),
+                      onSteerQueued: widget.onSteerQueued == null
+                          ? null
+                          : (queueId) => _runQueueAction(queueId, () => widget.onSteerQueued!(queueId)),
+                      onEditQueued: widget.onEditQueued == null
+                          ? null
+                          : (item) => _runQueueAction(item.queueId, () => widget.onEditQueued!(item)),
+                      onDeleteQueued: widget.onDeleteQueued == null
+                          ? null
+                          : (queueId) => _runQueueAction(queueId, () => widget.onDeleteQueued!(queueId)),
+                    );
+                    return CompositedTransformFollower(
+                      link: _queueLayerLink,
+                      showWhenUnlinked: false,
+                      targetAnchor: Alignment.topLeft,
+                      followerAnchor: Alignment.bottomLeft,
+                      offset: const Offset(0, -6),
+                      child: UnconstrainedBox(
+                        alignment: Alignment.bottomLeft,
+                        child: SizedBox(
+                          width: width,
+                          child: RepaintBoundary(child: popover),
+                        ),
+                      ),
+                    );
+                  },
+                  child: CompositedTransformTarget(key: _queueBarKey, link: _queueLayerLink, child: queueBarWidget),
+                )
+              : queueBarWidget);
+
+    final Widget? inlineFallbackQueuePopover = (!_hasOverlay && showQueueExpanded)
+        ? Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: _WorkCloudQueuePopover(
+              items: widget.cloudQueue,
+              busyIds: _busyQueueIds,
+              onCollapse: () => setState(() => _queueExpanded = false),
+              onSteerQueued: widget.onSteerQueued == null
+                  ? null
+                  : (queueId) => _runQueueAction(queueId, () => widget.onSteerQueued!(queueId)),
+              onEditQueued: widget.onEditQueued == null
+                  ? null
+                  : (item) => _runQueueAction(item.queueId, () => widget.onEditQueued!(item)),
+              onDeleteQueued: widget.onDeleteQueued == null
+                  ? null
+                  : (queueId) => _runQueueAction(queueId, () => widget.onDeleteQueued!(queueId)),
+            ),
+          )
+        : null;
+
+    final Widget dockColumn = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        ?inlineFallbackQueuePopover,
+        ?anchoredQueueWidget,
+        if (widget.pendingOutbox.isNotEmpty)
+          _OutboxQueueStrip(
+            items: widget.pendingOutbox,
+            isOnline: widget.isOnline,
+            onFlush: widget.onFlushOutbox,
+            onCancel: widget.onCancelOutbox,
+          ),
+        composerCard,
+      ],
     );
 
     final Widget anchoredComposerCard = _hasOverlay
@@ -1027,9 +1130,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
                 ),
               );
             },
-            child: CompositedTransformTarget(key: _composerCardKey, link: _composerLayerLink, child: composerCard),
+            child: CompositedTransformTarget(key: _composerCardKey, link: _composerLayerLink, child: dockColumn),
           )
-        : composerCard;
+        : dockColumn;
 
     final Widget? inlineFallbackPalette = (!_hasOverlay && anyPaletteOpen)
         ? _buildActivePalette(
@@ -1052,20 +1155,20 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            ?inlineFallbackPalette,
-            if (widget.pendingOutbox.isNotEmpty)
-              _OutboxQueueStrip(
-                items: widget.pendingOutbox,
-                isOnline: widget.isOnline,
-                onFlush: widget.onFlushOutbox,
-                onCancel: widget.onCancelOutbox,
-              ),
-            anchoredComposerCard,
-          ],
+          children: [?inlineFallbackPalette, anchoredComposerCard],
         ),
       ),
     );
+  }
+
+  Future<void> _runQueueAction(String queueId, Future<void> Function() action) async {
+    if (_busyQueueIds.contains(queueId)) return;
+    setState(() => _busyQueueIds.add(queueId));
+    try {
+      await action();
+    } finally {
+      if (mounted) setState(() => _busyQueueIds.remove(queueId));
+    }
   }
 }
 
@@ -1571,4 +1674,446 @@ class _CompactChip extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Floating cloud-persisted FIFO queue pill displayed directly above [WorkComposer].
+///
+/// Shows `#1` inline with three compact icon-only actions (steer, edit, delete).
+/// When more than one item is queued, adds a subtle stacked-card peek and a
+/// clickable count toggle that opens [_WorkCloudQueuePopover].
+class WorkCloudQueueBar extends StatelessWidget {
+  const WorkCloudQueueBar({
+    super.key,
+    required this.items,
+    this.expanded = false,
+    this.busyIds = const <String>{},
+    this.onToggleExpanded,
+    this.onSteerQueued,
+    this.onEditQueued,
+    this.onDeleteQueued,
+  });
+
+  final List<WorkQueuedMessage> items;
+  final bool expanded;
+  final Set<String> busyIds;
+  final VoidCallback? onToggleExpanded;
+  final Future<void> Function(String queueId)? onSteerQueued;
+  final Future<void> Function(WorkQueuedMessage item)? onEditQueued;
+  final Future<void> Function(String queueId)? onDeleteQueued;
+
+  @override
+  Widget build(BuildContext context) {
+    if (items.isEmpty) return const SizedBox.shrink();
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final hasMore = items.length > 1;
+    final first = items.first;
+    final borderColor = scheme.primary.withValues(alpha: dark ? 0.30 : 0.22);
+    final cardBg = Color.alphaBlend(
+      scheme.primary.withValues(alpha: dark ? 0.07 : 0.035),
+      mew.elevatedSurface.withValues(alpha: dark ? 0.96 : 0.98),
+    );
+    final preview = _queueItemPreview(first);
+
+    final Widget barCard = Container(
+      key: const ValueKey('work-cloud-queue-bar'),
+      height: 38,
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(13),
+        border: Border.all(color: borderColor, width: 0.85),
+        boxShadow: MewShadows.soft(context),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Material(
+        type: MaterialType.transparency,
+        child: Row(
+          children: [
+            Expanded(
+              child: InkWell(
+                onTap: hasMore ? onToggleExpanded : null,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 10, right: 6),
+                  child: Row(
+                    children: [
+                      Icon(Icons.cloud_queue_rounded, size: 15, color: scheme.primary),
+                      const SizedBox(width: 6),
+                      if (expanded && hasMore)
+                        Expanded(
+                          child: Text(
+                            t('云端队列 · ${items.length} 条待发', 'Cloud queue · ${items.length} queued'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 11.6,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        )
+                      else ...[
+                        const _QueuePositionBadge(position: 1),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            preview,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.onSurface.withValues(alpha: 0.90),
+                              fontWeight: FontWeight.w500,
+                              fontSize: 12.2,
+                              height: 1.2,
+                            ),
+                          ),
+                        ),
+                        if (first.images.isNotEmpty) ...[
+                          const SizedBox(width: 5),
+                          Icon(Icons.image_outlined, size: 12.5, color: scheme.onSurfaceVariant),
+                          const SizedBox(width: 2),
+                          Text(
+                            '${first.images.length}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            if (hasMore)
+              Padding(
+                padding: EdgeInsets.only(right: expanded ? 6 : 2),
+                child: Material(
+                  color: scheme.primary.withValues(alpha: dark ? 0.18 : 0.10),
+                  borderRadius: MewRadius.rPill,
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    key: const ValueKey('work-cloud-queue-toggle'),
+                    onTap: onToggleExpanded,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            expanded ? t('收起', 'Hide') : '+${items.length - 1}',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.primary,
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                          const SizedBox(width: 1),
+                          Icon(
+                            expanded ? Icons.keyboard_arrow_down_rounded : Icons.keyboard_arrow_up_rounded,
+                            size: 13.5,
+                            color: scheme.primary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            if (!expanded)
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: _QueueItemActions(
+                  item: first,
+                  busy: busyIds.contains(first.queueId),
+                  onSteerQueued: onSteerQueued,
+                  onEditQueued: onEditQueued,
+                  onDeleteQueued: onDeleteQueued,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: hasMore && !expanded
+          ? Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned(
+                  left: 8,
+                  right: 8,
+                  top: -4,
+                  height: 16,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: cardBg.withValues(alpha: dark ? 0.56 : 0.72),
+                      borderRadius: const BorderRadius.vertical(top: Radius.circular(11)),
+                      border: Border.all(color: borderColor.withValues(alpha: 0.65), width: 0.75),
+                    ),
+                  ),
+                ),
+                Padding(padding: const EdgeInsets.only(top: 1), child: barCard),
+              ],
+            )
+          : barCard,
+    );
+  }
+}
+
+class _WorkCloudQueuePopover extends StatelessWidget {
+  const _WorkCloudQueuePopover({
+    required this.items,
+    required this.busyIds,
+    required this.onCollapse,
+    this.onSteerQueued,
+    this.onEditQueued,
+    this.onDeleteQueued,
+  });
+
+  final List<WorkQueuedMessage> items;
+  final Set<String> busyIds;
+  final VoidCallback onCollapse;
+  final Future<void> Function(String queueId)? onSteerQueued;
+  final Future<void> Function(WorkQueuedMessage item)? onEditQueued;
+  final Future<void> Function(String queueId)? onDeleteQueued;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    const radius = BorderRadius.all(Radius.circular(16));
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 236),
+      child: Container(
+        key: const ValueKey('work-cloud-queue-expanded'),
+        decoration: BoxDecoration(borderRadius: radius, boxShadow: MewShadows.popover(context)),
+        child: Material(
+          color: mew.elevatedSurface.withValues(alpha: dark ? 0.98 : 0.99),
+          shape: RoundedRectangleBorder(
+            borderRadius: radius,
+            side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95), width: 0.9),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 8, 6, 6),
+                child: Row(
+                  children: [
+                    Icon(Icons.cloud_queue_rounded, size: 14.5, color: scheme.primary),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        t('云端待发队列（${items.length}）', 'Cloud Queue (${items.length})'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSurface,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                    Tooltip(
+                      message: t('收起队列', 'Collapse queue'),
+                      child: InkWell(
+                        borderRadius: MewRadius.rPill,
+                        onTap: onCollapse,
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(Icons.keyboard_arrow_down_rounded, size: 17, color: scheme.onSurfaceVariant),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, color: mew.subtleBorder),
+              Flexible(
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  itemCount: items.length,
+                  separatorBuilder: (_, _) =>
+                      Divider(height: 1, indent: 36, endIndent: 10, color: mew.subtleBorder.withValues(alpha: 0.8)),
+                  itemBuilder: (ctx, index) {
+                    final item = items[index];
+                    return Padding(
+                      padding: const EdgeInsets.fromLTRB(10, 5, 6, 5),
+                      child: Row(
+                        children: [
+                          _QueuePositionBadge(position: index + 1),
+                          const SizedBox(width: 7),
+                          Expanded(
+                            child: Text(
+                              _queueItemPreview(item),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: scheme.onSurface,
+                                fontWeight: FontWeight.w500,
+                                fontSize: 12.2,
+                                height: 1.32,
+                              ),
+                            ),
+                          ),
+                          if (item.images.isNotEmpty) ...[
+                            const SizedBox(width: 5),
+                            Icon(Icons.image_outlined, size: 12.5, color: scheme.onSurfaceVariant),
+                            const SizedBox(width: 2),
+                            Text(
+                              '${item.images.length}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontSize: 10.5,
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ],
+                          const SizedBox(width: 4),
+                          _QueueItemActions(
+                            item: item,
+                            busy: busyIds.contains(item.queueId),
+                            onSteerQueued: onSteerQueued,
+                            onEditQueued: onEditQueued,
+                            onDeleteQueued: onDeleteQueued,
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _QueuePositionBadge extends StatelessWidget {
+  const _QueuePositionBadge({required this.position});
+
+  final int position;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.12),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(
+        '#$position',
+        style: Theme.of(context).textTheme.labelSmall?.copyWith(
+          color: scheme.primary,
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+          height: 1.1,
+          fontFeatures: const [FontFeature.tabularFigures()],
+        ),
+      ),
+    );
+  }
+}
+
+class _QueueItemActions extends StatelessWidget {
+  const _QueueItemActions({
+    required this.item,
+    required this.busy,
+    this.onSteerQueued,
+    this.onEditQueued,
+    this.onDeleteQueued,
+  });
+
+  final WorkQueuedMessage item;
+  final bool busy;
+  final Future<void> Function(String queueId)? onSteerQueued;
+  final Future<void> Function(WorkQueuedMessage item)? onEditQueued;
+  final Future<void> Function(String queueId)? onDeleteQueued;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    if (busy) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(horizontal: 28),
+        child: RepaintBoundary(
+          child: SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 1.8)),
+        ),
+      );
+    }
+
+    Widget iconBtn({
+      required Key key,
+      required String tooltip,
+      required IconData icon,
+      required Color color,
+      required VoidCallback? onTap,
+    }) => Tooltip(
+      message: tooltip,
+      child: InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: SizedBox(
+          width: 28,
+          height: 28,
+          child: Icon(icon, size: 15.5, color: onTap == null ? color.withValues(alpha: 0.35) : color),
+        ),
+      ),
+    );
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        iconBtn(
+          key: ValueKey('work-queue-steer-${item.queueId}'),
+          tooltip: t('加入纠偏', 'Steer now'),
+          icon: Icons.alt_route_rounded,
+          color: scheme.primary,
+          onTap: onSteerQueued == null ? null : () => unawaited(onSteerQueued!(item.queueId)),
+        ),
+        iconBtn(
+          key: ValueKey('work-queue-edit-${item.queueId}'),
+          tooltip: t('重新编辑', 'Edit'),
+          icon: Icons.edit_outlined,
+          color: scheme.onSurfaceVariant,
+          onTap: onEditQueued == null ? null : () => unawaited(onEditQueued!(item)),
+        ),
+        iconBtn(
+          key: ValueKey('work-queue-delete-${item.queueId}'),
+          tooltip: t('删除', 'Delete'),
+          icon: Icons.close_rounded,
+          color: scheme.onSurfaceVariant,
+          onTap: onDeleteQueued == null ? null : () => unawaited(onDeleteQueued!(item.queueId)),
+        ),
+      ],
+    );
+  }
+}
+
+String _queueItemPreview(WorkQueuedMessage item) {
+  final cleaned = item.prompt.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (cleaned.isNotEmpty) return cleaned;
+  if (item.images.isNotEmpty) return t('图片附件', 'Image attachment');
+  return t('待发消息', 'Queued message');
 }

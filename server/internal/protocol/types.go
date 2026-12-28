@@ -19,6 +19,8 @@ const (
 	EventTurnInterrupted = "turn.interrupted"
 	EventTurnFailed      = "turn.failed"
 
+	EventQueueUpdated = "queue.updated"
+
 	EventPlanUpdated = "plan.updated"
 
 	EventReasoningDelta     = "reasoning.delta"
@@ -123,7 +125,24 @@ type Session struct {
 	LastReadSeq         int64   `json:"last_read_seq"`
 	LastReadAt          int64   `json:"last_read_at"`
 	HasUnreadCompletion bool    `json:"has_unread_completion"`
+	QueuedCount         int     `json:"queued_count,omitempty"`
 	MetaJSON            string  `json:"meta_json,omitempty"`
+}
+
+// QueuedMessage represents a persisted follow-up prompt waiting in a session's FIFO cloud queue.
+type QueuedMessage struct {
+	QueueID         string   `json:"queue_id"`
+	SessionID       string   `json:"session_id"`
+	ClientMsgID     string   `json:"client_msg_id,omitempty"`
+	Prompt          string   `json:"prompt"`
+	Images          []string `json:"images,omitempty"`
+	ModelRef        string   `json:"model_ref,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	ExecutionTier   string   `json:"execution_tier,omitempty"`
+	ApprovalPolicy  string   `json:"approval_policy,omitempty"`
+	Position        int64    `json:"position"`
+	CreatedAt       int64    `json:"created_at"`
+	UpdatedAt       int64    `json:"updated_at"`
 }
 
 // AgentRecord tracks a primary, coordinator, or helper sub-agent inside a session.

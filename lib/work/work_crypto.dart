@@ -149,24 +149,39 @@ class WorkPairPayload {
     return useTls;
   }
 
-  /// Resolved coding engine ID (`'claude-code'` vs `'codex-appserver'`).
+  /// Resolved coding engine ID (`'claude-code'`, `'opencode'`, or `'codex-appserver'`).
   String get resolvedEngineId {
     final kind = agentKind.trim().toLowerCase();
     final engine = engineId.trim().toLowerCase();
-    if (kind == 'claude' || kind == 'claude-code' || kind == 'claude_code') {
+    if (kind == 'claude' || kind == 'claude-code' || kind == 'claude_code' || kind == 'claudecode') {
       return 'claude-code';
     }
-    if (engine == 'claude-code' || engine == 'claude') {
+    if (kind == 'opencode' || kind == 'open-code' || kind == 'open_code' || kind == 'opencode-ai') {
+      return 'opencode';
+    }
+    if (engine == 'claude-code' || engine == 'claude' || engine == 'claude_code') {
       return 'claude-code';
     }
-    if (kind.isEmpty && engine.isEmpty && resolvedPort == 8445) {
-      return 'claude-code';
+    if (engine == 'opencode' || engine == 'open-code' || engine == 'open_code' || engine == 'opencode-ai') {
+      return 'opencode';
+    }
+    if (kind.isEmpty && engine.isEmpty) {
+      if (resolvedPort == 8445 || resolvedPort == 8446) {
+        return 'claude-code';
+      }
+      if (resolvedPort == 8447 || resolvedPort == 8448) {
+        return 'opencode';
+      }
     }
     return 'codex-appserver';
   }
 
-  /// Resolved deploy agent wire identifier (`'claude'` vs `'codex'`).
-  String get resolvedAgentKind => resolvedEngineId == 'claude-code' ? 'claude' : 'codex';
+  /// Resolved deploy agent wire identifier (`'claude'`, `'opencode'`, or `'codex'`).
+  String get resolvedAgentKind => switch (resolvedEngineId) {
+    'claude-code' => 'claude',
+    'opencode' => 'opencode',
+    _ => 'codex',
+  };
 
   String get normalizedCertPin => normalizeSpkiPin(certPin);
 

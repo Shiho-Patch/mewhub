@@ -93,6 +93,7 @@ class _ScriptedDeployer extends WorkSshDeployer {
   Stream<WorkSshDeployProgress> deploy(
     WorkSshDeployConfig config, {
     Future<void> Function(String pairUri, String? nodeName)? onPairUriReady,
+    bool Function(String nodeId)? hasExistingSecret,
   }) => onDeploy(config, onPairUriReady);
 
   @override

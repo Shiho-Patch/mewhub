@@ -879,7 +879,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final activeNodeId = activeNode?.id ?? '';
     final allExpanded =
         allFolders.isNotEmpty && allFolders.every((f) => _isFolderExpanded(activeNodeId, f.id, isDesktop));
-    final runningSessions = activeNode == null ? const <WorkSession>[] : work.runningSessionsForNode(activeNodeId);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1026,13 +1025,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             ),
           ),
 
-        // Live activity strip for running tasks only
-        if (activeNode != null && runningSessions.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
-            child: _buildActivityStrip(context, work: work, workspaces: workspaces, runningSessions: runningSessions),
-          ),
-
         // Vertical Collapsible Project Folder Tree
         Expanded(
           child: activeNode == null
@@ -1082,96 +1074,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         Divider(height: 1, color: scheme.outlineVariant.withValues(alpha: 0.7)),
         _WorkCompactFooter(work: work, settingsStore: settingsStore, onClose: widget.onClose),
       ],
-    );
-  }
-
-  Widget _buildActivityStrip(
-    BuildContext context, {
-    required WorkAppState work,
-    required List<WorkWorkspaceInfo> workspaces,
-    required List<WorkSession> runningSessions,
-  }) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final mew = MewThemeColors.of(context);
-    final dark = theme.brightness == Brightness.dark;
-    final tint = scheme.primary;
-
-    Widget row(WorkSession s) {
-      final projectLabel = _workspaceLabelFor(s, workspaces);
-      final titleText = s.title.trim().isEmpty ? t('未命名任务', 'Untitled task') : s.title.trim();
-      final combined = projectLabel.isNotEmpty ? '$projectLabel · $titleText' : titleText;
-      return Material(
-        color: Colors.transparent,
-        borderRadius: MewRadius.rXs,
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: ValueKey('work-activity-item-${s.id}'),
-          onTap: () {
-            FocusManager.instance.primaryFocus?.unfocus();
-            work.setMode(AppWorkspaceMode.work);
-            unawaited(work.openSession(s.id));
-            if (!widget.embedded) widget.onClose();
-          },
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-            child: Row(
-              children: [
-                _PulsingDot(color: scheme.primary),
-                const SizedBox(width: 7),
-                Expanded(
-                  child: Text(
-                    combined,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall?.copyWith(fontSize: 11.8, fontWeight: FontWeight.w600),
-                  ),
-                ),
-                const SizedBox(width: 4),
-                Icon(Icons.chevron_right_rounded, size: 14, color: scheme.onSurfaceVariant.withValues(alpha: 0.7)),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      key: const ValueKey('work-drawer-activity-strip'),
-      constraints: const BoxConstraints(maxHeight: 184),
-      decoration: BoxDecoration(
-        color: Color.alphaBlend(tint.withValues(alpha: dark ? 0.12 : 0.06), mew.cardSurface),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: tint.withValues(alpha: dark ? 0.34 : 0.24), width: 0.9),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(8, 7, 8, 6),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              child: Row(
-                children: [
-                  Icon(Icons.bolt_rounded, size: 13.5, color: scheme.primary),
-                  const SizedBox(width: 4),
-                  Text(
-                    t('正在运行 (${runningSessions.length})', 'Running (${runningSessions.length})'),
-                    style: theme.textTheme.labelSmall?.copyWith(
-                      fontSize: 10.8,
-                      fontWeight: FontWeight.w800,
-                      color: scheme.primary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            for (final s in runningSessions) row(s),
-          ],
-        ),
-      ),
     );
   }
 
@@ -2195,58 +2097,6 @@ class _BranchSessionDialogState extends State<_BranchSessionDialog> {
       ),
     ],
   );
-}
-
-class _PulsingDot extends StatefulWidget {
-  const _PulsingDot({required this.color});
-
-  final Color color;
-
-  @override
-  State<_PulsingDot> createState() => _PulsingDotState();
-}
-
-class _PulsingDotState extends State<_PulsingDot> with SingleTickerProviderStateMixin {
-  AnimationController? _ctrl;
-  Animation<double>? _opacity;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final reduce = MewMotion.reduceMotion(context);
-    if (reduce) {
-      _ctrl?.dispose();
-      _ctrl = null;
-      _opacity = null;
-    } else if (_ctrl == null) {
-      final ctrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 950));
-      _ctrl = ctrl;
-      _opacity = ctrl.drive(Tween<double>(begin: 0.38, end: 1.0));
-      unawaited(ctrl.repeat(reverse: true));
-    }
-  }
-
-  @override
-  void dispose() {
-    _ctrl?.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final dot = Container(
-      width: 7.5,
-      height: 7.5,
-      decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
-    );
-    final opacity = _opacity;
-    if (opacity == null || MewMotion.reduceMotion(context)) {
-      return dot;
-    }
-    return RepaintBoundary(
-      child: FadeTransition(opacity: opacity, child: dot),
-    );
-  }
 }
 
 class _ArchivedWorkSessionsSheet extends StatefulWidget {

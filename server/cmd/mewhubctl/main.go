@@ -29,7 +29,7 @@ import (
 )
 
 var (
-	version         = "2.4.0"
+	version         = "2.5.0"
 	codexVersion    = "0.180.0"
 	globalAgentFlag = ""
 )
@@ -92,18 +92,18 @@ func printUsage() {
 	fmt.Println(`MewHub Work Mode CLI (mewhubctl)
 
 Usage:
-  mewhubctl [--home DIR] [--agent codex|claude] <command> [flags]
+  mewhubctl [--home DIR] [--agent codex|claude|opencode] <command> [flags]
 
 Commands:
-  install --apply [--agent codex|claude] [--home DIR] [--port 8443|8445] [--domain HOST] [--channel stable] [--with-docker] [--behind-proxy] [--workspace DIR]
-  status   [--agent codex|claude] [--home DIR]
-  doctor   [--agent codex|claude] [--home DIR]
-  pair     [--agent codex|claude] [--home DIR] [--rotate]
-  key      show|rotate [--agent codex|claude] [--home DIR]
-  devices  list|revoke <device_id> [--agent codex|claude] [--home DIR]
-  upgrade  [--agent codex|claude] [--home DIR] [--mirror URL] [--channel stable]
-  rollback [--agent codex|claude] [--home DIR]
-  attach   <session_id> [--agent codex|claude] [--home DIR] [--exec]
+  install --apply [--agent codex|claude|opencode] [--home DIR] [--port 8443|8445|8447] [--domain HOST] [--channel stable] [--with-docker] [--behind-proxy] [--workspace DIR]
+  status   [--agent codex|claude|opencode] [--home DIR]
+  doctor   [--agent codex|claude|opencode] [--home DIR]
+  pair     [--agent codex|claude|opencode] [--home DIR] [--rotate]
+  key      show|rotate [--agent codex|claude|opencode] [--home DIR]
+  devices  list|revoke <device_id> [--agent codex|claude|opencode] [--home DIR]
+  upgrade  [--agent codex|claude|opencode] [--home DIR] [--mirror URL] [--channel stable]
+  rollback [--agent codex|claude|opencode] [--home DIR]
+  attach   <session_id> [--agent codex|claude|opencode] [--home DIR] [--exec]
   version`)
 }
 
@@ -113,8 +113,10 @@ func parseAgentKindStrict(raw string) (string, error) {
 		return config.AgentKindCodex, nil
 	case "claude", "claude-code", "claude_code":
 		return config.AgentKindClaude, nil
+	case "opencode", "open-code", "open_code", "opencode-ai":
+		return config.AgentKindOpenCode, nil
 	default:
-		return "", fmt.Errorf("invalid --agent value %q (expected codex or claude)", raw)
+		return "", fmt.Errorf("invalid --agent value %q (expected codex, claude, or opencode)", raw)
 	}
 }
 
@@ -124,7 +126,7 @@ func parseLeadingGlobalFlags(args []string) (home, agent string, rest []string, 
 		a := args[i]
 		if a == "--agent" || a == "-agent" {
 			if i+1 >= len(args) {
-				return "", "", nil, fmt.Errorf("missing value for %s (expected codex or claude)", a)
+				return "", "", nil, fmt.Errorf("missing value for %s (expected codex, claude, or opencode)", a)
 			}
 			parsed, pErr := parseAgentKindStrict(args[i+1])
 			if pErr != nil {
@@ -172,10 +174,14 @@ func parseLeadingGlobalFlags(args []string) (home, agent string, rest []string, 
 }
 
 func agentDisplayLabel(agentKind string) string {
-	if config.NormalizeAgentKind(agentKind) == config.AgentKindClaude {
+	switch config.NormalizeAgentKind(agentKind) {
+	case config.AgentKindClaude:
 		return "Claude Code"
+	case config.AgentKindOpenCode:
+		return "OpenCode"
+	default:
+		return "Codex CLI"
 	}
-	return "Codex CLI"
 }
 
 func effectiveAgentKind(cfg *config.ServerConfig, agentFlag string) string {
@@ -186,8 +192,11 @@ func effectiveAgentKind(cfg *config.ServerConfig, agentFlag string) string {
 		if strings.TrimSpace(cfg.AgentKind) != "" {
 			return config.NormalizeAgentKind(cfg.AgentKind)
 		}
-		if strings.EqualFold(strings.TrimSpace(cfg.DefaultEngine), engine.EngineClaudeCode) {
+		switch strings.ToLower(strings.TrimSpace(cfg.DefaultEngine)) {
+		case engine.EngineClaudeCode:
 			return config.AgentKindClaude
+		case engine.EngineOpenCode:
+			return config.AgentKindOpenCode
 		}
 	}
 	return config.AgentKindCodex
@@ -231,8 +240,8 @@ func cmdInstall(args []string) error {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	apply := fs.Bool("apply", false, "Apply configuration, generate secret/TLS, install service, and print connection card")
 	homeFlag := fs.String("home", "", "Installation home directory (MEWHUB_HOME)")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime to install (codex|claude)")
-	port := fs.Int("port", config.DefaultCodexListenPort, "HTTPS listen port (defaults to 8443 for codex, 8445 for claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime to install (codex|claude|opencode)")
+	port := fs.Int("port", config.DefaultCodexListenPort, "HTTPS listen port (defaults to 8443 for codex, 8445 for claude, 8447 for opencode)")
 	domain := fs.String("domain", "", "Optional public domain name")
 	channel := fs.String("channel", "stable", "WorkPack update channel (stable|beta|nightly)")
 	withDocker := fs.Bool("with-docker", false, "Render docker-compose.work.yml")
@@ -295,13 +304,13 @@ func cmdInstall(args []string) error {
 		isFresh = true
 		cfg = config.DefaultConfig()
 	}
-	if isFresh && kind == config.AgentKindClaude {
+	if isFresh && (kind == config.AgentKindClaude || kind == config.AgentKindOpenCode) {
 		hostname, _ := os.Hostname()
 		hostname = strings.TrimSpace(hostname)
 		if hostname == "" {
 			hostname = "mewhub-node"
 		}
-		cfg.NodeName = hostname + " (Claude Code)"
+		cfg.NodeName = hostname + " (" + agentDisplayLabel(kind) + ")"
 	}
 	cfg.AgentKind = kind
 	cfg.DefaultEngine = config.DefaultEngineForAgentKind(kind)
@@ -621,7 +630,7 @@ func detectCodexCLIVersion(paths config.Paths) string {
 func cmdStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -661,14 +670,23 @@ func cmdStatus(args []string) error {
 	upd := updater.NewManager(paths.HomeDir, version, codexVersion, cfg.UpdateChannel, "", nil, nil)
 	activeCLIVer := ""
 	claudeVer := ""
-	if agentKind == config.AgentKindClaude {
+	switch agentKind {
+	case config.AgentKindClaude:
 		claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		claudeVer = engine.DetectClaudeVersion(ctx, claudeBin)
 		cancel()
 		activeCLIVer = claudeVer
 		upd.SetAgentRuntimeInfo(config.AgentKindClaude, claudeVer, claudeVer)
-	} else {
+	case config.AgentKindOpenCode:
+		ocBin := engine.ResolveOpenCodeBinary("", paths.HomeDir)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ocVer := engine.DetectOpenCodeVersion(ctx, ocBin)
+		cancel()
+		activeCLIVer = ocVer
+		upd.SetAgentRuntimeInfo(config.AgentKindOpenCode, ocVer, "")
+		upd.SetOpenCodeVersion(ocVer)
+	default:
 		activeCLIVer = detectCodexCLIVersion(paths)
 		upd.SetAgentRuntimeInfo(config.AgentKindCodex, activeCLIVer, "")
 	}
@@ -710,7 +728,7 @@ func cmdStatus(args []string) error {
 func cmdDoctor(args []string) error {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -740,7 +758,8 @@ func cmdDoctor(args []string) error {
 	}
 
 	// 2. Active Agent CLI
-	if agentKind == config.AgentKindClaude {
+	switch agentKind {
+	case config.AgentKindClaude:
 		if nodeOut, err := exec.Command("node", "--version").CombinedOutput(); err == nil {
 			fmt.Printf("[OK]   node     : %s\n", strings.TrimSpace(string(nodeOut)))
 		} else {
@@ -759,7 +778,26 @@ func cmdDoctor(args []string) error {
 		} else {
 			fmt.Println("[WARN] claude   : not found in $MEWHUB_HOME/current/bin/claude, $MEWHUB_HOME/bin/claude, or PATH")
 		}
-	} else {
+	case config.AgentKindOpenCode:
+		if nodeOut, err := exec.Command("node", "--version").CombinedOutput(); err == nil {
+			fmt.Printf("[OK]   node     : %s\n", strings.TrimSpace(string(nodeOut)))
+		} else {
+			fmt.Printf("[WARN] node     : not found (%v) — OpenCode CLI installation via npm requires Node.js 18+\n", err)
+		}
+		ocBin := engine.ResolveOpenCodeBinary("", paths.HomeDir)
+		if ocBin != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ver := engine.DetectOpenCodeVersion(ctx, ocBin)
+			cancel()
+			if ver != "" {
+				fmt.Printf("[OK]   opencode : %s (%s)\n", ocBin, ver)
+			} else {
+				fmt.Printf("[WARN] opencode : found at %s but --version returned empty output\n", ocBin)
+			}
+		} else {
+			fmt.Println("[WARN] opencode : not found in $MEWHUB_HOME/current/bin/opencode, $MEWHUB_HOME/bin/opencode, or PATH")
+		}
+	default:
 		codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
 		if _, err := os.Stat(codexBin); err != nil {
 			codexBin, _ = exec.LookPath("codex")
@@ -854,7 +892,7 @@ func normalizeOptionalAgentFlag(raw string) (string, error) {
 func cmdPair(args []string) error {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	rotate := fs.Bool("rotate", false, "Rotate access secret and embed the new secret in the pairing QR")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -896,12 +934,12 @@ func cmdPair(args []string) error {
 
 func cmdKey(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mewhubctl key show|rotate [--agent codex|claude] [--home DIR]")
+		return fmt.Errorf("usage: mewhubctl key show|rotate [--agent codex|claude|opencode] [--home DIR]")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("key", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -949,12 +987,12 @@ func cmdKey(args []string) error {
 
 func cmdDevices(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: mewhubctl devices list|revoke <device_id> [--agent codex|claude] [--home DIR]")
+		return fmt.Errorf("usage: mewhubctl devices list|revoke <device_id> [--agent codex|claude|opencode] [--home DIR]")
 	}
 	action := args[0]
 	fs := flag.NewFlagSet("devices", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -1020,7 +1058,7 @@ func cmdDevices(args []string) error {
 func cmdUpgrade(args []string) error {
 	fs := flag.NewFlagSet("upgrade", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	mirror := fs.String("mirror", "", "Optional GitHub mirror prefix URL")
 	channel := fs.String("channel", "", "Override update channel")
 	if err := fs.Parse(args); err != nil {
@@ -1093,7 +1131,7 @@ func notifyWatchdogRestart(listenPort int) error {
 func cmdRollback(args []string) error {
 	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1115,8 +1153,8 @@ func cmdRollback(args []string) error {
 func cmdAttach(args []string) error {
 	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
 	homeFlag := fs.String("home", "", "MEWHUB_HOME directory")
-	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude)")
-	execAgent := fs.Bool("exec", false, "Directly launch agent CLI resume (<codex resume> or <claude --resume>) in the session workspace")
+	agentFlag := fs.String("agent", globalAgentFlag, "Agent runtime (codex|claude|opencode)")
+	execAgent := fs.Bool("exec", false, "Directly launch agent CLI resume (<codex resume>, <claude --resume>, or <opencode --session>) in the session workspace")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1127,7 +1165,7 @@ func cmdAttach(args []string) error {
 
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return fmt.Errorf("usage: mewhubctl attach <session_id> [--agent codex|claude] [--home DIR] [--exec]")
+		return fmt.Errorf("usage: mewhubctl attach <session_id> [--agent codex|claude|opencode] [--home DIR] [--exec]")
 	}
 	sid := rest[0]
 	paths := resolveWithHomeAndAgent(*homeFlag, agent)
@@ -1167,16 +1205,27 @@ func cmdAttach(args []string) error {
 		fmt.Printf("\nClaude Code session: run 'mewhubctl --agent claude attach %s --exec' or 'claude --resume %s' to attach interactively.\n", sess.SessionID, sess.ThreadID)
 		return nil
 	}
+	if sess.EngineID == engine.EngineOpenCode && sess.ThreadID != "" && !*execAgent {
+		fmt.Printf("\nOpenCode session: run 'mewhubctl --agent opencode attach %s --exec' or 'opencode --session %s' to attach interactively.\n", sess.SessionID, sess.ThreadID)
+		return nil
+	}
 
 	if *execAgent && sess.ThreadID != "" {
 		var cmd *exec.Cmd
-		if sess.EngineID == engine.EngineClaudeCode {
+		switch sess.EngineID {
+		case engine.EngineClaudeCode:
 			claudeBin := engine.ResolveClaudeBinary("", paths.HomeDir)
 			if claudeBin == "" {
 				claudeBin = "claude"
 			}
 			cmd = exec.Command(claudeBin, "--resume", sess.ThreadID)
-		} else {
+		case engine.EngineOpenCode:
+			ocBin := engine.ResolveOpenCodeBinary("", paths.HomeDir)
+			if ocBin == "" {
+				ocBin = "opencode"
+			}
+			cmd = exec.Command(ocBin, "--session", sess.ThreadID)
+		default:
 			codexBin := filepath.Join(paths.CurrentLink, "bin", "codex")
 			if _, err := os.Stat(codexBin); err != nil {
 				codexBin = "codex"

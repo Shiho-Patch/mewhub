@@ -144,7 +144,7 @@ for raw in sys.stdin:
 		t.Fatalf("StartTurn plan: %v", err)
 	}
 
-	// Turn 2: leave plan mode -> collaborationMode mode=default + workspaceWrite sandboxPolicy.
+	// Turn 2: leave plan mode -> collaborationMode mode=default + readOnly sandboxPolicy (ask mode).
 	if _, err := w.StartTurn(context.Background(), TurnRequest{
 		Prompt:         "apply fix",
 		ApprovalPolicy: "ask",
@@ -160,12 +160,20 @@ for raw in sys.stdin:
 		t.Fatalf("StartTurn full_bypass: %v", err)
 	}
 
+	// Turn 4: sandbox_auto -> workspaceWrite, no collaborationMode.
+	if _, err := w.StartTurn(context.Background(), TurnRequest{
+		Prompt:         "auto edit",
+		ApprovalPolicy: "sandbox_auto",
+	}); err != nil {
+		t.Fatalf("StartTurn sandbox_auto: %v", err)
+	}
+
 	// SteerTurn falls back from expectedTurnId -> turnId on -32602.
 	if err := w.SteerTurn(context.Background(), "", "focus"); err != nil {
 		t.Fatalf("SteerTurn fallback: %v", err)
 	}
 
-	// RevertThread defaults to latest recorded turn (trn_3) and emits thread_reverted notice.
+	// RevertThread defaults to latest recorded turn (trn_4) and emits thread_reverted notice.
 	if err := w.(RevertibleWorker).RevertThread(context.Background(), ""); err != nil {
 		t.Fatalf("RevertThread: %v", err)
 	}
@@ -208,6 +216,7 @@ for raw in sys.stdin:
 		}
 	}
 
+	var threadStartCall map[string]any
 	var turnCalls []map[string]any
 	var sawCompactStart, sawCompactLegacy, sawSteerExpected, sawSteerLegacy, sawRevert bool
 	var sawShell, sawMCPList, sawMCPReload, sawBGList, sawBGTerm, sawBGClean bool
@@ -215,6 +224,8 @@ for raw in sys.stdin:
 		method, _ := c["method"].(string)
 		params, _ := c["params"].(map[string]any)
 		switch method {
+		case "thread/start":
+			threadStartCall = params
 		case "thread/compact/start":
 			sawCompactStart = true
 		case "thread/compact":
@@ -229,7 +240,7 @@ for raw in sys.stdin:
 				sawSteerLegacy = true
 			}
 		case "thread/revert":
-			if params["beforeTurnId"] == "trn_3" {
+			if params["beforeTurnId"] == "trn_4" {
 				sawRevert = true
 			}
 		case "thread/shellCommand":
@@ -256,8 +267,16 @@ for raw in sys.stdin:
 			sawCompactStart, sawCompactLegacy, sawSteerExpected, sawSteerLegacy, sawRevert,
 			sawShell, sawMCPList, sawMCPReload, sawBGList, sawBGTerm, sawBGClean)
 	}
-	if len(turnCalls) != 3 {
-		t.Fatalf("expected 3 turn/start calls, got %d", len(turnCalls))
+	if threadStartCall == nil || threadStartCall["approvalsReviewer"] != "user" {
+		t.Fatalf("expected thread/start approvalsReviewer=user, got %#v", threadStartCall)
+	}
+	if len(turnCalls) != 4 {
+		t.Fatalf("expected 4 turn/start calls, got %d", len(turnCalls))
+	}
+	for i, tc := range turnCalls {
+		if tc["approvalsReviewer"] != "user" {
+			t.Fatalf("turn %d expected approvalsReviewer=user, got %#v", i+1, tc)
+		}
 	}
 
 	// Verify Turn 1 input (image, image, localImage, single deduplicated skill), sandboxPolicy, collaborationMode.
@@ -286,13 +305,13 @@ for raw in sys.stdin:
 		t.Fatalf("unexpected turn 1 sandboxPolicy: %#v", sp1)
 	}
 
-	// Verify Turn 2 leaves plan mode -> mode=default + workspaceWrite.
+	// Verify Turn 2 leaves plan mode -> mode=default + readOnly (ask mode requires explicit user approval).
 	cm2 := turnCalls[1]["collaborationMode"].(map[string]any)
 	if cm2["mode"] != "default" {
 		t.Fatalf("expected turn 2 collaborationMode=default, got %#v", cm2)
 	}
 	sp2 := turnCalls[1]["sandboxPolicy"].(map[string]any)
-	if sp2["type"] != "workspaceWrite" || sp2["networkAccess"] != true {
+	if sp2["type"] != "readOnly" || sp2["networkAccess"] != true {
 		t.Fatalf("unexpected turn 2 sandboxPolicy: %#v", sp2)
 	}
 
@@ -303,6 +322,15 @@ for raw in sys.stdin:
 	sp3 := turnCalls[2]["sandboxPolicy"].(map[string]any)
 	if sp3["type"] != "dangerFullAccess" {
 		t.Fatalf("unexpected turn 3 sandboxPolicy: %#v", sp3)
+	}
+
+	// Verify Turn 4 sandbox_auto omits collaborationMode and sets workspaceWrite.
+	if _, exists := turnCalls[3]["collaborationMode"]; exists {
+		t.Fatalf("turn 4 should omit collaborationMode: %#v", turnCalls[3])
+	}
+	sp4 := turnCalls[3]["sandboxPolicy"].(map[string]any)
+	if sp4["type"] != "workspaceWrite" || sp4["networkAccess"] != true {
+		t.Fatalf("unexpected turn 4 sandboxPolicy: %#v", sp4)
 	}
 
 	mu.Lock()
@@ -450,7 +478,7 @@ for raw in sys.stdin:
 	if !reflect.DeepEqual(resps["ui1"], wantUI) {
 		t.Fatalf("ui1 = %#v, want %#v", resps["ui1"], wantUI)
 	}
-	if resps["perm1"]["scope"] != "turn" || resps["perm1"]["permissions"].(map[string]any)["network"] != true {
+	if resps["perm1"]["scope"] != "session" || resps["perm1"]["permissions"].(map[string]any)["network"] != true {
 		t.Fatalf("unexpected perm1 auto-response: %#v", resps["perm1"])
 	}
 	if resps["el1"]["action"] != "accept" {

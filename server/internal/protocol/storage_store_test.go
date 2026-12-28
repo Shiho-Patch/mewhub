@@ -52,6 +52,12 @@ func TestStoreStorageStatsHardDeletePurgeVacuumAndPruneBlobs(t *testing.T) {
 		RiskLevel:  "L2",
 		ExpiresAt:  9999999999999,
 	})
+	if _, err := st.EnqueueMessage(QueuedMessage{SessionID: s2.SessionID, Prompt: "queued on archived"}); err != nil {
+		t.Fatalf("EnqueueMessage s2: %v", err)
+	}
+	if _, err := st.EnqueueMessage(QueuedMessage{SessionID: s1.SessionID, Prompt: "queued on active"}); err != nil {
+		t.Fatalf("EnqueueMessage s1: %v", err)
+	}
 	if err := st.ArchiveSession(s2.SessionID); err != nil {
 		t.Fatalf("ArchiveSession s2: %v", err)
 	}
@@ -91,7 +97,7 @@ func TestStoreStorageStatsHardDeletePurgeVacuumAndPruneBlobs(t *testing.T) {
 		t.Fatalf("expected 0 events for empty s3, got %+v", byID[s3.SessionID])
 	}
 
-	// PurgeArchivedSessions removes s2 (2 events + 1 pending approval) only.
+	// PurgeArchivedSessions removes s2 (2 events + 1 pending approval + 1 queued message) only.
 	purged, freedEvents, err := st.PurgeArchivedSessions()
 	if err != nil {
 		t.Fatalf("PurgeArchivedSessions: %v", err)
@@ -105,6 +111,12 @@ func TestStoreStorageStatsHardDeletePurgeVacuumAndPruneBlobs(t *testing.T) {
 	approvals, _ := st.ListPendingApprovals(s2.SessionID)
 	if len(approvals) != 0 {
 		t.Fatalf("expected s2 approvals removed, got %d", len(approvals))
+	}
+	if cnt, _ := st.CountQueuedMessages(s2.SessionID); cnt != 0 {
+		t.Fatalf("expected s2 queued messages removed, got %d", cnt)
+	}
+	if cnt, _ := st.CountQueuedMessages(s1.SessionID); cnt != 1 {
+		t.Fatalf("expected s1 queued message preserved, got %d", cnt)
 	}
 
 	// PruneBlobs(false) deletes s2's unreferenced blob while keeping s1's referenced blob.
@@ -122,13 +134,16 @@ func TestStoreStorageStatsHardDeletePurgeVacuumAndPruneBlobs(t *testing.T) {
 		t.Fatalf("unreferenced blob should be deleted, err=%v", err)
 	}
 
-	// HardDeleteSessions removes s3 and s1.
+	// HardDeleteSessions removes s3 and s1 (including s1's queued message).
 	deleted, freedEvs, err := st.HardDeleteSessions([]string{s1.SessionID, s3.SessionID, s3.SessionID})
 	if err != nil {
 		t.Fatalf("HardDeleteSessions: %v", err)
 	}
 	if deleted != 2 || freedEvs != 1 {
 		t.Fatalf("expected deleted=2 freedEvs=1, got %d %d", deleted, freedEvs)
+	}
+	if cnt, _ := st.CountQueuedMessages(s1.SessionID); cnt != 0 {
+		t.Fatalf("expected s1 queued messages removed on hard delete, got %d", cnt)
 	}
 
 	// PruneBlobs(true) removes everything remaining.

@@ -82,8 +82,9 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, WorkVaultSyncStatus> _syncStatusByNode = {};
   final Map<String, Future<void>> _syncingSessionsByNode = {};
   final Map<String, Future<void>> _connectingByNode = {};
+  final Set<String> _nodesWithAccessSecret = <String>{};
 
-  String _clientAppVersion = '2.2.0';
+  String _clientAppVersion = '2.5.0';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -98,6 +99,7 @@ class WorkAppState extends ChangeNotifier {
   bool get isAppInForeground => _isAppInForeground;
   bool get isInitialized => _initialized;
   String get clientAppVersion => _clientAppVersion;
+  bool hasLocalSecretForNode(String nodeId) => _nodesWithAccessSecret.contains(nodeId);
 
   void setAppInForeground(bool inForeground) {
     _isAppInForeground = inForeground;
@@ -297,6 +299,15 @@ class WorkAppState extends ChangeNotifier {
     }
     _nodes = await db.listWorkNodes();
     _sessions = await db.listWorkSessions();
+    try {
+      final allSecrets = await store.allWorkNodeSecrets();
+      _nodesWithAccessSecret
+        ..clear()
+        ..addAll([
+          for (final entry in allSecrets.entries)
+            if (entry.value.accessSecret.trim().isNotEmpty) entry.key,
+        ]);
+    } catch (_) {}
     final savedActive = store.value.work.activeNodeId.trim();
     if (_nodes.isNotEmpty) {
       final hasSaved = savedActive.isNotEmpty && _nodes.any((n) => n.id == savedActive);
@@ -422,21 +433,98 @@ class WorkAppState extends ChangeNotifier {
   }
 
   /// Parses a `mewhub://pair/v1?d=...` QR URI and connects with its pinned certificate fingerprint.
-  Future<WorkConnectResult> connectFromPairUri(String rawUri, {String? nameOverride, ProxyConfig? proxy}) async {
+  Future<WorkConnectResult> connectFromPairUri(
+    String rawUri, {
+    String? nameOverride,
+    ProxyConfig? proxy,
+    String? hostOverride,
+    int? portOverride,
+    bool trustFingerprintFromSsh = false,
+    int maxRetries = 0,
+  }) async {
     final payload = parsePairUri(rawUri);
-    final res = await probeAndAddNode(
-      address: payload.resolvedAddress,
-      accessSecret: payload.accessSecret,
-      port: payload.resolvedPort,
-      useTls: payload.resolvedUseTls,
-      expectedSpkiPin: payload.normalizedCertPin.isEmpty ? null : payload.normalizedCertPin,
-      name: (nameOverride != null && nameOverride.trim().isNotEmpty) ? nameOverride.trim() : payload.nodeName,
-      proxy: proxy,
-    );
+    final resolvedName = (nameOverride != null && nameOverride.trim().isNotEmpty)
+        ? nameOverride.trim()
+        : payload.nodeName;
+    final expectedPin = payload.normalizedCertPin.isEmpty ? null : payload.normalizedCertPin;
+
+    final primaryHost = (hostOverride != null && hostOverride.trim().isNotEmpty)
+        ? hostOverride.trim()
+        : payload.resolvedAddress;
+    final primaryPort = (portOverride != null && portOverride > 0) ? portOverride : payload.resolvedPort;
+    final fallbackHost = payload.resolvedAddress.trim();
+    final fallbackPort = payload.resolvedPort;
+
+    final targets = <(String, int)>[(primaryHost, primaryPort)];
+    if (fallbackHost.isNotEmpty && fallbackPort > 0 && (fallbackHost != primaryHost || fallbackPort != primaryPort)) {
+      targets.add((fallbackHost, fallbackPort));
+    }
+
+    const backoffsMs = <int>[600, 1200, 2000, 2500];
+    Future<WorkConnectResult> attemptTarget(String host, int port) async {
+      final totalAttempts = maxRetries > 0 ? maxRetries + 1 : 1;
+      Object? lastError;
+      for (var attempt = 0; attempt < totalAttempts; attempt++) {
+        try {
+          var res = await probeAndAddNode(
+            address: host,
+            accessSecret: payload.accessSecret,
+            port: port,
+            useTls: payload.resolvedUseTls,
+            expectedSpkiPin: expectedPin,
+            name: resolvedName,
+            proxy: proxy,
+          );
+          if (res.requiresTofuConfirmation && trustFingerprintFromSsh && res.observedSpkiPin.isNotEmpty) {
+            res = await probeAndAddNode(
+              address: host,
+              accessSecret: payload.accessSecret,
+              port: port,
+              useTls: payload.resolvedUseTls,
+              expectedSpkiPin: res.observedSpkiPin,
+              name: resolvedName,
+              proxy: proxy,
+            );
+          }
+          return res;
+        } catch (e) {
+          lastError = e;
+          if (attempt + 1 >= totalAttempts || !_isRetryablePairConnectError(e)) {
+            rethrow;
+          }
+          final delayMs = backoffsMs[attempt < backoffsMs.length ? attempt : backoffsMs.length - 1];
+          await Future<void>.delayed(Duration(milliseconds: delayMs));
+        }
+      }
+      throw lastError ?? StateError('Failed to connect to $host:$port');
+    }
+
+    WorkConnectResult? res;
+    Object? firstError;
+    for (var i = 0; i < targets.length; i++) {
+      final (host, port) = targets[i];
+      try {
+        res = await attemptTarget(host, port);
+        break;
+      } catch (e) {
+        firstError ??= e;
+        final canFallback = i + 1 < targets.length && _isRetryablePairConnectError(e);
+        if (!canFallback) rethrow;
+      }
+    }
+    if (res == null) {
+      throw firstError ?? StateError('Failed to connect from pair URI');
+    }
+
     final node = res.node;
     if (res.requiresTofuConfirmation || node == null) return res;
     final hasExplicitPairHint =
-        payload.agentKind.trim().isNotEmpty || payload.engineId.trim().isNotEmpty || payload.resolvedPort == 8445;
+        payload.agentKind.trim().isNotEmpty ||
+        payload.engineId.trim().isNotEmpty ||
+        payload.resolvedPort == 8445 ||
+        payload.resolvedPort == 8446 ||
+        payload.resolvedPort == 8447 ||
+        payload.resolvedPort == 8448;
     final capsHaveExplicitAgent =
         (res.capabilities?.agentKind.trim().isNotEmpty ?? false) ||
         (res.capabilities?.defaultEngineId.trim().isNotEmpty ?? false);
@@ -456,6 +544,92 @@ class WorkAppState extends ChangeNotifier {
     return res;
   }
 
+  /// Immediately persists a [WorkNode] and [WorkNodeSecrets] parsed from a
+  /// `mewhub://pair/v1?d=...` URI even when the external HTTPS port is not yet
+  /// reachable from this device.
+  Future<WorkNode> saveUnboundNodeFromPairUri(
+    String rawUri, {
+    String? nameOverride,
+    String? hostOverride,
+    int? portOverride,
+    ProxyConfig? proxy,
+    WorkNodeSecrets? preboundSecrets,
+    bool select = true,
+  }) async {
+    final payload = parsePairUri(rawUri);
+    final host = (hostOverride != null && hostOverride.trim().isNotEmpty)
+        ? hostOverride.trim()
+        : payload.resolvedAddress;
+    final port = (portOverride != null && portOverride > 0) ? portOverride : payload.resolvedPort;
+    final resolvedName = (nameOverride != null && nameOverride.trim().isNotEmpty)
+        ? nameOverride.trim()
+        : (payload.nodeName.trim().isNotEmpty ? payload.nodeName.trim() : host);
+    final resolvedNodeId = payload.nodeId.trim().isNotEmpty ? payload.nodeId.trim() : newId();
+    final defaultEffort = WorkReasoningEffort.fromWire(store.value.work.defaultReasoningEffort);
+    final defaultTier = defaultEffort.isUltra
+        ? WorkExecutionTier.ultra
+        : WorkExecutionTier.fromWire(store.value.work.defaultExecutionTier);
+
+    final node = WorkNode(
+      id: resolvedNodeId,
+      name: resolvedName,
+      address: host,
+      port: port,
+      useTls: payload.resolvedUseTls,
+      spkiPin: payload.normalizedCertPin,
+      agentKind: payload.resolvedAgentKind,
+      defaultEngineId: payload.resolvedEngineId,
+      defaultApprovalPolicy: WorkApprovalPolicy.fromWire(store.value.work.defaultApprovalPolicy),
+      defaultReasoningEffort: defaultEffort,
+      defaultExecutionTier: defaultTier,
+      clientProxyId: proxy?.id ?? '',
+      online: false,
+    );
+    final secrets =
+        preboundSecrets ?? WorkNodeSecrets(accessSecret: payload.accessSecret, spkiPin: payload.normalizedCertPin);
+    await saveNode(node, secrets: secrets);
+
+    if (select) {
+      final changed = _activeNodeId != node.id;
+      _activeNodeId = node.id;
+      if (changed) {
+        _selectedWorkspaceFilter = null;
+        _activeWorkspaces = const [];
+        _activeSkills = const [];
+        final nodeSessions = sessionsForNode(node.id);
+        _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+      }
+      if (store.value.work.activeNodeId != node.id) {
+        store.update((s) => s.copyWith(work: s.work.copyWith(activeNodeId: node.id)));
+      }
+      notifyListeners();
+    }
+    return node;
+  }
+
+  static bool _isRetryablePairConnectError(Object error) {
+    if (error is TimeoutException ||
+        error is SocketException ||
+        error is HttpException ||
+        error is http.ClientException ||
+        error is IOException) {
+      return true;
+    }
+    if (error is ApiException) {
+      final cause = error.cause;
+      if (cause is TimeoutException ||
+          cause is SocketException ||
+          cause is HttpException ||
+          cause is http.ClientException ||
+          cause is IOException) {
+        return true;
+      }
+      final status = error.status;
+      return status == null || status == 502 || status == 503 || status == 504;
+    }
+    return false;
+  }
+
   /// Persists a [WorkNode] to SQLite and optionally stores its sensitive credentials
   /// in `mewhub.work.secrets.v1`.
   Future<void> saveNode(WorkNode node, {WorkNodeSecrets? secrets}) async {
@@ -465,6 +639,11 @@ class WorkAppState extends ChangeNotifier {
     await db.saveWorkNode(normalizedNode);
     if (secrets != null) {
       await store.saveWorkNodeSecrets(normalizedNode.id, secrets);
+      if (secrets.accessSecret.trim().isNotEmpty) {
+        _nodesWithAccessSecret.add(normalizedNode.id);
+      } else {
+        _nodesWithAccessSecret.remove(normalizedNode.id);
+      }
     }
     _upsertNodeInMemory(normalizedNode);
     final existingTransport = _transports[normalizedNode.id];
@@ -485,6 +664,7 @@ class WorkAppState extends ChangeNotifier {
     }
     await db.deleteWorkNode(nodeId);
     await store.deleteWorkNodeSecrets(nodeId);
+    _nodesWithAccessSecret.remove(nodeId);
     syncService.resetNodeSyncState(nodeId);
 
     _nodes = _nodes.where((n) => n.id != nodeId).toList();
@@ -607,11 +787,86 @@ class WorkAppState extends ChangeNotifier {
 
   Future<void> _connectNodeImpl(String nodeId) async {
     if (_disposed) return;
-    final node = _findNode(nodeId);
+    var node = _findNode(nodeId);
     if (node == null) return;
-    final secrets = await store.getWorkNodeSecrets(nodeId);
-    if (secrets == null || !secrets.isBound) return;
+    var secrets = await store.getWorkNodeSecrets(nodeId);
+    if (secrets == null) return;
+    if (!secrets.isBound) {
+      if (secrets.accessSecret.trim().isEmpty) return;
+      _connectionStates[nodeId] = WorkConnectionState.connecting;
+      _connectionErrors[nodeId] = null;
+      if (!_disposed) notifyListeners();
+      try {
+        final expectedPin = node.spkiPin.trim().isNotEmpty
+            ? node.spkiPin.trim()
+            : (secrets.spkiPin.trim().isNotEmpty ? secrets.spkiPin.trim() : null);
+        final proxy = _resolveProxyForNode(node);
+        final direct = node.clientProxyId == 'direct';
+        final bindRes = await WorkTransportClient.probeAndConnect(
+          node.address,
+          secrets.accessSecret,
+          port: node.port,
+          useTls: node.useTls,
+          expectedSpkiPin: expectedPin,
+          nodeName: node.name,
+          proxy: proxy,
+          direct: direct,
+        );
+        if (bindRes.requiresTofuConfirmation) {
+          _connectionStates[nodeId] = WorkConnectionState.error;
+          _connectionErrors[nodeId] = 'TLS verification required (${bindRes.shortFingerprint})';
+          if (!_disposed) notifyListeners();
+          return;
+        }
+        final boundSecrets = bindRes.secrets;
+        if (boundSecrets == null || !boundSecrets.isBound) {
+          _connectionStates[nodeId] = WorkConnectionState.error;
+          _connectionErrors[nodeId] = 'Failed to bind remote node session';
+          if (!_disposed) notifyListeners();
+          return;
+        }
+        secrets = boundSecrets;
+        final resolvedPin = bindRes.observedSpkiPin.isNotEmpty ? bindRes.observedSpkiPin : node.spkiPin;
+        final boundNode = bindRes.capabilities != null
+            ? _mergeNodeFromCapabilities(
+                node.copyWith(spkiPin: resolvedPin, latencyMs: bindRes.latencyMs ?? node.latencyMs),
+                bindRes.capabilities!,
+                online: false,
+              )
+            : (bindRes.node != null
+                  ? node.copyWith(
+                      spkiPin: resolvedPin,
+                      latencyMs: bindRes.latencyMs ?? node.latencyMs,
+                      protocolVersion: bindRes.node!.protocolVersion,
+                      agentKind: bindRes.node!.agentKind.isNotEmpty ? bindRes.node!.agentKind : node.agentKind,
+                      defaultEngineId: bindRes.node!.defaultEngineId.isNotEmpty
+                          ? bindRes.node!.defaultEngineId
+                          : node.defaultEngineId,
+                      codexVersion: bindRes.node!.codexVersion.isNotEmpty
+                          ? bindRes.node!.codexVersion
+                          : node.codexVersion,
+                      claudeVersion: bindRes.node!.claudeVersion.isNotEmpty
+                          ? bindRes.node!.claudeVersion
+                          : node.claudeVersion,
+                      opencodeVersion: bindRes.node!.opencodeVersion.isNotEmpty
+                          ? bindRes.node!.opencodeVersion
+                          : node.opencodeVersion,
+                      agentCliVersion: bindRes.node!.agentCliVersion.isNotEmpty
+                          ? bindRes.node!.agentCliVersion
+                          : node.agentCliVersion,
+                    )
+                  : node.copyWith(spkiPin: resolvedPin));
+        await saveNode(boundNode, secrets: secrets);
+        node = _findNode(nodeId) ?? boundNode;
+      } catch (e) {
+        _connectionStates[nodeId] = WorkConnectionState.error;
+        _connectionErrors[nodeId] = e.toString();
+        if (!_disposed) notifyListeners();
+        return;
+      }
+    }
 
+    if (_disposed) return;
     _activeNodeId ??= nodeId;
     // Disconnect any other connected nodes so at most one node remains active.
     for (final otherId in _transports.keys.toList()) {
@@ -1152,7 +1407,22 @@ class WorkAppState extends ChangeNotifier {
         effectiveWorkspace = defaultWs;
       }
     }
-    final effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
+    WorkApprovalPolicy effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
+    if (approvalPolicy == null &&
+        _activeNodeId == targetNode.id &&
+        effectiveWorkspace.isNotEmpty &&
+        effectiveWorkspace != '_none') {
+      final normalizedTargetWs = _normalizeWorkspacePath(effectiveWorkspace);
+      for (final ws in _activeWorkspaces) {
+        final matchesWs =
+            ws.id == effectiveWorkspace ||
+            (ws.path.trim().isNotEmpty && _normalizeWorkspacePath(ws.path) == normalizedTargetWs);
+        if (matchesWs && ws.approvalPolicy.trim().isNotEmpty) {
+          effectivePolicy = WorkApprovalPolicy.fromWire(ws.approvalPolicy, targetNode.defaultApprovalPolicy);
+          break;
+        }
+      }
+    }
     final effectiveEffort = reasoningEffort ?? targetNode.defaultReasoningEffort;
     final effectiveTier = effectiveEffort.isUltra
         ? WorkExecutionTier.ultra
@@ -1561,11 +1831,18 @@ class WorkAppState extends ChangeNotifier {
   WorkNode _mergeNodeFromPackStatus(WorkNode node, WorkPackStatus status, {bool keepExistingAvailable = false}) {
     final nextAgentKind = status.agentKind.trim().isNotEmpty ? status.agentKind.trim() : node.agentKind;
     final nextClaudeVersion = status.claudeVersion.trim().isNotEmpty ? status.claudeVersion.trim() : node.claudeVersion;
+    final nextOpenCodeVersion = status.opencodeVersion.trim().isNotEmpty
+        ? status.opencodeVersion.trim()
+        : node.opencodeVersion;
+    final resolvedAgent = nextAgentKind.isNotEmpty ? WorkDeployAgent.fromWire(nextAgentKind) : node.deployAgent;
     final nextAgentCliVersion = status.agentCliVersion.trim().isNotEmpty
         ? status.agentCliVersion.trim()
-        : (nextAgentKind.isNotEmpty && WorkDeployAgent.fromWire(nextAgentKind) == WorkDeployAgent.claude
-              ? (nextClaudeVersion.isNotEmpty ? nextClaudeVersion : node.agentCliVersion)
-              : (status.codexVersion.trim().isNotEmpty ? status.codexVersion.trim() : node.agentCliVersion));
+        : switch (resolvedAgent) {
+            WorkDeployAgent.claude => nextClaudeVersion.isNotEmpty ? nextClaudeVersion : node.agentCliVersion,
+            WorkDeployAgent.opencode => nextOpenCodeVersion.isNotEmpty ? nextOpenCodeVersion : node.agentCliVersion,
+            WorkDeployAgent.codex =>
+              status.codexVersion.trim().isNotEmpty ? status.codexVersion.trim() : node.agentCliVersion,
+          };
     final nextDefaultEngineId =
         status.agentKind.trim().isNotEmpty &&
             (node.defaultEngineId.trim().isEmpty || node.defaultEngineId.trim().toLowerCase() == 'codex-appserver')
@@ -1577,6 +1854,7 @@ class WorkAppState extends ChangeNotifier {
       agentKind: nextAgentKind,
       defaultEngineId: nextDefaultEngineId,
       claudeVersion: nextClaudeVersion,
+      opencodeVersion: nextOpenCodeVersion,
       agentCliVersion: nextAgentCliVersion,
       availablePackVersion: status.hasUpdate
           ? status.availableVersion
@@ -1611,6 +1889,9 @@ class WorkAppState extends ChangeNotifier {
     final nextClaudeVersion = caps.claudeVersion.trim().isNotEmpty
         ? caps.claudeVersion.trim()
         : ((pack?.claudeVersion.trim().isNotEmpty ?? false) ? pack!.claudeVersion.trim() : node.claudeVersion);
+    final nextOpenCodeVersion = caps.opencodeVersion.trim().isNotEmpty
+        ? caps.opencodeVersion.trim()
+        : ((pack?.opencodeVersion.trim().isNotEmpty ?? false) ? pack!.opencodeVersion.trim() : node.opencodeVersion);
     final nextCodexVersion = caps.codexVersion.trim().isNotEmpty
         ? caps.codexVersion.trim()
         : ((pack?.codexVersion.trim().isNotEmpty ?? false) ? pack!.codexVersion.trim() : node.codexVersion);
@@ -1628,6 +1909,7 @@ class WorkAppState extends ChangeNotifier {
       agentKind: nextAgentKind,
       defaultEngineId: nextDefaultEngineId,
       claudeVersion: nextClaudeVersion,
+      opencodeVersion: nextOpenCodeVersion,
       agentCliVersion: nextAgentCliVersion,
       protocolVersion: caps.protocolVersion,
       securityTier: caps.securityTier,
@@ -1784,6 +2066,17 @@ class WorkAppState extends ChangeNotifier {
           codexVersion: (packStatus?.codexVersion.isNotEmpty ?? false)
               ? packStatus!.codexVersion
               : (node?.codexVersion ?? ''),
+          agentKind: (packStatus?.agentKind.isNotEmpty ?? false) ? packStatus!.agentKind : (node?.agentKind ?? ''),
+          defaultEngineId: node?.defaultEngineId ?? '',
+          claudeVersion: (packStatus?.claudeVersion.isNotEmpty ?? false)
+              ? packStatus!.claudeVersion
+              : (node?.claudeVersion ?? ''),
+          opencodeVersion: (packStatus?.opencodeVersion.isNotEmpty ?? false)
+              ? packStatus!.opencodeVersion
+              : (node?.opencodeVersion ?? ''),
+          agentCliVersion: (packStatus?.agentCliVersion.isNotEmpty ?? false)
+              ? packStatus!.agentCliVersion
+              : (node?.agentCliVersion ?? ''),
           availablePackVersion: packStatus != null
               ? (packStatus.hasUpdate ? packStatus.availableVersion : null)
               : node?.availablePackVersion,
@@ -1891,6 +2184,7 @@ class WorkAppState extends ChangeNotifier {
         codexVersion: liveCaps.codexVersion.isNotEmpty ? liveCaps.codexVersion : existingPack.codexVersion,
         agentKind: liveCaps.agentKind.isNotEmpty ? liveCaps.agentKind : existingPack.agentKind,
         claudeVersion: liveCaps.claudeVersion.isNotEmpty ? liveCaps.claudeVersion : existingPack.claudeVersion,
+        opencodeVersion: liveCaps.opencodeVersion.isNotEmpty ? liveCaps.opencodeVersion : existingPack.opencodeVersion,
         agentCliVersion: liveCaps.effectiveAgentCliVersion.isNotEmpty
             ? liveCaps.effectiveAgentCliVersion
             : existingPack.agentCliVersion,
@@ -1956,7 +2250,8 @@ class WorkAppState extends ChangeNotifier {
   }
 
   /// Fetches and persists the latest capabilities (including `agentKind`,
-  /// `defaultEngineId`, `codexVersion`, `claudeVersion`, and `packStatus`).
+  /// `defaultEngineId`, `codexVersion`, `claudeVersion`, `opencodeVersion`,
+  /// and `packStatus`).
   Future<WorkNodeCapabilities?> refreshNodeCapabilities(String nodeId) async {
     final transport = _transports[nodeId];
     if (transport == null || !transport.isConnected) return null;
@@ -2019,6 +2314,9 @@ class WorkAppState extends ChangeNotifier {
         codexVersion: (liveCaps?.codexVersion.isNotEmpty ?? false) ? liveCaps!.codexVersion : checked.codexVersion,
         agentKind: (liveCaps?.agentKind.isNotEmpty ?? false) ? liveCaps!.agentKind : checked.agentKind,
         claudeVersion: (liveCaps?.claudeVersion.isNotEmpty ?? false) ? liveCaps!.claudeVersion : checked.claudeVersion,
+        opencodeVersion: (liveCaps?.opencodeVersion.isNotEmpty ?? false)
+            ? liveCaps!.opencodeVersion
+            : checked.opencodeVersion,
         agentCliVersion: (liveCaps?.effectiveAgentCliVersion.isNotEmpty ?? false)
             ? liveCaps!.effectiveAgentCliVersion
             : checked.agentCliVersion,
@@ -2650,6 +2948,7 @@ class WorkAppState extends ChangeNotifier {
       lastCompletedAtMs: mergedCompletedAtMs,
       lastReadSeq: mergedReadSeq,
       lastReadAtMs: mergedReadAtMs,
+      queuedCount: remote.queuedCount,
       archived: remote.archived,
       createdAt: local?.createdAt ?? remote.createdAt,
       updatedAt: remote.updatedAt,

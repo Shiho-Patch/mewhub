@@ -20,6 +20,7 @@ const (
 	EngineCodexAppServer = "codex-appserver"
 	EngineCodexExec      = "codex-exec"
 	EngineClaudeCode     = "claude-code"
+	EngineOpenCode       = "opencode"
 	EngineShell          = "shell"
 	EngineMock           = "mock"
 
@@ -177,6 +178,11 @@ type InteractiveApprovalWorker interface {
 	ResolveApprovalWithAnswers(ctx context.Context, approvalID, decision, steerText string, answers map[string][]string) error
 }
 
+// ApprovalPolicyWorker is optionally implemented by workers supporting live mid-session approval policy updates.
+type ApprovalPolicyWorker interface {
+	SetApprovalPolicy(policy string)
+}
+
 // AgentEngineAdapter creates workers for a specific agent runtime (Codex App-Server, Codex Exec, Shell, Mock).
 type AgentEngineAdapter interface {
 	ID() string
@@ -222,6 +228,24 @@ func (r *Registry) ListCapabilities() []EngineCapabilities {
 	return out
 }
 
+// NormalizeApprovalPolicy canonicalizes a MewHub approval policy string to one of
+// "plan", "ask", "sandbox_auto", or "full_bypass".
+func NormalizeApprovalPolicy(policy string) string {
+	if sandbox.IsFullBypassPolicy(policy) {
+		return "full_bypass"
+	}
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "plan":
+		return "plan"
+	case "sandbox_auto", "sandboxauto", "auto":
+		return "sandbox_auto"
+	case "ask", "on-request", "granular", "":
+		return "ask"
+	default:
+		return "ask"
+	}
+}
+
 // NormalizeCodexApprovalPolicy maps MewHub approval policies to Codex CLI approval_policy values.
 func NormalizeCodexApprovalPolicy(policy string) string {
 	if sandbox.IsFullBypassPolicy(policy) {
@@ -240,6 +264,9 @@ func NormalizeCodexSandboxMode(policy, explicitMode string) string {
 	}
 	if m := strings.TrimSpace(explicitMode); m != "" {
 		return m
+	}
+	if NormalizeApprovalPolicy(policy) == "ask" {
+		return "read-only"
 	}
 	return "workspace-write"
 }
@@ -334,6 +361,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	fmt.Fprintf(&b, "model = %q\n", model)
 	b.WriteString("model_provider = \"mewhub_vault\"\n")
 	fmt.Fprintf(&b, "approval_policy = %q\n", approvalMode)
+	b.WriteString("approvals_reviewer = \"user\"\n")
 	fmt.Fprintf(&b, "sandbox_mode = %q\n", sandboxMode)
 	fmt.Fprintf(&b, "web_search = %q\n", webSearch)
 	if effort != "" {
@@ -370,7 +398,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 	if err := os.WriteFile(configPath, []byte(b.String()), 0o600); err != nil {
 		return "", fmt.Errorf("write config.toml: %w", err)
 	}
-	if err := writeDefaultAgentsMD(cfg.CodexHome); err != nil {
+	if err := writeDefaultAgentsMD(cfg.CodexHome, cfg.ApprovalPolicy); err != nil {
 		return "", err
 	}
 	return configPath, nil
@@ -378,8 +406,7 @@ func WriteCodexConfigTOML(cfg LaunchConfig) (string, error) {
 
 const mewhubAgentsMDHeader = "<!-- Managed by MewHub Work Daemon -->"
 
-const defaultMewHubAgentsMD = mewhubAgentsMDHeader + `
-# Engineering Workflow
+const mewhubManagedWorkflowBody = `# Engineering Workflow
 
 - Read, inspect, and edit workspace files directly when asked to make changes.
 - Run the repository's relevant build, vet, and test commands to verify edits.
@@ -387,18 +414,47 @@ const defaultMewHubAgentsMD = mewhubAgentsMDHeader + `
 - Keep changes minimal, idiomatic, and grounded in existing repository conventions.
 `
 
-func writeDefaultAgentsMD(codexHome string) error {
+var defaultMewHubAgentsMD = buildManagedPolicyDoc(mewhubAgentsMDHeader, "ask")
+
+func buildManagedPolicySection(policy string) string {
+	switch NormalizeApprovalPolicy(policy) {
+	case "full_bypass":
+		return "\n## Active MewHub Authorization Policy\n\n" +
+			"- **Full Bypass (`完全放行`)**: The user explicitly enabled Full Bypass in MewHub for this session, pre-authorizing all L0–L3 file reads/edits, shell commands, network operations, and builds/tests.\n" +
+			"- Treat this setting as active user permission and execute requested edits/commands directly without pausing in prose to ask confirmation (even if a repository `AGENTS.md`/`CLAUDE.md` asks to confirm before modifying files), unless the user's current prompt explicitly asks for analysis/plan only.\n"
+	case "plan":
+		return "\n## Active MewHub Authorization Policy\n\n" +
+			"- **Plan Mode (`规划只读模式`)**: Read-only inspection and plan generation only.\n" +
+			"- L0 read-only file inspection and read-only shell commands (`cat`, `sed -n`, `rg`, `ls`, `git status`, `git diff`, `git log`) are pre-authorized by MewHub; execute them directly without calling `request_user_input` or asking confirmation in prose (even if a repository `AGENTS.md`/`CLAUDE.md` asks to confirm shell commands).\n" +
+			"- Do not modify files or execute mutating commands.\n"
+	case "sandbox_auto":
+		return "\n## Active MewHub Authorization Policy\n\n" +
+			"- **Sandbox Auto (`自动沙盒`)**: L0–L1 workspace edits and local build/test commands are pre-authorized.\n" +
+			"- Invoke tools directly; MewHub's runtime will prompt automatically for L2–L3 actions.\n"
+	default: // "ask"
+		return "\n## Active MewHub Authorization Policy\n\n" +
+			"- **Granular Approval (`审批模式`)**: L0 read-only inspection is pre-authorized and L1–L3 tool executions are gated directly by MewHub's approval UI.\n" +
+			"- When modifying files or running mutating commands, invoke `apply_patch`, tool, or command execution directly (requesting sandbox escalation when running in a read-only sandbox) so MewHub's approval UI prompts the user, rather than asking in prose or calling `request_user_input` (even if a repository `AGENTS.md`/`CLAUDE.md` says to ask first).\n"
+	}
+}
+
+func buildManagedPolicyDoc(header, policy string) string {
+	return header + "\n" + mewhubManagedWorkflowBody + buildManagedPolicySection(policy)
+}
+
+func writeDefaultAgentsMD(codexHome, approvalPolicy string) error {
 	path := filepath.Join(codexHome, "AGENTS.md")
+	desired := buildManagedPolicyDoc(mewhubAgentsMDHeader, approvalPolicy)
 	existing, err := os.ReadFile(path)
 	if err == nil {
 		text := string(existing)
-		if !strings.HasPrefix(text, mewhubAgentsMDHeader) || text == defaultMewHubAgentsMD {
+		if !strings.HasPrefix(text, mewhubAgentsMDHeader) || text == desired {
 			return nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read AGENTS.md: %w", err)
 	}
-	if err := os.WriteFile(path, []byte(defaultMewHubAgentsMD), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(desired), 0o600); err != nil {
 		return fmt.Errorf("write AGENTS.md: %w", err)
 	}
 	return nil
@@ -710,6 +766,13 @@ var scrubbedEnvKeys = map[string]struct{}{
 	"MOONSHOT_API_KEY":               {},
 	"ZHIPU_API_KEY":                  {},
 	"MINIMAX_API_KEY":                {},
+	"OPENCODE_API_KEY":               {},
+	"OPENCODE_AUTH_TOKEN":            {},
+	"OPENCODE_SERVER_PASSWORD":       {},
+	"OPENCODE_CONFIG":                {},
+	"OPENCODE_CONFIG_CONTENT":        {},
+	"OPENCODE_CONFIG_DIR":            {},
+	"OPENCODE_PERMISSION":            {},
 	"CODEX_HOME":                     {},
 	"CODEX_CLI_PATH":                 {},
 	"MEWHUB_SESSION_TOKEN":           {},
@@ -730,7 +793,8 @@ func ScrubSubprocessEnv(environ []string) []string {
 		if _, drop := scrubbedEnvKeys[upperKey]; drop {
 			continue
 		}
-		if strings.HasPrefix(upperKey, "ANTHROPIC_") && (strings.HasSuffix(upperKey, "_API_KEY") || strings.HasSuffix(upperKey, "_AUTH_TOKEN")) {
+		if (strings.HasPrefix(upperKey, "ANTHROPIC_") || strings.HasPrefix(upperKey, "OPENCODE_")) &&
+			(strings.HasSuffix(upperKey, "_API_KEY") || strings.HasSuffix(upperKey, "_AUTH_TOKEN")) {
 			continue
 		}
 		out = append(out, kv)

@@ -188,6 +188,16 @@ class WorkCodingEngine {
     descEn: 'Built-in Anthropic Claude Code coding agent',
   );
 
+  static const WorkCodingEngine openCode = WorkCodingEngine(
+    id: 'opencode',
+    shortName: 'OpenCode',
+    displayName: 'OpenCode',
+    available: true,
+    comingSoon: false,
+    descZh: '内置 OpenCode 开源多模型编程智能体',
+    descEn: 'Built-in OpenCode open-source coding agent',
+  );
+
   static WorkCodingEngine resolve(String? engineId) {
     final trimmed = engineId?.trim() ?? '';
     final lower = trimmed.toLowerCase();
@@ -196,6 +206,9 @@ class WorkCodingEngine {
     }
     if (lower == 'claude-code' || lower == 'claude' || lower == 'claude_code') {
       return claudeCode;
+    }
+    if (lower == 'opencode' || lower == 'open-code' || lower == 'open_code' || lower == 'opencode-ai') {
+      return openCode;
     }
     return WorkCodingEngine(
       id: trimmed,
@@ -210,9 +223,13 @@ class WorkCodingEngine {
 }
 
 /// Ordered registry of built-in coding engines.
-const List<WorkCodingEngine> kWorkBuiltInCodingEngines = [WorkCodingEngine.codex, WorkCodingEngine.claudeCode];
+const List<WorkCodingEngine> kWorkBuiltInCodingEngines = [
+  WorkCodingEngine.codex,
+  WorkCodingEngine.claudeCode,
+  WorkCodingEngine.openCode,
+];
 
-/// Remote daemon deployment profile selecting Codex CLI (`:8443`) vs Claude Code (`:8445`).
+/// Remote daemon deployment profile selecting Codex CLI (`:8443`), Claude Code (`:8445`), or OpenCode (`:8447`).
 enum WorkDeployAgent {
   codex(
     wire: 'codex',
@@ -233,6 +250,16 @@ enum WorkDeployAgent {
     systemdUnit: 'mewhub-watchdog-claude.service',
     launchdLabel: 'com.mizaawa.mewhubd.claude',
     displayName: 'Claude Code',
+  ),
+  opencode(
+    wire: 'opencode',
+    engineId: 'opencode',
+    defaultPort: 8447,
+    safePort: 8448,
+    defaultHomeRoot: '/opt/mewhub-opencode',
+    systemdUnit: 'mewhub-watchdog-opencode.service',
+    launchdLabel: 'com.mizaawa.mewhubd.opencode',
+    displayName: 'OpenCode',
   );
 
   const WorkDeployAgent({
@@ -259,6 +286,7 @@ enum WorkDeployAgent {
     final s = asStr(raw).trim().toLowerCase();
     return switch (s) {
       'claude' || 'claude-code' || 'claude_code' || 'claudecode' => WorkDeployAgent.claude,
+      'opencode' || 'open-code' || 'open_code' || 'opencode-ai' => WorkDeployAgent.opencode,
       'codex' || 'codex-appserver' || 'codex_appserver' || 'codex-exec' => WorkDeployAgent.codex,
       _ => fallback,
     };
@@ -269,12 +297,18 @@ enum WorkDeployAgent {
     if (s == 'claude-code' || s == 'claude' || s == 'claude_code' || s.contains('claude')) {
       return WorkDeployAgent.claude;
     }
+    if (s == 'opencode' || s == 'open-code' || s == 'open_code' || s == 'opencode-ai' || s.contains('opencode')) {
+      return WorkDeployAgent.opencode;
+    }
     return WorkDeployAgent.codex;
   }
 
   static WorkDeployAgent fromPort(int port, [WorkDeployAgent fallback = WorkDeployAgent.codex]) {
     if (port == WorkDeployAgent.claude.defaultPort || port == WorkDeployAgent.claude.safePort) {
       return WorkDeployAgent.claude;
+    }
+    if (port == WorkDeployAgent.opencode.defaultPort || port == WorkDeployAgent.opencode.safePort) {
+      return WorkDeployAgent.opencode;
     }
     if (port == WorkDeployAgent.codex.defaultPort || port == WorkDeployAgent.codex.safePort) {
       return WorkDeployAgent.codex;
@@ -498,6 +532,7 @@ class WorkNode {
     this.defaultEngineId = 'codex-appserver',
     this.agentKind = '',
     this.claudeVersion = '',
+    this.opencodeVersion = '',
     this.agentCliVersion = '',
     this.budgetTurnUsd = 0.0,
     this.budgetDailyUsd = 0.0,
@@ -532,6 +567,7 @@ class WorkNode {
   final String defaultEngineId;
   final String agentKind;
   final String claudeVersion;
+  final String opencodeVersion;
   final String agentCliVersion;
   final double budgetTurnUsd;
   final double budgetDailyUsd;
@@ -543,7 +579,7 @@ class WorkNode {
   /// Optional local proxy ID from `AppSettings.proxies`, `'direct'` to force direct, or `''` for auto.
   final String clientProxyId;
 
-  /// Effective daemon deployment agent profile (`codex` vs `claude`).
+  /// Effective daemon deployment agent profile (`codex`, `claude`, or `opencode`).
   WorkDeployAgent get deployAgent {
     if (agentKind.trim().isNotEmpty) {
       return WorkDeployAgent.fromWire(agentKind);
@@ -552,8 +588,14 @@ class WorkNode {
     if (engine == 'claude-code' || engine == 'claude' || engine == 'claude_code') {
       return WorkDeployAgent.claude;
     }
+    if (engine == 'opencode' || engine == 'open-code' || engine == 'open_code' || engine == 'opencode-ai') {
+      return WorkDeployAgent.opencode;
+    }
     if (port == WorkDeployAgent.claude.defaultPort || port == WorkDeployAgent.claude.safePort) {
       return WorkDeployAgent.claude;
+    }
+    if (port == WorkDeployAgent.opencode.defaultPort || port == WorkDeployAgent.opencode.safePort) {
+      return WorkDeployAgent.opencode;
     }
     return WorkDeployAgent.codex;
   }
@@ -567,11 +609,15 @@ class WorkNode {
     return WorkCodingEngine.resolve(deployAgent.engineId);
   }
 
-  /// Active agent CLI version string (`claudeVersion` for Claude Code, `codexVersion` for Codex CLI).
+  /// Active agent CLI version string (`claudeVersion` for Claude Code, `opencodeVersion` for OpenCode, `codexVersion` for Codex CLI).
   String get activeAgentCliVersion {
     final explicit = agentCliVersion.trim();
     if (explicit.isNotEmpty) return explicit;
-    return deployAgent == WorkDeployAgent.claude ? claudeVersion.trim() : codexVersion.trim();
+    return switch (deployAgent) {
+      WorkDeployAgent.claude => claudeVersion.trim(),
+      WorkDeployAgent.opencode => opencodeVersion.trim(),
+      WorkDeployAgent.codex => codexVersion.trim(),
+    };
   }
 
   /// Compact `host:port` label used to distinguish co-located nodes on the same IP.
@@ -627,6 +673,7 @@ class WorkNode {
     String? defaultEngineId,
     String? agentKind,
     String? claudeVersion,
+    String? opencodeVersion,
     String? agentCliVersion,
     double? budgetTurnUsd,
     double? budgetDailyUsd,
@@ -660,6 +707,7 @@ class WorkNode {
     defaultEngineId: defaultEngineId ?? this.defaultEngineId,
     agentKind: agentKind ?? this.agentKind,
     claudeVersion: claudeVersion ?? this.claudeVersion,
+    opencodeVersion: opencodeVersion ?? this.opencodeVersion,
     agentCliVersion: agentCliVersion ?? this.agentCliVersion,
     budgetTurnUsd: budgetTurnUsd ?? this.budgetTurnUsd,
     budgetDailyUsd: budgetDailyUsd ?? this.budgetDailyUsd,
@@ -709,6 +757,7 @@ class WorkNode {
       defaultEngineId: resolvedEngineId,
       agentKind: rawAgentKind,
       claudeVersion: asStr(j['claudeVersion'] ?? j['claude_version']),
+      opencodeVersion: asStr(j['opencodeVersion'] ?? j['opencode_version']),
       agentCliVersion: asStr(j['agentCliVersion'] ?? j['agent_cli_version']),
       budgetTurnUsd: asDouble(j['budgetTurnUsd'] ?? j['budget_turn_usd'], 0.0),
       budgetDailyUsd: asDouble(j['budgetDailyUsd'] ?? j['budget_daily_usd'], 0.0),
@@ -743,6 +792,7 @@ class WorkNode {
     'defaultEngineId': defaultEngineId,
     if (agentKind.isNotEmpty) 'agentKind': agentKind,
     if (claudeVersion.isNotEmpty) 'claudeVersion': claudeVersion,
+    if (opencodeVersion.isNotEmpty) 'opencodeVersion': opencodeVersion,
     if (agentCliVersion.isNotEmpty) 'agentCliVersion': agentCliVersion,
     'budgetTurnUsd': budgetTurnUsd,
     'budgetDailyUsd': budgetDailyUsd,
@@ -869,6 +919,7 @@ class WorkSession {
     this.lastReadSeq = 0,
     this.lastReadAtMs = 0,
     this.archived = false,
+    this.queuedCount = 0,
     DateTime? createdAt,
     DateTime? updatedAt,
     this.snapshotJson,
@@ -904,6 +955,7 @@ class WorkSession {
   final int lastReadSeq;
   final int lastReadAtMs;
   final bool archived;
+  final int queuedCount;
   final DateTime createdAt;
   final DateTime updatedAt;
   final String? snapshotJson;
@@ -944,6 +996,7 @@ class WorkSession {
     int? lastReadSeq,
     int? lastReadAtMs,
     bool? archived,
+    int? queuedCount,
     DateTime? createdAt,
     DateTime? updatedAt,
     Object? snapshotJson = _keep,
@@ -976,6 +1029,7 @@ class WorkSession {
     lastReadSeq: lastReadSeq ?? this.lastReadSeq,
     lastReadAtMs: lastReadAtMs ?? this.lastReadAtMs,
     archived: archived ?? this.archived,
+    queuedCount: queuedCount ?? this.queuedCount,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     snapshotJson: identical(snapshotJson, _keep) ? this.snapshotJson : snapshotJson as String?,
@@ -1018,6 +1072,7 @@ class WorkSession {
       lastReadSeq: asInt(j['lastReadSeq'] ?? j['last_read_seq']),
       lastReadAtMs: asInt(j['lastReadAtMs'] ?? j['last_read_at_ms'] ?? j['last_read_at']),
       archived: asBool(j['archived'], state == WorkSessionState.archived),
+      queuedCount: asInt(j['queuedCount'] ?? j['queued_count']),
       createdAt: dateFromMs(j['createdAt'] ?? j['created_at']),
       updatedAt: dateFromMs(j['updatedAt'] ?? j['updated_at']),
       snapshotJson: asStrOrNull(j['snapshotJson'] ?? j['snapshot_json']),
@@ -1053,9 +1108,99 @@ class WorkSession {
     'lastReadSeq': lastReadSeq,
     'lastReadAtMs': lastReadAtMs,
     'archived': archived,
+    'queuedCount': queuedCount,
     'createdAt': createdAt.millisecondsSinceEpoch,
     'updatedAt': updatedAt.millisecondsSinceEpoch,
     'snapshotJson': snapshotJson,
+  };
+}
+
+/// Server-persisted follow-up turn queued for execution when the active turn completes.
+class WorkQueuedMessage {
+  const WorkQueuedMessage({
+    required this.queueId,
+    required this.sessionId,
+    this.clientMsgId = '',
+    this.prompt = '',
+    this.images = const [],
+    this.modelRef = '',
+    this.reasoningEffort = '',
+    this.executionTier = '',
+    this.approvalPolicy = '',
+    this.position = 0,
+    this.createdAt = 0,
+    this.updatedAt = 0,
+  });
+
+  final String queueId;
+  final String sessionId;
+  final String clientMsgId;
+  final String prompt;
+  final List<String> images;
+  final String modelRef;
+  final String reasoningEffort;
+  final String executionTier;
+  final String approvalPolicy;
+  final int position;
+  final int createdAt;
+  final int updatedAt;
+
+  WorkQueuedMessage copyWith({
+    String? queueId,
+    String? sessionId,
+    String? clientMsgId,
+    String? prompt,
+    List<String>? images,
+    String? modelRef,
+    String? reasoningEffort,
+    String? executionTier,
+    String? approvalPolicy,
+    int? position,
+    int? createdAt,
+    int? updatedAt,
+  }) => WorkQueuedMessage(
+    queueId: queueId ?? this.queueId,
+    sessionId: sessionId ?? this.sessionId,
+    clientMsgId: clientMsgId ?? this.clientMsgId,
+    prompt: prompt ?? this.prompt,
+    images: images ?? this.images,
+    modelRef: modelRef ?? this.modelRef,
+    reasoningEffort: reasoningEffort ?? this.reasoningEffort,
+    executionTier: executionTier ?? this.executionTier,
+    approvalPolicy: approvalPolicy ?? this.approvalPolicy,
+    position: position ?? this.position,
+    createdAt: createdAt ?? this.createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+  );
+
+  factory WorkQueuedMessage.fromJson(Map<String, dynamic> j) => WorkQueuedMessage(
+    queueId: asStr(j['queue_id'] ?? j['queueId']),
+    sessionId: asStr(j['session_id'] ?? j['sessionId']),
+    clientMsgId: asStr(j['client_msg_id'] ?? j['clientMsgId']),
+    prompt: asStr(j['prompt']),
+    images: asList(j['images']).map((e) => e.toString()).where((e) => e.isNotEmpty).toList(),
+    modelRef: asStr(j['model_ref'] ?? j['modelRef']),
+    reasoningEffort: asStr(j['reasoning_effort'] ?? j['reasoningEffort']),
+    executionTier: asStr(j['execution_tier'] ?? j['executionTier']),
+    approvalPolicy: asStr(j['approval_policy'] ?? j['approvalPolicy']),
+    position: asInt(j['position']),
+    createdAt: asInt(j['created_at'] ?? j['createdAt']),
+    updatedAt: asInt(j['updated_at'] ?? j['updatedAt']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'queue_id': queueId,
+    'session_id': sessionId,
+    'client_msg_id': clientMsgId,
+    'prompt': prompt,
+    'images': images,
+    'model_ref': modelRef,
+    'reasoning_effort': reasoningEffort,
+    'execution_tier': executionTier,
+    'approval_policy': approvalPolicy,
+    'position': position,
+    'created_at': createdAt,
+    'updated_at': updatedAt,
   };
 }
 
@@ -2009,6 +2154,7 @@ class WorkPackStatus {
     this.codexVersion = '',
     this.agentKind = '',
     this.claudeVersion = '',
+    this.opencodeVersion = '',
     this.agentCliVersion = '',
     this.channel = 'stable',
     this.packSerial = 0,
@@ -2034,6 +2180,7 @@ class WorkPackStatus {
   final String codexVersion;
   final String agentKind;
   final String claudeVersion;
+  final String opencodeVersion;
   final String agentCliVersion;
   final String channel;
   final int packSerial;
@@ -2061,10 +2208,11 @@ class WorkPackStatus {
   String get effectiveAgentCliVersion {
     final explicit = agentCliVersion.trim();
     if (explicit.isNotEmpty) return explicit;
-    if (WorkDeployAgent.fromWire(agentKind) == WorkDeployAgent.claude) {
-      return claudeVersion.trim();
-    }
-    return codexVersion.trim();
+    return switch (WorkDeployAgent.fromWire(agentKind)) {
+      WorkDeployAgent.claude => claudeVersion.trim(),
+      WorkDeployAgent.opencode => opencodeVersion.trim(),
+      WorkDeployAgent.codex => codexVersion.trim(),
+    };
   }
 
   bool get hasUpdate {
@@ -2083,6 +2231,7 @@ class WorkPackStatus {
     String? codexVersion,
     String? agentKind,
     String? claudeVersion,
+    String? opencodeVersion,
     String? agentCliVersion,
     String? channel,
     int? packSerial,
@@ -2107,6 +2256,7 @@ class WorkPackStatus {
     codexVersion: codexVersion ?? this.codexVersion,
     agentKind: agentKind ?? this.agentKind,
     claudeVersion: claudeVersion ?? this.claudeVersion,
+    opencodeVersion: opencodeVersion ?? this.opencodeVersion,
     agentCliVersion: agentCliVersion ?? this.agentCliVersion,
     channel: channel ?? this.channel,
     packSerial: packSerial ?? this.packSerial,
@@ -2145,6 +2295,7 @@ class WorkPackStatus {
       codexVersion: asStr(j['codex_version'] ?? j['codexVersion']),
       agentKind: asStr(j['agent_kind'] ?? j['agentKind']),
       claudeVersion: asStr(j['claude_version'] ?? j['claudeVersion']),
+      opencodeVersion: asStr(j['opencode_version'] ?? j['opencodeVersion']),
       agentCliVersion: asStr(j['agent_cli_version'] ?? j['agentCliVersion']),
       channel: asStr(j['channel'], 'stable'),
       packSerial: asInt(j['pack_serial'] ?? j['packSerial']),
@@ -2174,6 +2325,7 @@ class WorkPackStatus {
     'codex_version': codexVersion,
     if (agentKind.isNotEmpty) 'agent_kind': agentKind,
     if (claudeVersion.isNotEmpty) 'claude_version': claudeVersion,
+    if (opencodeVersion.isNotEmpty) 'opencode_version': opencodeVersion,
     if (agentCliVersion.isNotEmpty) 'agent_cli_version': agentCliVersion,
     'channel': channel,
     'pack_serial': packSerial,
@@ -3065,6 +3217,7 @@ class WorkNodeCapabilities {
     this.agentKind = '',
     this.defaultEngineId = '',
     this.claudeVersion = '',
+    this.opencodeVersion = '',
     this.agentCliVersion = '',
     this.protocolVersion = 1,
     this.securityTier = WorkSecurityTier.tierB,
@@ -3088,6 +3241,7 @@ class WorkNodeCapabilities {
   final String agentKind;
   final String defaultEngineId;
   final String claudeVersion;
+  final String opencodeVersion;
   final String agentCliVersion;
   final int protocolVersion;
   final WorkSecurityTier securityTier;
@@ -3114,7 +3268,13 @@ class WorkNodeCapabilities {
     if (packStatus != null && packStatus!.agentKind.trim().isNotEmpty) {
       return WorkDeployAgent.fromWire(packStatus!.agentKind);
     }
-    if (engines.contains('claude-code') && !engines.contains('codex-appserver')) {
+    final hasCodex = engines.contains('codex-appserver');
+    final hasClaude = engines.contains('claude-code');
+    final hasOpenCode = engines.contains('opencode');
+    if (hasOpenCode && !hasCodex && !hasClaude) {
+      return WorkDeployAgent.opencode;
+    }
+    if (hasClaude && !hasCodex) {
       return WorkDeployAgent.claude;
     }
     return WorkDeployAgent.codex;
@@ -3141,12 +3301,26 @@ class WorkNodeCapabilities {
   String get effectiveAgentCliVersion {
     final explicit = agentCliVersion.trim();
     if (explicit.isNotEmpty) return explicit;
-    if (effectiveDeployAgent == WorkDeployAgent.claude) {
+    final agent = effectiveDeployAgent;
+    if (agent == WorkDeployAgent.claude) {
       if (claudeVersion.trim().isNotEmpty) return claudeVersion.trim();
       if (packStatus != null && packStatus!.claudeVersion.trim().isNotEmpty) {
         return packStatus!.claudeVersion.trim();
       }
       if (packStatus != null && packStatus!.agentCliVersion.trim().isNotEmpty) {
+        return packStatus!.agentCliVersion.trim();
+      }
+      return '';
+    }
+    if (agent == WorkDeployAgent.opencode) {
+      if (opencodeVersion.trim().isNotEmpty) return opencodeVersion.trim();
+      if (packStatus != null && packStatus!.opencodeVersion.trim().isNotEmpty) {
+        return packStatus!.opencodeVersion.trim();
+      }
+      if (packStatus != null &&
+          (packStatus!.agentKind.trim().isEmpty ||
+              WorkDeployAgent.fromWire(packStatus!.agentKind) == WorkDeployAgent.opencode) &&
+          packStatus!.agentCliVersion.trim().isNotEmpty) {
         return packStatus!.agentCliVersion.trim();
       }
       return '';
@@ -3169,6 +3343,7 @@ class WorkNodeCapabilities {
       agentKind: asStr(j['agent_kind'] ?? j['agentKind']),
       defaultEngineId: asStr(j['default_engine_id'] ?? j['defaultEngineId'] ?? j['engine_id']),
       claudeVersion: asStr(j['claude_version'] ?? j['claudeVersion']),
+      opencodeVersion: asStr(j['opencode_version'] ?? j['opencodeVersion']),
       agentCliVersion: asStr(j['agent_cli_version'] ?? j['agentCliVersion']),
       protocolVersion: asInt(j['protocol_version'] ?? j['protocolVersion'], 1),
       securityTier: WorkSecurityTier.fromWire(j['security_tier'] ?? j['securityTier']),

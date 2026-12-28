@@ -409,6 +409,7 @@ func TestWatchdogSafePortReadyzAndChildEnv(t *testing.T) {
 		{-1, 8444},
 		{8443, 8444},
 		{8445, 8446},
+		{8447, 8448},
 		{65535, 65534},
 		{70000, 65534},
 	}
@@ -416,6 +417,18 @@ func TestWatchdogSafePortReadyzAndChildEnv(t *testing.T) {
 		if got := watchdogSafePort(tc[0]); got != tc[1] {
 			t.Fatalf("watchdogSafePort(%d) = %d, want %d", tc[0], got, tc[1])
 		}
+	}
+
+	ocHome := t.TempDir()
+	ocDataDir := filepath.Join(ocHome, "data")
+	if err := os.MkdirAll(ocDataDir, 0o755); err != nil {
+		t.Fatalf("mkdir oc data: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ocDataDir, "config.json"), []byte(`{"listen_port":8447,"agent_kind":"opencode"}`), 0o600); err != nil {
+		t.Fatalf("write oc config.json: %v", err)
+	}
+	if got := resolveSafeAddr(ocHome, "127.0.0.1:8444", false); got != "127.0.0.1:8448" {
+		t.Fatalf("expected derived opencode safe-addr 127.0.0.1:8448, got %q", got)
 	}
 
 	claudeHome := t.TempDir()

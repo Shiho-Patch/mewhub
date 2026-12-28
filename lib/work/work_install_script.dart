@@ -35,8 +35,9 @@ const workMirrorPresets = <WorkMirrorPreset>[
 ///
 /// For backward compatibility with existing scripts and tests, `--agent codex`
 /// is omitted unless [includeAgentFlag] is `true`. When [agent] is
-/// [WorkDeployAgent.claude], `--agent claude` is always emitted and [port]
-/// defaults to `8445`.
+/// [WorkDeployAgent.claude] or [WorkDeployAgent.opencode], `--agent <wire>` is
+/// always emitted and [port] defaults to [WorkDeployAgent.defaultPort] (`8445`
+/// / `8447`).
 String buildInstallCommand({
   WorkDeployAgent agent = WorkDeployAgent.codex,
   int? port,
@@ -53,7 +54,7 @@ String buildInstallCommand({
   final effectivePort = (port != null && port > 0) ? port : agent.defaultPort;
 
   final args = <String>[];
-  if (agent == WorkDeployAgent.claude || includeAgentFlag) {
+  if (agent != WorkDeployAgent.codex || includeAgentFlag) {
     args.add('--agent ${agent.wire}');
   }
   args.add('--port $effectivePort');
@@ -95,7 +96,7 @@ String buildOfflineInstallCommand({
 }) {
   final effectivePort = (port != null && port > 0) ? port : agent.defaultPort;
   final args = <String>[
-    if (agent == WorkDeployAgent.claude || includeAgentFlag) '--agent ${agent.wire}',
+    if (agent != WorkDeployAgent.codex || includeAgentFlag) '--agent ${agent.wire}',
     '--bundle ${_shellQuote(bundlePath.trim().isEmpty ? './MewHub-WorkPack.tar.gz' : bundlePath.trim())}',
     '--port $effectivePort',
   ];
@@ -110,11 +111,13 @@ String buildOfflineInstallCommand({
 
 /// Concise embedded deployment summary displayed inside the App setup sheet.
 String buildSetupGuideSummary({bool zh = true, WorkDeployAgent? agent}) {
-  final agentLabelZh = agent == null ? 'Codex CLI 与 Claude Code' : agent.displayName;
-  final agentLabelEn = agent == null ? 'Codex CLI & Claude Code' : agent.displayName;
-  final portHintZh = agent == null ? '（Codex CLI 默认 :8443，Claude Code 默认 :8445）' : '（默认端口 :${agent.defaultPort}）';
+  final agentLabelZh = agent == null ? 'Codex CLI、Claude Code 与 OpenCode' : agent.displayName;
+  final agentLabelEn = agent == null ? 'Codex CLI, Claude Code & OpenCode' : agent.displayName;
+  final portHintZh = agent == null
+      ? '（Codex CLI 默认 :8443，Claude Code 默认 :8445，OpenCode 默认 :8447）'
+      : '（默认端口 :${agent.defaultPort}）';
   final portHintEn = agent == null
-      ? ' (Codex CLI defaults to :8443, Claude Code defaults to :8445)'
+      ? ' (Codex CLI defaults to :8443, Claude Code defaults to :8445, OpenCode defaults to :8447)'
       : ' (default port :${agent.defaultPort})';
   if (zh) {
     return '''1. 在你的 Linux / macOS / WSL2 服务器 SSH 终端中粘贴并运行上方一键安装命令$portHintZh。
@@ -132,8 +135,9 @@ String buildSetupGuideSummary({bool zh = true, WorkDeployAgent? agent}) {
 
 /// Common `mewhubctl` server management commands for quick copy inside the app.
 String buildManagementCommandsCheatSheet({WorkDeployAgent agent = WorkDeployAgent.codex}) {
-  if (agent == WorkDeployAgent.claude) {
-    return '''# Alias: mewhubctl-claude is equivalent to: mewhubctl --agent claude
+  return switch (agent) {
+    WorkDeployAgent.claude =>
+      '''# Alias: mewhubctl-claude is equivalent to: mewhubctl --agent claude
 # View Claude Code daemon status & connection info
 mewhubctl --agent claude status
 
@@ -149,9 +153,27 @@ mewhubctl --agent claude rollback
 
 # Rotate access secret or list/revoke paired devices
 mewhubctl --agent claude key rotate
-mewhubctl --agent claude devices list''';
-  }
-  return '''# View daemon status & connection info
+mewhubctl --agent claude devices list''',
+    WorkDeployAgent.opencode =>
+      '''# Alias: mewhubctl-opencode is equivalent to: mewhubctl --agent opencode
+# View OpenCode daemon status & connection info
+mewhubctl --agent opencode status
+
+# Print OpenCode pairing QR code & access info again
+mewhubctl --agent opencode pair
+
+# Run environment diagnostics (git, bwrap, AppArmor, Node/OpenCode, RAM/disk)
+mewhubctl --agent opencode doctor
+
+# Upgrade or roll back the remote WorkPack
+mewhubctl --agent opencode upgrade
+mewhubctl --agent opencode rollback
+
+# Rotate access secret or list/revoke paired devices
+mewhubctl --agent opencode key rotate
+mewhubctl --agent opencode devices list''',
+    WorkDeployAgent.codex =>
+      '''# View daemon status & connection info
 mewhubctl status
 
 # Print pairing QR code & access info again
@@ -166,7 +188,8 @@ mewhubctl rollback
 
 # Rotate access secret or list/revoke paired devices
 mewhubctl key rotate
-mewhubctl devices list''';
+mewhubctl devices list''',
+  };
 }
 
 String _normalizeMirrorPrefix(String? raw) {

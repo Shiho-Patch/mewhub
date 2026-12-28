@@ -41,11 +41,12 @@ MewHub 是一个多供应商 AI 聊天客户端与远端代理式编程工作区
 - **助手**：系统提示词变量、开场白、预设消息、消息模板、正则替换、世界书与模式注入、独立参数与背景图；导入 SillyTavern 角色卡（PNG / JSON，V1-V3）与世界书
 - **扩展抽屉**：在聊天里直接插入快捷短语、开关模式与世界书、查看和删除记忆
 - **扫码传输配置**：备份与恢复页把供应商、模型、助手、MCP、世界书等配置分成多张循环播放的二维码，另一台设备扫码即可导入，可选是否包含密钥；Windows / Linux 支持粘贴二维码文本或导入 JSON
-- **远端工作模式（Work Mode · v2.2.0）**：内置代理式编程工作区，顶栏一键（或 `Ctrl/Cmd+Shift+W`）在聊天与工作模式间切换；支持 SSH 一键自动部署内置 **OpenAI Codex CLI** 的统一拓展包（`MewHub-WorkPack`），通过端到端加密（X25519 + AES-256-GCM + Ed25519）同步供应商、MCP、技能与 GitHub Token 至零泄漏金库；内置四路协议桥接、L0–L3 审批与 `full_bypass`、`Ultra` 多智能体协作、Shadow Git 一键回滚、端口反代预览，并在 v2.2.0 新增：
-  - **节点系统监控**：径向仪表盘 + `fl_chart` CPU/内存趋势折线图 + 核心规格（负载、RAM/Swap、磁盘、Uptime、进程 RSS 与 goroutines）
-  - **远端存储与缓存清理**：工作区项目缓存一键清理（`node_modules`/`build`/`.dart_tool`/`target`/`__pycache__`/`dist`/`.gradle`）、`_none` 临时文件预览与清理、Blobs/Staging/归档会话与 SQLite `VACUUM` 维护
-  - **Codex 原生斜杠命令面板（`Actions`）**：悬浮圆角命令卡 + 模糊搜索 + `↑↓/Enter/Tab/Esc` 导航，收录 14 条原生命令（`/compact`、`/review`、`/plan`、`/init`、`/status`、`/new`、`/fork`、`/checkpoint`、`/rollback`、`/mcp`、`/metrics`、`/storage`、`/export`、`/stop`）
-  - **智能远端自动更新与版本兼容提示**：客户端检测版本差异并弹出可操作横幅；服务端支持 `[6h–720h]` 自动检查、仅空闲时自动应用、CDN 静态清单 + `ETag` `304` 抗 GitHub 限流与 `403`/`429` 退避，以及指定 `target_version` 一键升级
+- **远端工作模式（Work Mode · v2.5.0）**：内置代理式编程工作区，顶栏一键（或 `Ctrl/Cmd+Shift+W`）在聊天与工作模式间切换；支持 **Codex CLI**（`:8443`）、**Claude Code**（`:8445`）与 **OpenCode**（`:8447`）三种单智能体独立隔离实例同机并存，通过 **服务端部署中心**（`/work/deploy` 三智能体胶囊选择器 + SSH 自动写入节点与防火墙回退保存）一键部署 `MewHub-WorkPack`（`pack_version: 2.5.0`），并经端到端加密（X25519 + AES-256-GCM + Ed25519）同步供应商、MCP、技能与 GitHub Token 至零泄漏金库；内置多入站协议桥接、L0–L3 审批与 `full_bypass`、`Ultra` 多智能体协作、Shadow Git 一键回滚与端口反代预览，并包含：
+  - **紧凑运行微胶囊与云端消息队列（v2.5.0）**：顶部 `MissionPlanPill` 精简为状态微胶囊（`运行中`/`等待审批`/`等待输入`/`排空中` + 一键停止）；输入框移除 `[⑂ 纠偏]` 并在全状态统一保留发送按钮，上方悬浮 `WorkCloudQueueBar` 提供图标化纠偏 / 编辑 / 删除与多条叠层 FIFO 弹窗；服务端 SQLite `session_queue` 支持重连同步与自动出队，并提供三引擎通用纠偏（原生 `SteerTurn` + Interrupt-and-Resume）
+  - **内置 OpenCode 第三智能体（v2.5.0）**：默认 `:8447` / watchdog `:8448` / `/opt/mewhub-opencode` / `mewhubctl-opencode`；采用 `acp-v1` + `run-json-v2` 回退、会话级 `XDG_STATE_HOME` 隔离、`opencode.json` Vault Bridge、18 条斜杠命令（`/init` → `AGENTS.md`，`/ps` 保持 Codex 专属）与独立 `opencode_version` 上报
+  - **节点系统监控与远端存储清理**：径向仪表盘 + `fl_chart` CPU/内存趋势折线图与核心规格；工作区项目缓存清理、`_none` 临时文件预览清理、Blobs/Staging/归档会话与 SQLite `VACUUM` 维护
+  - **跨端性能优化（v2.5.0）**：SQLite WAL 模式、O(1) 增量事件归约、350ms 落盘防抖 + 16ms 刷新合并、`StreamingReveal` 稳定前缀与 ~42fps 节流、`MarkdownView`/`CodeBlock` 缓存、桌面端禁用 `BackdropFilter` 与时间轴懒加载 `SliverList.builder`
+  - **按节点自适应斜杠命令与智能自动更新**：自动切换 Codex CLI / Claude Code / OpenCode 斜杠命令面板；CDN 静态清单 + `ETag` `304` 抗限流检查、`[6h–720h]` 自动更新与 `already_up_to_date` 防重复更新保护
   详见 [**远端工作模式部署与使用指南**](docs/work-mode.md)
 - **其它**：翻译、绘图、朗读（Linux 自动禁用）、标题与追问建议自动生成、用量统计、WebDAV 备份中心与本地备份、浅色 / 深色 / 六种主题色、中英双语、平板双栏布局
 
@@ -62,10 +63,10 @@ MewHub 是一个多供应商 AI 聊天客户端与远端代理式编程工作区
 
 - **Android**：大多数手机选 `arm64-v8a.apk`，不确定就选 `universal.apk`
 - **iOS**：`ios-unsigned.ipa` 未签名，用 AltStore / SideStore / Sideloadly / TrollStore 安装（会用你自己的 Apple ID 重新签名）
-- **Windows x64**：`MewHub-2.2.0-windows-x64.zip` 便携版，解压后直接运行
-- **Linux x64**：`MewHub-2.2.0-linux-x64.tar.gz`，内含 `bundle/`、`mewhub.desktop` 与应用图标 `icon.png`
-- **macOS**：`MewHub-2.2.0-macos.zip` 为未签名 `MewHub.app`；首次打开请右键 → **打开（Open）**，或在终端执行 `xattr -cr MewHub.app`
-- **远端工作模式服务端（Linux / macOS）**：推荐在 App 内使用 **SSH 一键自动部署**，或在服务器执行一键安装脚本，详见 [docs/work-mode.md](docs/work-mode.md)：
+- **Windows x64**：`MewHub-2.5.0-windows-x64.zip` 便携版，解压后直接运行
+- **Linux x64**：`MewHub-2.5.0-linux-x64.tar.gz`，内含 `bundle/`、`mewhub.desktop` 与应用图标 `icon.png`
+- **macOS**：`MewHub-2.5.0-macos.zip` 为未签名 `MewHub.app`；首次打开请右键 → **打开（Open）**，或在终端执行 `xattr -cr MewHub.app`
+- **远端工作模式服务端（Linux / macOS）**：推荐在 App 内使用 **SSH 一键自动部署**，或在服务器执行一键安装脚本（支持 `--agent codex|claude|opencode`），详见 [docs/work-mode.md](docs/work-mode.md)：
 
 ```bash
 curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443
@@ -85,8 +86,8 @@ flutter run
 ### 发布新版本
 
 1. 修改 `pubspec.yaml` 的 `version`
-2. 打标签并推送：`git tag v2.2.0 && git push origin v2.2.0`
-3. `Release` 工作流等待 Android、iOS、Windows、Linux、macOS 与四架构 `MewHub-WorkPack`（Linux/macOS）全部构建通过后，将全部产物与合并后的 `SHA256SUMS.txt`（及各平台校验文件）上传到草稿并逐一核验服务端 Digest，通过后才公开版本。如需单独发布服务端拓展包热修，可推送 `work-v2.2.0.1` 标签（自动以 `--latest=false` 发布，不影响旧版 App 更新检查）。
+2. 打标签并推送：`git tag v2.5.0 && git push origin v2.5.0`
+3. `Release` 工作流等待 Android、iOS、Windows、Linux、macOS 与四架构 `MewHub-WorkPack`（Linux/macOS）全部构建通过后，将全部产物与合并后的 `SHA256SUMS.txt`（及各平台校验文件）上传到草稿并逐一核验服务端 Digest，通过后才公开版本。如需单独发布服务端拓展包热修，可推送 `work-v2.5.0.1` 标签（自动以 `--latest=false` 发布，不影响旧版 App 更新检查）。
 
 若有一端失败，在 Actions 中重跑失败的任务即可；不要在 Releases 页面提前公开草稿。已公开版本的附件不会被工作流覆盖。
 
@@ -116,13 +117,13 @@ MewHub is a multi-provider AI chat client and remote agentic coding workspace in
 
 **Desktop Support & Shortcuts (v2.2.0):** Native **Windows x64** (`.zip`), **Linux x64** (`.tar.gz` with `bundle/`, `mewhub.desktop`, and `icon.png`), and **macOS** (unsigned `MewHub.app` `.zip`) builds featuring a collapsible 3-pane PC layout, centered readable columns, desktop scrollbars, right-click context menus, IME-safe `Enter` send / `Shift+Enter` newline, and `sqflite_common_ffi` on Windows/Linux. Shortcuts: `Ctrl/Cmd+Shift+W` (toggle Chat/Work), `Ctrl/Cmd+N` (new chat/task), `Ctrl/Cmd+,` (Settings).
 
-**Remote Work Mode (v2.2.0):** Drive an AI coding workspace (bundled **OpenAI Codex CLI**) on your own Linux/macOS VPS, NAS, or Docker host from mobile or desktop. Features one-click SSH deployment of `MewHub-WorkPack`, E2EE vault sync (`X25519 + AES-256-GCM + Ed25519`), four-protocol bridge, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Shadow Git checkpoints, live **Node System Telemetry** (radial gauges + `fl_chart` CPU/Memory sparklines + numerical specs), **Storage & Data Management Suite** (workspace cache cleaner, `_none` scratch browser, Blobs/Staging/SQLite `VACUUM`, local bulk session & orphan attachment cleanup), **Codex Native Slash Commands Palette (`Actions`)** (14 native commands with fuzzy search and keyboard navigation), and **Smart Remote Auto-Update** (version mismatch banners, `[6h–720h]` interval, idle-only auto-apply, CDN `ETag`/`304` checks, and `403`/`429` backoff). See [**docs/work-mode.md**](docs/work-mode.md).
+**Remote Work Mode (v2.5.0):** Drive an AI coding workspace with **OpenAI Codex CLI** (`:8443`), **Anthropic Claude Code** (`:8445`), and **OpenCode** (`:8447`) running as isolated single-agent instances on your own Linux/macOS VPS, NAS, or Docker host. Includes a redesigned **Server Deployment Center** (`/work/deploy` compact 3-agent pill selector, default-ON SSH auto-write with firewall fallback save, and one-tap continuation for the remaining agents), E2EE vault sync (`X25519 + AES-256-GCM + Ed25519`), multi-inbound protocol bridge, L0–L3 approvals plus `full_bypass`, `Ultra` multi-agent orchestration, Shadow Git checkpoints, a compact **`MissionPlanPill`** micro-capsule, server-backed **Cloud Message Queue** (`session_queue` + floating `WorkCloudQueueBar` + universal 3-engine steer), **OpenCode** integration (`acp-v1` + `run-json-v2` fallback, `XDG_STATE_HOME` isolation, `opencode.json` Vault Bridge, 18 slash commands targeting `AGENTS.md`, isolated `opencode_version`), live **Node System Telemetry**, **Storage & Data Management Suite**, engine-aware slash commands, smart CDN/`ETag` auto-update (`already_up_to_date` guard, `pack_version: 2.5.0`), and cross-platform performance upgrades (SQLite WAL, O(1) incremental reducer, 350ms debounced persistence + 16ms coalescing, `StreamingReveal` settled prefix at ~42fps, cached `MarkdownView`/`CodeBlock`, desktop blur disabled, lazy `SliverList.builder`). See [**docs/work-mode.md**](docs/work-mode.md).
 
 **Reading and export:** Long-press to copy selected visible text, copy the full Markdown source, or select the message. Tap the subtitle to switch models. Swipe left in chat for a full-screen, searchable map anchored to the current turn. Swipe right to return to your draft. Swipe right from the left edge of chat for conversation history. Use the top menu to export selected messages as Markdown or PNG. Reasoning is opt-in.
 
 **Privacy:** keys live in the OS Keychain / Android Keystore (non-data-protection keychain on unsigned macOS builds); data stays in the app sandbox; no analytics; requests go only to endpoints you configure.
 
-**Install:** download packages for Android (`.apk` / `.aab`), iOS (`ios-unsigned.ipa`), Windows (`windows-x64.zip`), Linux (`linux-x64.tar.gz`), and macOS (unsigned `macos.zip` — right-click → **Open** or `xattr -cr MewHub.app`) from [Releases](https://github.com/mizaawa/mewhub/releases), or deploy the Remote Work Mode server via SSH Auto-Deploy or `curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (see [docs/work-mode.md](docs/work-mode.md)).
+**Install:** download packages for Android (`.apk` / `.aab`), iOS (`ios-unsigned.ipa`), Windows (`windows-x64.zip`), Linux (`linux-x64.tar.gz`), and macOS (unsigned `macos.zip` — right-click → **Open** or `xattr -cr MewHub.app`) from [Releases](https://github.com/mizaawa/mewhub/releases), or deploy the Remote Work Mode server via SSH Auto-Deploy or `curl -fsSL https://github.com/mizaawa/mewhub/releases/latest/download/install-work.sh | bash -s -- --port 8443` (supports `--agent codex|claude|opencode`; see [docs/work-mode.md](docs/work-mode.md)).
 
 **Build:** `flutter pub get && flutter test && flutter run` (Flutter 3.47+). Go server tests: `cd server && go test -race ./...`. Push a `vX.Y.Z` tag to release Android, iOS, Windows, Linux, macOS, and `MewHub-WorkPack` together (or `work-vX.Y.Z.N` for a standalone WorkPack hotfix with `--latest=false`).
 

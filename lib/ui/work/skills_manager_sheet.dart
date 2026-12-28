@@ -393,6 +393,7 @@ class _SkillsManagerSheetState extends State<_SkillsManagerSheet> {
                   ('project', t('项目', 'Project')),
                   ('codex', 'Codex CLI'),
                   ('claude', 'Claude Code'),
+                  ('opencode', 'OpenCode'),
                   ('custom', t('自定义', 'Custom')),
                 ]) ...[
                   ChoiceChip(
@@ -923,6 +924,7 @@ String _normalizeSource(String raw) => switch (raw.trim().toLowerCase()) {
   'project' || 'workspace' || 'repo' => 'project',
   'codex' || 'codex-cli' || 'codex_cli' || 'builtin' || 'system' => 'codex',
   'claude' || 'claude-code' || 'claude_code' || 'anthropic' => 'claude',
+  'opencode' || 'open-code' || 'open_code' || 'opencode-ai' => 'opencode',
   _ => 'custom',
 };
 
@@ -932,5 +934,6 @@ String _normalizeSource(String raw) => switch (raw.trim().toLowerCase()) {
       'project' => (t('项目', 'Project'), mew.success),
       'codex' => ('Codex CLI', workDeployAgentColor(context, WorkDeployAgent.codex)),
       'claude' => ('Claude Code', workDeployAgentColor(context, WorkDeployAgent.claude)),
+      'opencode' => ('OpenCode', workDeployAgentColor(context, WorkDeployAgent.opencode)),
       _ => (t('自定义', 'Custom'), scheme.secondary),
     };

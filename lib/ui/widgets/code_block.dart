@@ -47,6 +47,14 @@ class _CodeBlockState extends State<CodeBlock> {
   bool _copied = false;
   late bool _wrap = widget.wrap;
 
+  String? _cachedCode;
+  String? _cachedLang;
+  bool? _cachedDark;
+  double? _cachedFontSize;
+  Color? _cachedColor;
+  TextSpan? _cachedSpan;
+  String? _cachedLineNumbers;
+
   String? get _lang {
     final l = widget.language?.trim().toLowerCase();
     if (l == null || l.isEmpty) return null;
@@ -54,8 +62,7 @@ class _CodeBlockState extends State<CodeBlock> {
     return builtinAllLanguages.containsKey(name) ? name : null;
   }
 
-  TextSpan _highlight(TextStyle base, bool dark) {
-    final lang = _lang;
+  TextSpan _highlight(String? lang, TextStyle base, bool dark) {
     if (lang == null || widget.code.length > 60000) return TextSpan(text: widget.code, style: base);
     try {
       final result = _hl.highlight(code: widget.code, language: lang);
@@ -65,6 +72,19 @@ class _CodeBlockState extends State<CodeBlock> {
     } catch (_) {
       return TextSpan(text: widget.code, style: base);
     }
+  }
+
+  static String _buildLineNumbers(String code) {
+    var count = 1;
+    for (var i = 0; i < code.length; i++) {
+      if (code.codeUnitAt(i) == 0x0A) count++;
+    }
+    final buf = StringBuffer();
+    for (var i = 1; i <= count; i++) {
+      if (i > 1) buf.write('\n');
+      buf.write(i);
+    }
+    return buf.toString();
   }
 
   @override
@@ -79,16 +99,34 @@ class _CodeBlockState extends State<CodeBlock> {
       height: 1.5,
       color: scheme.onSurface,
     );
-    final lines = widget.code.split('\n');
-    final span = _highlight(base, dark);
+    final lang = _lang;
+    final codeChanged = _cachedCode != widget.code;
+    if (_cachedSpan == null ||
+        codeChanged ||
+        _cachedLang != lang ||
+        _cachedDark != dark ||
+        _cachedFontSize != base.fontSize ||
+        _cachedColor != base.color) {
+      _cachedSpan = _highlight(lang, base, dark);
+      if (codeChanged) {
+        _cachedLineNumbers = null;
+      }
+      _cachedCode = widget.code;
+      _cachedLang = lang;
+      _cachedDark = dark;
+      _cachedFontSize = base.fontSize;
+      _cachedColor = base.color;
+    }
+    final span = _cachedSpan!;
     Widget body = SelectionContainer.maybeOf(context) == null ? SelectableText.rich(span) : Text.rich(span);
     if (widget.lineNumbers) {
+      final lineNumbers = _cachedLineNumbers ??= _buildLineNumbers(widget.code);
       body = Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SelectionContainer.disabled(
             child: Text(
-              List.generate(lines.length, (i) => '${i + 1}').join('\n'),
+              lineNumbers,
               style: base.copyWith(color: scheme.onSurfaceVariant.withValues(alpha: 0.6)),
               textAlign: TextAlign.right,
             ),
@@ -100,58 +138,60 @@ class _CodeBlockState extends State<CodeBlock> {
     }
     if (!_wrap) body = SingleChildScrollView(scrollDirection: Axis.horizontal, child: body);
 
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 6),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
-            color: scheme.onSurface.withValues(alpha: 0.03),
-            child: Row(
-              children: [
-                SelectionContainer.disabled(
-                  child: Text(
-                    widget.language?.isNotEmpty == true ? widget.language! : 'text',
-                    style: Theme.of(context).textTheme.labelMedium?.copyWith(color: scheme.onSurfaceVariant),
+    return RepaintBoundary(
+      child: Container(
+        margin: const EdgeInsets.symmetric(vertical: 6),
+        decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(14, 4, 4, 4),
+              color: scheme.onSurface.withValues(alpha: 0.03),
+              child: Row(
+                children: [
+                  SelectionContainer.disabled(
+                    child: Text(
+                      widget.language?.isNotEmpty == true ? widget.language! : 'text',
+                      style: Theme.of(context).textTheme.labelMedium?.copyWith(color: scheme.onSurfaceVariant),
+                    ),
                   ),
-                ),
-                const Spacer(),
-                _HeaderButton(
-                  icon: _wrap ? Icons.wrap_text_rounded : Icons.notes_rounded,
-                  tooltip: t('自动换行', 'Wrap'),
-                  onTap: () => setState(() => _wrap = !_wrap),
-                ),
-                _HeaderButton(
-                  icon: _collapsed ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
-                  tooltip: _collapsed ? t('展开', 'Expand') : t('折叠', 'Collapse'),
-                  onTap: () => setState(() => _collapsed = !_collapsed),
-                ),
-                _HeaderButton(
-                  icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
-                  tooltip: t('复制', 'Copy'),
-                  onTap: () async {
-                    await copyText(context, widget.code);
-                    if (!mounted) return;
-                    setState(() => _copied = true);
-                    await Future<void>.delayed(const Duration(seconds: 2));
-                    if (mounted) setState(() => _copied = false);
-                  },
-                ),
-              ],
+                  const Spacer(),
+                  _HeaderButton(
+                    icon: _wrap ? Icons.wrap_text_rounded : Icons.notes_rounded,
+                    tooltip: t('自动换行', 'Wrap'),
+                    onTap: () => setState(() => _wrap = !_wrap),
+                  ),
+                  _HeaderButton(
+                    icon: _collapsed ? Icons.unfold_more_rounded : Icons.unfold_less_rounded,
+                    tooltip: _collapsed ? t('展开', 'Expand') : t('折叠', 'Collapse'),
+                    onTap: () => setState(() => _collapsed = !_collapsed),
+                  ),
+                  _HeaderButton(
+                    icon: _copied ? Icons.check_rounded : Icons.copy_rounded,
+                    tooltip: t('复制', 'Copy'),
+                    onTap: () async {
+                      await copyText(context, widget.code);
+                      if (!mounted) return;
+                      setState(() => _copied = true);
+                      await Future<void>.delayed(const Duration(seconds: 2));
+                      if (mounted) setState(() => _copied = false);
+                    },
+                  ),
+                ],
+              ),
             ),
-          ),
-          AnimatedSize(
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOutCubic,
-            alignment: Alignment.topCenter,
-            child: _collapsed
-                ? const SizedBox(width: double.infinity)
-                : Padding(padding: const EdgeInsets.fromLTRB(14, 10, 14, 12), child: body),
-          ),
-        ],
+            AnimatedSize(
+              duration: const Duration(milliseconds: 260),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: _collapsed
+                  ? const SizedBox(width: double.infinity)
+                  : Padding(padding: const EdgeInsets.fromLTRB(14, 10, 14, 12), child: body),
+            ),
+          ],
+        ),
       ),
     );
   }

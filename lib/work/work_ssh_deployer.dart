@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'package:dartssh2/dartssh2.dart';
 
 import '../core/i18n.dart';
+import '../core/net.dart';
 import '../core/util.dart';
+import 'work_crypto.dart';
 import 'work_install_script.dart';
 import 'work_models.dart';
 
@@ -36,16 +38,14 @@ class WorkSshDeployConfig {
     this.privateKeyPem = '',
     this.passphrase = '',
     this.agent = WorkDeployAgent.codex,
-    int? listenPort,
+    this._listenPort,
     this.domain = '',
     this.mirrorPrefix = '',
     this.withDocker = false,
     this.withDevTools = false,
     this.channel = 'stable',
     this.nodeName = '',
-  }) : listenPort = (listenPort != null && listenPort > 0)
-           ? listenPort
-           : (agent == WorkDeployAgent.claude ? 8445 : 8443);
+  });
 
   final String host;
   final int sshPort;
@@ -55,13 +55,15 @@ class WorkSshDeployConfig {
   final String privateKeyPem;
   final String passphrase;
   final WorkDeployAgent agent;
-  final int listenPort;
+  final int? _listenPort;
   final String domain;
   final String mirrorPrefix;
   final bool withDocker;
   final bool withDevTools;
   final String channel;
   final String nodeName;
+
+  int get listenPort => (_listenPort != null && _listenPort > 0) ? _listenPort : agent.defaultPort;
 
   int get effectiveListenPort => listenPort > 0 ? listenPort : agent.defaultPort;
 }
@@ -247,6 +249,7 @@ class WorkSshDeployer {
   Stream<WorkSshDeployProgress> deploy(
     WorkSshDeployConfig config, {
     Future<void> Function(String pairUri, String? nodeName)? onPairUriReady,
+    bool Function(String nodeId)? hasExistingSecret,
   }) async* {
     _cancelled = false;
     final logLines = <String>[];
@@ -409,20 +412,77 @@ class WorkSshDeployer {
         return;
       }
 
+      if (extractedPairUri != null) {
+        final parsed = _tryParsePairPayload(extractedPairUri!);
+        if (parsed != null && parsed.accessSecret.trim().isEmpty) {
+          final existingNodeId = parsed.nodeId.trim();
+          final keepExisting = existingNodeId.isNotEmpty && (hasExistingSecret?.call(existingNodeId) ?? false);
+          if (!keepExisting) {
+            stage = WorkSshDeployStage.extractingPairing;
+            progress = 0.91;
+            statusText = 'Rotating access secret for ${config.agent.displayName}...';
+            yield snapshot();
+
+            final rotateCmd = buildPairCommand(agent: config.agent, rotate: true);
+            final rotateOutput = await _executeAndCollect(adapter, config, rotateCmd);
+            for (final line in const LineSplitter().convert(rotateOutput)) {
+              appendLine(line);
+            }
+
+            if (_cancelled) {
+              stage = WorkSshDeployStage.cancelled;
+              statusText = 'Deployment cancelled';
+              yield snapshot();
+              return;
+            }
+
+            final rotated = _tryParsePairPayload(extractedPairUri!);
+            if (rotated != null && rotated.accessSecret.trim().isNotEmpty) {
+              // mewhubd caches access_secret_hash in memory; restart it to apply the rotated secret.
+              final reloadCmd =
+                  '(command -v systemctl >/dev/null 2>&1 && '
+                  'systemctl restart ${config.agent.systemdUnit} >/dev/null 2>&1 && '
+                  'for i in 1 2 3 4 5 6 7 8 9 10; do '
+                  'curl -fsSk https://127.0.0.1:${config.effectiveListenPort}/healthz >/dev/null 2>&1 && break; '
+                  'curl -fsS http://127.0.0.1:${config.effectiveListenPort}/healthz >/dev/null 2>&1 && break; '
+                  'sleep 0.5; done) || true';
+              await _executeAndCollect(adapter, config, reloadCmd);
+            }
+          }
+        }
+      }
+
+      if (_cancelled) {
+        stage = WorkSshDeployStage.cancelled;
+        statusText = 'Deployment cancelled';
+        yield snapshot();
+        return;
+      }
+
       final pairUri = extractedPairUri;
+      String? pairError;
       if (pairUri != null && onPairUriReady != null) {
         stage = WorkSshDeployStage.autoPairing;
         progress = 0.94;
         statusText = 'Auto-pairing node with MewHub...';
         yield snapshot();
         final resolvedName = config.nodeName.trim().isEmpty ? null : config.nodeName.trim();
-        await onPairUriReady(pairUri, resolvedName);
+        try {
+          await onPairUriReady(pairUri, resolvedName);
+        } catch (e) {
+          pairError = e.toString().trim();
+        }
       }
 
       stage = WorkSshDeployStage.completed;
       progress = 1.0;
-      statusText = pairUri != null ? 'Deployment and pairing completed' : 'Deployment completed';
-      yield snapshot();
+      if (pairError != null) {
+        statusText = 'Deployment completed (auto-pairing failed)';
+        yield snapshot(error: pairError);
+      } else {
+        statusText = pairUri != null ? 'Deployment and pairing completed' : 'Deployment completed';
+        yield snapshot();
+      }
     } catch (e) {
       if (_cancelled) {
         stage = WorkSshDeployStage.cancelled;
@@ -467,30 +527,91 @@ class WorkSshDeployer {
   Future<String> restartService(WorkSshDeployConfig config, {WorkDeployAgent? agent}) =>
       runQuickCommand(config, buildRestartCommand(agent: agent ?? config.agent));
 
-  /// Builds a pairing URI lookup command isolated to [agent] so deploying
-  /// Claude Code (`:8445`) never reads Codex CLI (`:8443`)'s pairing card.
-  static String buildPairCommand({WorkDeployAgent agent = WorkDeployAgent.codex}) {
-    final flag = agent.wire;
-    final home = agent.defaultHomeRoot;
-    if (agent == WorkDeployAgent.claude) {
-      return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag pair) || '
-          '(command -v mewhubctl-claude >/dev/null 2>&1 && mewhubctl-claude pair) || '
-          '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag pair) || '
-          '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag pair)';
+  /// Performs a loopback `POST /api/v1/auth/connect` over SSH against
+  /// `127.0.0.1:<port>` so device pairing can succeed even when the external
+  /// daemon port is blocked by a host or cloud firewall.
+  ///
+  /// Tries HTTPS (`-k` for self-signed loopback certificates) first when
+  /// [useTls] is `true`, falling back to plain HTTP if loopback TLS fails.
+  Future<Map<String, dynamic>> loopbackConnect(
+    WorkSshDeployConfig config, {
+    required String accessSecret,
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    required String ed25519Pub,
+    required String x25519Pub,
+    int? listenPort,
+    bool useTls = true,
+  }) async {
+    final port = (listenPort != null && listenPort > 0) ? listenPort : config.effectiveListenPort;
+    final payload = jsonEncode({
+      'access_secret': accessSecret.trim(),
+      'device_id': deviceId,
+      'name': deviceName,
+      'platform': platform,
+      'ed25519_pub': ed25519Pub,
+      'x25519_pub': x25519Pub,
+    });
+    final cmd = buildLoopbackConnectCommand(port: port, requestJson: payload, useTls: useTls);
+    final raw = await runQuickCommand(config, cmd);
+    final markerIdx = raw.lastIndexOf(_loopbackHttpMarker);
+    if (markerIdx < 0) {
+      throw ApiException('Loopback connect returned unexpected output on 127.0.0.1:$port', body: raw.trim());
     }
-    return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag pair) || '
-        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag pair) || '
-        '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl pair) || '
-        '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag pair)';
+    final body = raw.substring(0, markerIdx).trim();
+    final codeRaw = raw.substring(markerIdx + _loopbackHttpMarker.length).trim().split(RegExp(r'\s+')).first;
+    final statusCode = int.tryParse(codeRaw) ?? 0;
+    if (statusCode == 0) {
+      throw ApiException('Loopback connect failed: daemon unreachable on 127.0.0.1:$port', body: body);
+    }
+    if (statusCode < 200 || statusCode >= 300) {
+      throw ApiException(extractErrorMessage(body, 'HTTP $statusCode'), status: statusCode, body: body);
+    }
+    return asMap(jsonDecode(body));
   }
+
+  static const _loopbackHttpMarker = '__MEWHUB_HTTP__:';
+
+  /// Builds a shell command executing a loopback `POST /api/v1/auth/connect`
+  /// with the JSON payload passed via stdin heredoc (avoiding argv secret exposure).
+  static String buildLoopbackConnectCommand({required int port, required String requestJson, bool useTls = true}) {
+    final first = useTls ? 'https' : 'http';
+    final second = useTls ? 'http' : 'https';
+    final firstFlags = first == 'https' ? '-sSk' : '-sS';
+    final secondFlags = second == 'https' ? '-sSk' : '-sS';
+    final safeJson = requestJson.replaceAll('\r', '').replaceAll('\n', '');
+    const delimiter = 'MEWHUB_CONNECT_EOF';
+    return "payload=\$(cat <<'$delimiter'\n$safeJson\n$delimiter\n)\n"
+        'out=\$(curl $firstFlags --connect-timeout 5 --max-time 15 '
+        "-X POST -H 'Content-Type: application/json' "
+        '--data-binary "\$payload" '
+        "-w '\\n$_loopbackHttpMarker%{http_code}' "
+        "'$first://127.0.0.1:$port/api/v1/auth/connect' 2>/dev/null || true)\n"
+        "code=\$(printf '%s' \"\$out\" | sed -n 's/^$_loopbackHttpMarker//p' | tail -n 1)\n"
+        "if [ -z \"\$code\" ] || [ \"\$code\" = '000' ]; then "
+        'out=\$(curl $secondFlags --connect-timeout 5 --max-time 15 '
+        "-X POST -H 'Content-Type: application/json' "
+        '--data-binary "\$payload" '
+        "-w '\\n$_loopbackHttpMarker%{http_code}' "
+        "'$second://127.0.0.1:$port/api/v1/auth/connect' 2>/dev/null || true); "
+        'fi\n'
+        "printf '%s\\n' \"\$out\"";
+  }
+
+  /// Builds a pairing URI lookup command isolated to [agent] so deploying
+  /// Claude Code (`:8445`) or OpenCode (`:8447`) never reads Codex CLI (`:8443`)'s pairing card.
+  static String buildPairCommand({WorkDeployAgent agent = WorkDeployAgent.codex, bool rotate = false}) =>
+      _buildCtlCommand(rotate ? 'pair --rotate' : 'pair', agent: agent);
 
   /// Builds an agent-scoped `mewhubctl <subcommand>` command with home-root fallback.
   static String _buildCtlCommand(String subcommand, {WorkDeployAgent agent = WorkDeployAgent.codex}) {
     final flag = agent.wire;
     final home = agent.defaultHomeRoot;
-    if (agent == WorkDeployAgent.claude) {
+    if (agent != WorkDeployAgent.codex) {
+      final alias = 'mewhubctl-$flag';
       return '([ -x $home/current/bin/mewhubctl ] && $home/current/bin/mewhubctl --home $home --agent $flag $subcommand) || '
-          '(command -v mewhubctl-claude >/dev/null 2>&1 && mewhubctl-claude $subcommand) || '
+          '(command -v $alias >/dev/null 2>&1 && $alias $subcommand) || '
           '(command -v mewhubctl >/dev/null 2>&1 && mewhubctl --agent $flag $subcommand) || '
           '([ -x "\$HOME/.local/bin/mewhubctl" ] && "\$HOME/.local/bin/mewhubctl" --agent $flag $subcommand)';
     }
@@ -680,7 +801,9 @@ class WorkSshDeployer {
     } else if ((combined.contains('npm') ||
             combined.contains('registry.npmjs') ||
             combined.contains('@openai/codex') ||
-            combined.contains('@anthropic-ai/claude-code')) &&
+            combined.contains('@anthropic-ai/claude-code') ||
+            combined.contains('@opencode/cli') ||
+            combined.contains('opencode-ai')) &&
         (combined.contains('etimedout') ||
             combined.contains('timed out') ||
             combined.contains('timeout') ||
@@ -725,6 +848,14 @@ class WorkSshDeployer {
         : (exitCode != null ? 'Installer exited with code $exitCode' : 'Deployment failed');
     if (hint == null) return base;
     return '$base\n$hint';
+  }
+
+  static WorkPairPayload? _tryParsePairPayload(String pairUri) {
+    try {
+      return parsePairUri(pairUri);
+    } on FormatException {
+      return null;
+    }
   }
 
   static String _shellQuote(String value) {

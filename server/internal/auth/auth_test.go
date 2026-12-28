@@ -233,6 +233,28 @@ func TestPairURIRoundTrip(t *testing.T) {
 	if parsedClaude.AgentKind != "claude" || parsedClaude.EngineID != "claude-code" || parsedClaude.Port != 8445 {
 		t.Fatalf("claude pair payload mismatch: %+v", parsedClaude)
 	}
+
+	ocURI, err := BuildPairURI(PairPayload{
+		NodeID:       "ed25519:opencode",
+		NodeName:     "tokyo-opencode",
+		Address:      "203.0.113.11",
+		Port:         8447,
+		UseTLS:       true,
+		E2EEPub:      "x25519pub",
+		AccessSecret: "mew_live_opencode",
+		AgentKind:    "opencode",
+		EngineID:     "opencode",
+	})
+	if err != nil {
+		t.Fatalf("BuildPairURI(opencode): %v", err)
+	}
+	parsedOC, err := ParsePairURI(ocURI)
+	if err != nil {
+		t.Fatalf("ParsePairURI(opencode): %v", err)
+	}
+	if parsedOC.AgentKind != "opencode" || parsedOC.EngineID != "opencode" || parsedOC.Port != 8447 {
+		t.Fatalf("opencode pair payload mismatch: %+v", parsedOC)
+	}
 }
 
 func TestDPoPPercentEncodedPath(t *testing.T) {

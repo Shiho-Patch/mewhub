@@ -272,6 +272,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             codexVersion: fallbackCaps.codexVersion.isNotEmpty ? fallbackCaps.codexVersion : node.codexVersion,
             agentKind: fallbackCaps.agentKind.isNotEmpty ? fallbackCaps.agentKind : node.agentKind,
             claudeVersion: fallbackCaps.claudeVersion.isNotEmpty ? fallbackCaps.claudeVersion : node.claudeVersion,
+            opencodeVersion: fallbackCaps.opencodeVersion.isNotEmpty
+                ? fallbackCaps.opencodeVersion
+                : node.opencodeVersion,
             agentCliVersion: fallbackCaps.effectiveAgentCliVersion.isNotEmpty
                 ? fallbackCaps.effectiveAgentCliVersion
                 : node.agentCliVersion,
@@ -295,6 +298,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   }
 
   Future<void> _reauthenticateNode(WorkAppState work, WorkNode node) async {
+    final pairCmd = node.deployAgent == WorkDeployAgent.codex
+        ? 'mewhubctl pair'
+        : 'mewhubctl --agent ${node.deployAgent.wire} pair';
     final secret = await promptText(
       context,
       t('重新验证访问密钥', 'Re-verify access secret'),
@@ -319,8 +325,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
           context,
           t('服务器证书已变化', 'Server certificate changed'),
           message: t(
-            '检测到新证书短指纹：${result.shortFingerprint}\n\n请务必在服务器终端运行 mewhubctl pair 核对一致后再信任。',
-            'Observed new certificate fingerprint: ${result.shortFingerprint}\n\nVerify with "mewhubctl pair" on the server before trusting.',
+            '检测到新证书短指纹：${result.shortFingerprint}\n\n请务必在服务器终端运行 $pairCmd 核对一致后再信任。',
+            'Observed new certificate fingerprint: ${result.shortFingerprint}\n\nVerify with "$pairCmd" on the server before trusting.',
           ),
           ok: t('信任新证书并绑定', 'Trust & re-bind'),
         );
@@ -1026,12 +1032,12 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     }
   }
 
-  void _openDeployCenter(BuildContext context, WorkNode node) {
+  void _openDeployCenter(BuildContext context, WorkNode node, {WorkDeployAgent? targetAgent}) {
     FocusManager.instance.primaryFocus?.unfocus();
-    final otherAgent = node.deployAgent == WorkDeployAgent.codex ? WorkDeployAgent.claude : WorkDeployAgent.codex;
+    final initialAgent = targetAgent ?? WorkDeployAgent.values.firstWhere((a) => a != node.deployAgent);
     Navigator.of(context).pushNamed(
       '/work/deploy',
-      arguments: WorkServerDeployArgs(initialAgent: otherAgent, prefillHost: node.address),
+      arguments: WorkServerDeployArgs(initialAgent: initialAgent, prefillHost: node.address),
     );
   }
 
@@ -1081,18 +1087,29 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
         ? packStatus.availableVersion
         : (node.availablePackVersion ?? '');
     final deployAgent = node.deployAgent;
-    final rawCliVer = deployAgent == WorkDeployAgent.claude
-        ? ((packStatus != null && packStatus.effectiveAgentCliVersion.isNotEmpty)
-              ? packStatus.effectiveAgentCliVersion
-              : node.activeAgentCliVersion)
-        : ((packStatus != null && packStatus.codexVersion.isNotEmpty)
-              ? packStatus.codexVersion
-              : (node.codexVersion.isNotEmpty ? node.codexVersion : node.activeAgentCliVersion));
+    final rawCliVer = switch (deployAgent) {
+      WorkDeployAgent.claude =>
+        (packStatus != null && packStatus.claudeVersion.isNotEmpty)
+            ? packStatus.claudeVersion
+            : (packStatus != null && packStatus.agentCliVersion.isNotEmpty
+                  ? packStatus.agentCliVersion
+                  : node.activeAgentCliVersion),
+      WorkDeployAgent.opencode =>
+        (packStatus != null && packStatus.opencodeVersion.isNotEmpty)
+            ? packStatus.opencodeVersion
+            : (packStatus != null && packStatus.agentCliVersion.isNotEmpty
+                  ? packStatus.agentCliVersion
+                  : node.activeAgentCliVersion),
+      WorkDeployAgent.codex =>
+        (packStatus != null && packStatus.codexVersion.isNotEmpty)
+            ? packStatus.codexVersion
+            : (node.codexVersion.isNotEmpty ? node.codexVersion : node.activeAgentCliVersion),
+    };
     final currentPackVer = _formatCleanVersion(rawServerVer);
     final cloudPackVer = _formatCleanVersion(rawCloudVer);
     final currentCliVer = _formatCleanVersion(rawCliVer);
     final agentColor = workDeployAgentColor(context, deployAgent);
-    final agentIcon = deployAgent == WorkDeployAgent.claude ? Icons.auto_awesome_rounded : Icons.terminal_rounded;
+    final agentIcon = workDeployAgentIcon(deployAgent);
     final rawAvailBadge = (packStatus != null && packStatus.hasUpdate)
         ? _formatCleanVersion(packStatus.availableVersion)
         : (node.hasPackUpdate ? _formatCleanVersion(node.availablePackVersion ?? '') : '');
@@ -1260,10 +1277,15 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 leading: IconBadge(Icons.terminal_rounded, color: scheme.primary),
                 title: Text(t('SSH 远程维护', 'SSH Remote Maintenance')),
                 subtitle: Text(
-                  t(
-                    '一键查看状态、诊断、日志与重启 ${deployAgent.displayName}',
-                    'One-tap status, doctor, logs & restart (${deployAgent.displayName})',
-                  ),
+                  deployAgent == WorkDeployAgent.codex
+                      ? t(
+                          '一键查看状态、诊断、日志与重启 ${deployAgent.displayName}（mewhubctl）',
+                          'One-tap status, doctor, logs & restart (${deployAgent.displayName} · mewhubctl)',
+                        )
+                      : t(
+                          '一键查看状态、诊断、日志与重启 ${deployAgent.displayName}（mewhubctl-${deployAgent.wire} / --agent ${deployAgent.wire}）',
+                          'One-tap status, doctor, logs & restart (${deployAgent.displayName} · mewhubctl-${deployAgent.wire})',
+                        ),
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => unawaited(showWorkSshMaintenanceSheet(context, node, agent: deployAgent)),
@@ -2509,12 +2531,34 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                 title: Text(t('打开服务器部署中心', 'Open server deployment center')),
                 subtitle: Text(
                   t(
-                    'SSH 一键部署、生成手动安装脚本或并排部署另一个 Agent',
-                    'SSH auto-deploy, manual script, or install the other agent side-by-side',
+                    'SSH 一键部署、生成手动安装脚本或并排部署其他 Agent',
+                    'SSH auto-deploy, manual script, or install another agent side-by-side',
                   ),
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),
                 onTap: () => _openDeployCenter(context, node),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final other in WorkDeployAgent.values.where((a) => a != node.deployAgent))
+                      FilledButton.tonalIcon(
+                        key: ValueKey('node-detail-deploy-${other.wire}-btn'),
+                        style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
+                        onPressed: () => _openDeployCenter(context, node, targetAgent: other),
+                        icon: Icon(workDeployAgentIcon(other), size: 15, color: workDeployAgentColor(context, other)),
+                        label: Text(
+                          t(
+                            '并排部署 ${other.displayName} (:${other.defaultPort})',
+                            'Deploy ${other.displayName} (:${other.defaultPort})',
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
             ],
           ),

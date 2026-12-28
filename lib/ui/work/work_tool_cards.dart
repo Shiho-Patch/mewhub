@@ -119,9 +119,27 @@ String workShellSummary(WorkToolCall call) {
   final args = call.argsPreview.replaceAll(RegExp(r'\s+'), ' ').trim();
   final kindLower = call.kind.trim().toLowerCase();
   if (kindLower == 'shell') {
-    final prefix = call.isRunning ? t('正在运行命令', 'Running command') : t('运行命令', 'Command');
     final detail = args.isNotEmpty ? args : rawTitle;
-    return detail.isNotEmpty ? '$prefix · $detail' : prefix;
+    if (detail.isNotEmpty) {
+      return call.isRunning ? t('运行中 · $detail', 'Running · $detail') : detail;
+    }
+    return call.isRunning ? t('运行中', 'Running') : t('终端命令', 'Command');
+  }
+  final label = rawTitle.isNotEmpty ? rawTitle : _defaultToolLabel(kindLower);
+  if (args.isNotEmpty && !label.contains(args)) {
+    return '$label · $args';
+  }
+  return label;
+}
+
+/// Concise command preview text for a [WorkToolCall] header without redundant status prefix.
+String _workShellCommandText(WorkToolCall call) {
+  final rawTitle = call.title.trim();
+  final args = call.argsPreview.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final kindLower = call.kind.trim().toLowerCase();
+  if (kindLower == 'shell') {
+    final detail = args.isNotEmpty ? args : rawTitle;
+    return detail.isNotEmpty ? detail : t('终端命令', 'Command');
   }
   final label = rawTitle.isNotEmpty ? rawTitle : _defaultToolLabel(kindLower);
   if (args.isNotEmpty && !label.contains(args)) {
@@ -138,15 +156,15 @@ String workExplorationSummary(WorkExplorationGroup group) {
   final parts = <String>[];
   if (reads > 0) parts.add(t('读 $reads 文件', '$reads reads'));
   if (searches > 0) parts.add(t('搜 $searches 次', '$searches searches'));
-  if (others > 0) parts.add(t('$others 项只读', '$others ops'));
-  final detail = parts.isEmpty ? t('${group.calls.length} 项探查', '${group.calls.length} ops') : parts.join(' · ');
-  return group.isRunning ? t('正在探查 · $detail', 'Exploring · $detail') : t('已探查 · $detail', 'Explored · $detail');
+  if (others > 0) parts.add(t('$others 项', '$others ops'));
+  final detail = parts.isEmpty ? t('${group.calls.length} 项', '${group.calls.length} ops') : parts.join(' · ');
+  return group.isRunning ? t('探查中 · $detail', 'Exploring · $detail') : t('探查 · $detail', 'Explored · $detail');
 }
 
 /// Concise single-line summary for a [ReasoningEntry] header or sticky collapse bar.
 String workReasoningSummary(ReasoningEntry entry) {
   final thinking = !entry.completed;
-  final label = thinking ? t('思考中…', 'Thinking…') : t('已深度思考', 'Thought');
+  final label = thinking ? t('思考中', 'Thinking') : t('思考', 'Thought');
   final durationMs = entry.durationMs;
   if (!thinking && durationMs != null && durationMs > 0) {
     return '$label · ${_formatDuration(durationMs)}';
@@ -157,13 +175,13 @@ String workReasoningSummary(ReasoningEntry entry) {
 /// Concise single-line summary for a deduplicated sub-agent group.
 String workAgentGroupSummary(List<WorkAgentInfo> agents) {
   final deduped = dedupeWorkAgents(agents);
-  if (deduped.isEmpty) return t('多智能体协作', 'Multi-agent');
+  if (deduped.isEmpty) return t('多智能体', 'Agents');
   if (deduped.length == 1) {
     final a = deduped.first;
     final name = a.name.trim().isNotEmpty ? a.name.trim() : a.role;
     final s = a.status.trim().toLowerCase();
     final suffix = switch (s) {
-      'completed' || 'done' => t('已完成', 'completed'),
+      'completed' || 'done' => t('已完成', 'done'),
       'failed' || 'error' => t('已失败', 'failed'),
       'cancelled' || 'canceled' => t('已取消', 'cancelled'),
       _ when a.isActive => t('运行中', 'running'),
@@ -174,18 +192,18 @@ String workAgentGroupSummary(List<WorkAgentInfo> agents) {
   final running = deduped.where((a) => a.isActive).length;
   final ended = deduped.length - running;
   if (running > 0 && ended > 0) {
-    return t('多智能体协作 · $running 运行中 · $ended 已完成', 'Agents · $running running · $ended done');
+    return t('多智能体 · $running 运行中 · $ended 完成', 'Agents · $running running · $ended done');
   }
   if (running > 0) {
-    return t('多智能体协作 · $running 运行中', 'Agents · $running running');
+    return t('多智能体 · $running 运行中', 'Agents · $running running');
   }
   final hasAbnormal = deduped.any((a) {
     final s = a.status.trim().toLowerCase();
     return s == 'failed' || s == 'error' || s == 'cancelled' || s == 'canceled';
   });
   return hasAbnormal
-      ? t('多智能体协作 · ${deduped.length} 个子智能体已结束', 'Agents · ${deduped.length} finished')
-      : t('多智能体协作 · ${deduped.length} 个子智能体已完成', 'Agents · ${deduped.length} completed');
+      ? t('多智能体 · ${deduped.length} 已结束', 'Agents · ${deduped.length} finished')
+      : t('多智能体 · ${deduped.length} 已完成', 'Agents · ${deduped.length} done');
 }
 
 bool _isVisibleActivityEntry(WorkTimelineEntry entry) => switch (entry) {
@@ -214,7 +232,7 @@ bool workActivityEntryIsError(WorkTimelineEntry entry) => switch (entry) {
 /// tool, MCP, shell command, exploration, and reasoning entries.
 String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
   final visible = entries.where(_isVisibleActivityEntry).toList();
-  if (visible.isEmpty) return t('远端执行', 'Execution');
+  if (visible.isEmpty) return t('执行', 'Activity');
 
   var toolCount = 0;
   var commandCount = 0;
@@ -235,7 +253,7 @@ String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
             final cmd = call.argsPreview.replaceAll(RegExp(r'\s+'), ' ').trim();
             activeLabel = cmd.isNotEmpty
                 ? cmd
-                : (call.title.trim().isNotEmpty ? call.title.trim() : t('运行命令', 'Command'));
+                : (call.title.trim().isNotEmpty ? call.title.trim() : t('终端命令', 'Command'));
           }
         } else {
           toolCount++;
@@ -245,10 +263,10 @@ String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
         }
       case ExplorationGroupEntry():
         exploreCount++;
-        if (running) activeLabel = t('探查仓库', 'Exploring');
+        if (running) activeLabel = t('探查', 'Exploring');
       case ReasoningEntry():
         reasoningCount++;
-        if (running) activeLabel = t('深度思考', 'Thinking');
+        if (running) activeLabel = t('思考', 'Thinking');
       default:
         break;
     }
@@ -257,16 +275,16 @@ String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
   final total = visible.length;
   if (doneCount < total) {
     if (activeLabel.isNotEmpty) {
-      return t('正在调用 · $activeLabel ($doneCount/$total)', 'Running · $activeLabel ($doneCount/$total)');
+      return t('运行中 · $activeLabel ($doneCount/$total)', 'Running · $activeLabel ($doneCount/$total)');
     }
-    return t('正在执行 · $total 项步骤', 'Running · $total steps');
+    return t('运行中 · $doneCount/$total', 'Running · $doneCount/$total');
   }
 
   if (toolCount > 0 && commandCount == 0 && exploreCount == 0 && reasoningCount == 0) {
-    return t('工具调用 · $toolCount 项', 'Tool calls · $toolCount');
+    return t('工具 · $toolCount 项', 'Tools · $toolCount');
   }
   if (commandCount > 0 && toolCount == 0 && exploreCount == 0 && reasoningCount == 0) {
-    return t('命令执行 · $commandCount 项', 'Commands · $commandCount');
+    return t('命令 · $commandCount 项', 'Commands · $commandCount');
   }
 
   final parts = <String>[
@@ -275,7 +293,7 @@ String workActivityGroupSummary(List<WorkTimelineEntry> entries) {
     if (exploreCount > 0) t('$exploreCount 探查', '$exploreCount explore'),
     if (reasoningCount > 0) t('$reasoningCount 思考', '$reasoningCount thought${reasoningCount == 1 ? '' : 's'}'),
   ];
-  return t('远端执行 · ${parts.join(' · ')}', 'Execution · ${parts.join(' · ')}');
+  return t('执行 · ${parts.join(' · ')}', 'Activity · ${parts.join(' · ')}');
 }
 
 /// Icon matching a [WorkToolCall.kind].
@@ -566,17 +584,23 @@ class _WorkReasoningTileState extends State<WorkReasoningTile> {
               child: Row(
                 children: [
                   if (thinking)
-                    SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    RepaintBoundary(
+                      child: SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                      ),
                     )
                   else
                     Icon(Icons.psychology_alt_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.85)),
                   const SizedBox(width: 8),
+                  if (thinking) ...[
+                    _MiniStatusChip(label: t('思考中', 'Thinking'), color: scheme.primary),
+                    const SizedBox(width: 6),
+                  ],
                   Expanded(
                     child: Text(
-                      workReasoningSummary(entry),
+                      thinking ? t('正在分析上下文…', 'Analyzing context…') : workReasoningSummary(entry),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelMedium?.copyWith(
@@ -965,17 +989,25 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
               child: Row(
                 children: [
                   if (g.isRunning)
-                    SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    RepaintBoundary(
+                      child: SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                      ),
                     )
                   else
                     Icon(Icons.travel_explore_rounded, size: 15, color: scheme.primary.withValues(alpha: 0.88)),
                   const SizedBox(width: 8),
+                  if (g.isRunning) ...[
+                    _MiniStatusChip(label: t('探查中', 'Exploring'), color: scheme.primary),
+                    const SizedBox(width: 6),
+                  ],
                   Expanded(
                     child: Text(
-                      workExplorationSummary(g),
+                      g.isRunning
+                          ? workExplorationSummary(g).replaceFirst(RegExp(r'^(探查中|Exploring)\s*·\s*'), '')
+                          : workExplorationSummary(g),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelMedium?.copyWith(
@@ -1288,23 +1320,29 @@ class _WorkShellCardState extends State<WorkShellCard> {
               child: Row(
                 children: [
                   if (c.isRunning)
-                    SizedBox(
-                      width: 13,
-                      height: 13,
-                      child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                    RepaintBoundary(
+                      child: SizedBox(
+                        width: 13,
+                        height: 13,
+                        child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                      ),
                     )
                   else
                     Icon(workToolKindIcon(c.kind), size: 15, color: accent),
                   const SizedBox(width: 8),
+                  if (c.isRunning) ...[
+                    _MiniStatusChip(label: t('运行中', 'Running'), color: scheme.primary),
+                    const SizedBox(width: 6),
+                  ],
                   Expanded(
                     child: Text(
-                      workShellSummary(c),
+                      _workShellCommandText(c),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelMedium?.copyWith(
-                        fontSize: widget.embedded ? 12.0 : 12.2,
-                        fontWeight: FontWeight.w600,
-                        color: c.isError ? scheme.error : scheme.onSurface.withValues(alpha: 0.88),
+                        fontSize: widget.embedded ? 11.8 : 12.0,
+                        fontWeight: c.kind.trim().toLowerCase() == 'shell' ? FontWeight.w500 : FontWeight.w600,
+                        color: c.isError ? scheme.error : scheme.onSurface.withValues(alpha: 0.90),
                         fontFamily: c.kind.trim().toLowerCase() == 'shell' ? 'monospace' : null,
                         fontFamilyFallback: c.kind.trim().toLowerCase() == 'shell' ? const ['Menlo', 'Courier'] : null,
                       ),
@@ -1539,10 +1577,12 @@ class _WorkAgentGroupCardState extends State<WorkAgentGroupCard> {
                   child: Row(
                     children: [
                       if (anyRunning)
-                        SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                        RepaintBoundary(
+                          child: SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                          ),
                         )
                       else
                         Icon(Icons.hub_outlined, size: 15, color: scheme.onSurfaceVariant),
@@ -1646,10 +1686,12 @@ class _AgentGroupRow extends StatelessWidget {
                       ),
                       const SizedBox(width: 6),
                       if (agent.isActive)
-                        SizedBox(
-                          width: 9.5,
-                          height: 9.5,
-                          child: CircularProgressIndicator(strokeWidth: 1.5, color: statusColor),
+                        RepaintBoundary(
+                          child: SizedBox(
+                            width: 9.5,
+                            height: 9.5,
+                            child: CircularProgressIndicator(strokeWidth: 1.5, color: statusColor),
+                          ),
                         )
                       else
                         Container(
@@ -1866,17 +1908,25 @@ class _WorkActivityGroupCardState extends State<WorkActivityGroupCard> {
                   child: Row(
                     children: [
                       if (anyRunning)
-                        SizedBox(
-                          width: 13,
-                          height: 13,
-                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                        RepaintBoundary(
+                          child: SizedBox(
+                            width: 13,
+                            height: 13,
+                            child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                          ),
                         )
                       else
                         Icon(Icons.handyman_outlined, size: 15, color: accent),
                       const SizedBox(width: 8),
+                      if (anyRunning) ...[
+                        _MiniStatusChip(label: t('运行中', 'Running'), color: scheme.primary),
+                        const SizedBox(width: 6),
+                      ],
                       Expanded(
                         child: Text(
-                          workActivityGroupSummary(visible),
+                          anyRunning
+                              ? workActivityGroupSummary(visible).replaceFirst(RegExp(r'^(运行中|Running)\s*·\s*'), '')
+                              : workActivityGroupSummary(visible),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: theme.textTheme.labelMedium?.copyWith(
@@ -2554,10 +2604,12 @@ class WorkAgentActivityCard extends StatelessWidget {
             child: Row(
               children: [
                 if (agent.isActive)
-                  SizedBox(
-                    width: 13,
-                    height: 13,
-                    child: CircularProgressIndicator(strokeWidth: 1.8, color: statusColor),
+                  RepaintBoundary(
+                    child: SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 1.8, color: statusColor),
+                    ),
                   )
                 else
                   Icon(roleIcon, size: 15, color: roleColor),
@@ -2632,12 +2684,40 @@ class _AsyncDownloadIconButtonState extends State<_AsyncDownloadIconButton> {
       iconSize: widget.iconSize,
       onPressed: _busy ? null : () => unawaited(_run()),
       icon: _busy
-          ? SizedBox(
-              width: widget.iconSize - 2,
-              height: widget.iconSize - 2,
-              child: CircularProgressIndicator(strokeWidth: 1.7, color: scheme.primary),
+          ? RepaintBoundary(
+              child: SizedBox(
+                width: widget.iconSize - 2,
+                height: widget.iconSize - 2,
+                child: CircularProgressIndicator(strokeWidth: 1.7, color: scheme.primary),
+              ),
             )
           : Icon(Icons.download_rounded, color: scheme.primary),
+    );
+  }
+}
+
+class _MiniStatusChip extends StatelessWidget {
+  const _MiniStatusChip({required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: dark ? 0.20 : 0.11),
+        borderRadius: MewRadius.rPill,
+      ),
+      child: Text(
+        label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: Theme.of(context).textTheme.labelSmall
+            ?.copyWith(color: color, fontSize: 10.2, fontWeight: FontWeight.w700, height: 1.2),
+      ),
     );
   }
 }

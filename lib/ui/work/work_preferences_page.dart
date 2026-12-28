@@ -149,7 +149,10 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
           // Section 1: Entry, Policy, Unified Effort & Coding Engine
           SettingsGroup(
             index: 0,
-            title: t('Codex CLI / Claude Code 默认策略与档位', 'Codex CLI / Claude Code policy & defaults'),
+            title: t(
+              'Codex CLI / Claude Code / OpenCode 默认策略与档位',
+              'Codex CLI / Claude Code / OpenCode policy & defaults',
+            ),
             children: [
               ListTile(
                 leading: IconBadge(
@@ -495,8 +498,8 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                 title: Text(t('服务器部署中心', 'Server Deploy Center')),
                 subtitle: Text(
                   t(
-                    'SSH 自动部署或手动脚本 · Codex CLI (:8443) / Claude Code (:8445)',
-                    'SSH auto-deploy or manual script · Codex CLI (:8443) / Claude Code (:8445)',
+                    'SSH 自动部署或手动脚本 · Codex CLI (:8443) / Claude Code (:8445) / OpenCode (:8447)',
+                    'SSH auto-deploy or manual script · Codex CLI (:8443) / Claude Code (:8445) / OpenCode (:8447)',
                   ),
                 ),
                 trailing: const Icon(Icons.chevron_right_rounded),

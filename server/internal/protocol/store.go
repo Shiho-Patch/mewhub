@@ -26,9 +26,10 @@ const (
 )
 
 var (
-	ErrSessionNotFound  = errors.New("session not found")
-	ErrApprovalNotFound = errors.New("approval not found")
-	ErrInvalidBlobRef   = errors.New("invalid blob reference")
+	ErrSessionNotFound   = errors.New("session not found")
+	ErrApprovalNotFound  = errors.New("approval not found")
+	ErrQueueItemNotFound = errors.New("queued message not found")
+	ErrInvalidBlobRef    = errors.New("invalid blob reference")
 )
 
 // Store wraps pure-Go modernc.org/sqlite WAL storage plus LRU blob offloading.
@@ -173,6 +174,22 @@ func migrateSchema(db *sql.DB) error {
 			created_at INTEGER NOT NULL
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_dedup_created ON client_dedup(created_at);`,
+		`CREATE TABLE IF NOT EXISTS session_queue (
+			queue_id TEXT PRIMARY KEY,
+			session_id TEXT NOT NULL,
+			client_msg_id TEXT NOT NULL DEFAULT '',
+			prompt TEXT NOT NULL,
+			images_json TEXT NOT NULL DEFAULT '[]',
+			model_ref TEXT NOT NULL DEFAULT '',
+			reasoning_effort TEXT NOT NULL DEFAULT '',
+			execution_tier TEXT NOT NULL DEFAULT '',
+			approval_policy TEXT NOT NULL DEFAULT '',
+			position INTEGER NOT NULL,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_session_queue_order ON session_queue(session_id, position ASC, created_at ASC);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_session_queue_dedup ON session_queue(session_id, client_msg_id) WHERE client_msg_id != '';`,
 	}
 	for _, s := range stmts {
 		if _, err := db.Exec(s); err != nil {
@@ -225,7 +242,7 @@ type SessionUpdate struct {
 	GitBranch       *string
 }
 
-const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, meta_json`
+const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, (SELECT COUNT(*) FROM session_queue q WHERE q.session_id = sessions.session_id), meta_json`
 
 func computeHasUnreadCompletion(sess *Session) bool {
 	return sess.LastCompletedSeq > 0 &&
@@ -246,7 +263,7 @@ func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) 
 		&sess.ActiveAgentCount, &sess.FilesChanged, &sess.Additions, &sess.Deletions,
 		&sess.CreatedAt, &sess.UpdatedAt, &archived,
 		&sess.LastCompletedSeq, &sess.LastCompletedAt, &sess.LastReadSeq, &sess.LastReadAt,
-		&sess.MetaJSON,
+		&sess.QueuedCount, &sess.MetaJSON,
 	)
 	sess.Pinned = pinned != 0
 	sess.Archived = archived != 0
@@ -958,6 +975,317 @@ func (s *Store) AbortStaleApprovalsOnRestart() error {
 	return err
 }
 
+// QueuePatch specifies optional fields to update on a queued message row.
+type QueuePatch struct {
+	Prompt          *string
+	Images          *[]string
+	ModelRef        *string
+	ReasoningEffort *string
+	ExecutionTier   *string
+	ApprovalPolicy  *string
+}
+
+const queueSelectColumns = `queue_id, session_id, client_msg_id, prompt, images_json, model_ref, reasoning_effort, execution_tier, approval_policy, position, created_at, updated_at`
+
+func scanQueuedMessage(scanner interface{ Scan(dest ...any) error }) (QueuedMessage, error) {
+	var msg QueuedMessage
+	var imagesJSON string
+	err := scanner.Scan(
+		&msg.QueueID, &msg.SessionID, &msg.ClientMsgID, &msg.Prompt, &imagesJSON,
+		&msg.ModelRef, &msg.ReasoningEffort, &msg.ExecutionTier, &msg.ApprovalPolicy,
+		&msg.Position, &msg.CreatedAt, &msg.UpdatedAt,
+	)
+	if err != nil {
+		return QueuedMessage{}, err
+	}
+	if strings.TrimSpace(imagesJSON) != "" {
+		var imgs []string
+		if json.Unmarshal([]byte(imagesJSON), &imgs) == nil && imgs != nil {
+			msg.Images = imgs
+		}
+	}
+	return msg, nil
+}
+
+func marshalQueueImages(images []string) string {
+	if len(images) == 0 {
+		return "[]"
+	}
+	raw, err := json.Marshal(images)
+	if err != nil {
+		return "[]"
+	}
+	return string(raw)
+}
+
+func listQueuedMessagesWithQuery(query func(q string, args ...any) (*sql.Rows, error), sessionID string) ([]QueuedMessage, error) {
+	rows, err := query(
+		`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC, queue_id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []QueuedMessage{}
+	for rows.Next() {
+		msg, err := scanQueuedMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, msg)
+	}
+	return out, rows.Err()
+}
+
+// EnqueueMessage appends a follow-up turn to a session's FIFO queue.
+// When ClientMsgID is non-empty, duplicate enqueues for the same (session_id, client_msg_id)
+// return the existing queued item without creating a second row.
+func (s *Store) EnqueueMessage(msg QueuedMessage) (*QueuedMessage, error) {
+	return s.enqueueMessageAt(msg, false)
+}
+
+// RequeueMessageFront re-inserts a previously popped message at the front of the FIFO queue
+// (preserving QueueID, CreatedAt, and ClientMsgID deduplication).
+func (s *Store) RequeueMessageFront(msg QueuedMessage) (*QueuedMessage, error) {
+	return s.enqueueMessageAt(msg, true)
+}
+
+func (s *Store) enqueueMessageAt(msg QueuedMessage, front bool) (*QueuedMessage, error) {
+	msg.SessionID = strings.TrimSpace(msg.SessionID)
+	if msg.SessionID == "" {
+		return nil, errors.New("session_id is required")
+	}
+	msg.ClientMsgID = strings.TrimSpace(msg.ClientMsgID)
+	msg.QueueID = strings.TrimSpace(msg.QueueID)
+	if msg.QueueID == "" {
+		msg.QueueID = "q_" + newEventUUID()
+	}
+	now := time.Now().UnixMilli()
+	if msg.CreatedAt == 0 {
+		msg.CreatedAt = now
+	}
+	msg.UpdatedAt = now
+	imagesJSON := marshalQueueImages(msg.Images)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if msg.ClientMsgID != "" {
+		existing, err := scanQueuedMessage(tx.QueryRow(
+			`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? AND client_msg_id = ?`,
+			msg.SessionID, msg.ClientMsgID,
+		))
+		if err == nil {
+			_ = tx.Commit()
+			return &existing, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+	}
+
+	var nextPos int64
+	if front {
+		var minPos sql.NullInt64
+		if err := tx.QueryRow(`SELECT MIN(position) FROM session_queue WHERE session_id = ?`, msg.SessionID).Scan(&minPos); err != nil {
+			return nil, err
+		}
+		if minPos.Valid {
+			nextPos = minPos.Int64 - 1
+		} else {
+			nextPos = 1
+		}
+	} else {
+		var maxPos sql.NullInt64
+		if err := tx.QueryRow(`SELECT MAX(position) FROM session_queue WHERE session_id = ?`, msg.SessionID).Scan(&maxPos); err != nil {
+			return nil, err
+		}
+		if maxPos.Valid {
+			nextPos = maxPos.Int64 + 1
+		} else {
+			nextPos = 1
+		}
+	}
+	msg.Position = nextPos
+
+	_, err = tx.Exec(`
+		INSERT INTO session_queue (queue_id, session_id, client_msg_id, prompt, images_json, model_ref, reasoning_effort, execution_tier, approval_policy, position, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		msg.QueueID, msg.SessionID, msg.ClientMsgID, msg.Prompt, imagesJSON,
+		msg.ModelRef, msg.ReasoningEffort, msg.ExecutionTier, msg.ApprovalPolicy,
+		msg.Position, msg.CreatedAt, msg.UpdatedAt,
+	)
+	if err != nil {
+		if msg.ClientMsgID != "" && strings.Contains(strings.ToLower(err.Error()), "unique") {
+			existing, sErr := scanQueuedMessage(tx.QueryRow(
+				`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? AND client_msg_id = ?`,
+				msg.SessionID, msg.ClientMsgID,
+			))
+			if sErr == nil {
+				_ = tx.Commit()
+				return &existing, nil
+			}
+		}
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &msg, nil
+}
+
+// ListQueuedMessages returns all queued messages for sessionID in FIFO order.
+func (s *Store) ListQueuedMessages(sessionID string) ([]QueuedMessage, error) {
+	return listQueuedMessagesWithQuery(s.db.Query, sessionID)
+}
+
+// GetQueuedMessage retrieves a single queued message by (sessionID, queueID).
+func (s *Store) GetQueuedMessage(sessionID, queueID string) (*QueuedMessage, error) {
+	msg, err := scanQueuedMessage(s.db.QueryRow(
+		`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? AND queue_id = ?`,
+		sessionID, queueID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrQueueItemNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &msg, nil
+}
+
+// UpdateQueuedMessage patches non-nil fields on a queued message and returns the updated item.
+func (s *Store) UpdateQueuedMessage(sessionID, queueID string, patch QueuePatch) (*QueuedMessage, error) {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(queueID) == "" {
+		return nil, ErrQueueItemNotFound
+	}
+	now := time.Now().UnixMilli()
+	setClauses := []string{"updated_at = ?"}
+	args := []any{now}
+	if patch.Prompt != nil {
+		setClauses = append(setClauses, "prompt = ?")
+		args = append(args, *patch.Prompt)
+	}
+	if patch.Images != nil {
+		setClauses = append(setClauses, "images_json = ?")
+		args = append(args, marshalQueueImages(*patch.Images))
+	}
+	if patch.ModelRef != nil {
+		setClauses = append(setClauses, "model_ref = ?")
+		args = append(args, *patch.ModelRef)
+	}
+	if patch.ReasoningEffort != nil {
+		setClauses = append(setClauses, "reasoning_effort = ?")
+		args = append(args, *patch.ReasoningEffort)
+	}
+	if patch.ExecutionTier != nil {
+		setClauses = append(setClauses, "execution_tier = ?")
+		args = append(args, *patch.ExecutionTier)
+	}
+	if patch.ApprovalPolicy != nil {
+		setClauses = append(setClauses, "approval_policy = ?")
+		args = append(args, *patch.ApprovalPolicy)
+	}
+	args = append(args, sessionID, queueID)
+
+	res, err := s.db.Exec(
+		`UPDATE session_queue SET `+strings.Join(setClauses, ", ")+` WHERE session_id = ? AND queue_id = ?`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrQueueItemNotFound
+	}
+	return s.GetQueuedMessage(sessionID, queueID)
+}
+
+// DeleteQueuedMessage atomically removes queueID from sessionID's queue and returns the deleted item plus the remaining queue.
+func (s *Store) DeleteQueuedMessage(sessionID, queueID string) (*QueuedMessage, []QueuedMessage, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	item, err := scanQueuedMessage(tx.QueryRow(
+		`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? AND queue_id = ?`,
+		sessionID, queueID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrQueueItemNotFound
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM session_queue WHERE session_id = ? AND queue_id = ?`, sessionID, queueID); err != nil {
+		return nil, nil, err
+	}
+	remaining, err := listQueuedMessagesWithQuery(tx.Query, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &item, remaining, nil
+}
+
+// PopNextQueuedMessage atomically pops the FIFO head item from sessionID's queue and returns it plus the remaining queue.
+// When the queue is empty, it returns (nil, []QueuedMessage{}, nil).
+func (s *Store) PopNextQueuedMessage(sessionID string) (*QueuedMessage, []QueuedMessage, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	item, err := scanQueuedMessage(tx.QueryRow(
+		`SELECT `+queueSelectColumns+` FROM session_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC, queue_id ASC LIMIT 1`,
+		sessionID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Commit()
+		return nil, []QueuedMessage{}, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM session_queue WHERE session_id = ? AND queue_id = ?`, sessionID, item.QueueID); err != nil {
+		return nil, nil, err
+	}
+	remaining, err := listQueuedMessagesWithQuery(tx.Query, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+	return &item, remaining, nil
+}
+
+// ClearSessionQueue deletes all queued messages belonging to sessionID.
+func (s *Store) ClearSessionQueue(sessionID string) error {
+	_, err := s.db.Exec(`DELETE FROM session_queue WHERE session_id = ?`, sessionID)
+	return err
+}
+
+// CountQueuedMessages returns the number of messages currently queued for sessionID.
+func (s *Store) CountQueuedMessages(sessionID string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM session_queue WHERE session_id = ?`, sessionID).Scan(&count)
+	return count, err
+}
+
 // CheckDedup checks whether client_msg_id was already processed; returns (found, cachedResponseJSON, err).
 func (s *Store) CheckDedup(clientMsgID string) (bool, json.RawMessage, error) {
 	if strings.TrimSpace(clientMsgID) == "" {
@@ -1262,6 +1590,9 @@ func (s *Store) hardDeleteSessionsLocked(ids []string) (deleted int, freedEvents
 		freedEvents += cnt
 
 		if _, err := tx.Exec(`DELETE FROM pending_approvals WHERE session_id IN (`+inClause+`)`, args...); err != nil {
+			return 0, 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM session_queue WHERE session_id IN (`+inClause+`)`, args...); err != nil {
 			return 0, 0, err
 		}
 		if _, err := tx.Exec(`DELETE FROM events WHERE session_id IN (`+inClause+`)`, args...); err != nil {

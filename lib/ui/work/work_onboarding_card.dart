@@ -10,8 +10,8 @@ import 'work_ssh_deploy_sheet.dart';
 /// Empty-state onboarding experience shown inside [WorkPage] when no remote
 /// server node has been paired yet.
 ///
-/// Presents a crisp dual-agent overview for Codex CLI & Claude Code with clean
-/// actions pointing to `/work/deploy` (Server Deployment Center) and
+/// Presents a crisp 3-agent overview for Codex CLI, Claude Code & OpenCode with
+/// clean actions pointing to `/work/deploy` (Server Deployment Center) and
 /// `/work/pair` (Node Connection).
 class WorkOnboardingCard extends StatelessWidget {
   const WorkOnboardingCard({super.key, this.onConnectServer});
@@ -26,14 +26,15 @@ class WorkOnboardingCard extends StatelessWidget {
     final dark = theme.brightness == Brightness.dark;
     final codexTint = workDeployAgentColor(context, WorkDeployAgent.codex);
     final claudeTint = workDeployAgentColor(context, WorkDeployAgent.claude);
+    final opencodeTint = workDeployAgentColor(context, WorkDeployAgent.opencode);
 
     final steps = [
       (
         Icons.rocket_launch_outlined,
         t('1. 部署服务端实例', '1. Deploy a server instance'),
         t(
-          '通过 SSH 自动部署或手动脚本，在 Linux / macOS / WSL2 部署 Codex CLI（:8443）或 Claude Code（:8445），支持同机并存。',
-          'Use SSH auto-deploy or shell scripts on Linux/macOS/WSL2 for Codex CLI (:8443) or Claude Code (:8445). Both can coexist.',
+          '通过 SSH 自动部署或手动脚本，在 Linux / macOS / WSL2 部署 Codex CLI（:8443）、Claude Code（:8445）或 OpenCode（:8447），支持同机并存。',
+          'Use SSH auto-deploy or shell scripts on Linux/macOS/WSL2 for Codex CLI (:8443), Claude Code (:8445), or OpenCode (:8447). All three can coexist.',
         ),
       ),
       (
@@ -92,8 +93,8 @@ class WorkOnboardingCard extends StatelessWidget {
                             const SizedBox(height: 3),
                             Text(
                               t(
-                                '把你自己的服务器变成随时在线的移动端 Codex CLI & Claude Code 工作台',
-                                'Turn your own server into a mobile-first Codex CLI & Claude Code workspace',
+                                '把你自己的服务器变成随时在线的移动端 Codex CLI、Claude Code 与 OpenCode 工作台',
+                                'Turn your own server into a mobile-first Codex CLI, Claude Code & OpenCode workspace',
                               ),
                               style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.35),
                             ),
@@ -109,14 +110,20 @@ class WorkOnboardingCard extends StatelessWidget {
                     children: [
                       MewPillBadge(
                         label: 'Codex CLI (:8443)',
-                        icon: Icons.terminal_rounded,
+                        icon: workDeployAgentIcon(WorkDeployAgent.codex),
                         color: codexTint,
                         compact: true,
                       ),
                       MewPillBadge(
                         label: 'Claude Code (:8445)',
-                        icon: Icons.auto_awesome_rounded,
+                        icon: workDeployAgentIcon(WorkDeployAgent.claude),
                         color: claudeTint,
+                        compact: true,
+                      ),
+                      MewPillBadge(
+                        label: 'OpenCode (:8447)',
+                        icon: workDeployAgentIcon(WorkDeployAgent.opencode),
+                        color: opencodeTint,
                         compact: true,
                       ),
                     ],

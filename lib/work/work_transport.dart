@@ -263,6 +263,9 @@ class WorkTransportClient {
       final resolvedClaudeVersion = caps.claudeVersion.isNotEmpty
           ? caps.claudeVersion
           : (caps.packStatus?.claudeVersion ?? '');
+      final resolvedOpenCodeVersion = caps.opencodeVersion.isNotEmpty
+          ? caps.opencodeVersion
+          : (caps.packStatus?.opencodeVersion ?? '');
       final resolvedAgentCliVersion = caps.effectiveAgentCliVersion;
 
       final node = WorkNode(
@@ -283,6 +286,7 @@ class WorkTransportClient {
         defaultEngineId: resolvedDefaultEngineId,
         agentKind: resolvedAgentKind,
         claudeVersion: resolvedClaudeVersion,
+        opencodeVersion: resolvedOpenCodeVersion,
         agentCliVersion: resolvedAgentCliVersion,
         defaultWorkspace: caps.workspaces.isEmpty
             ? ''
@@ -1752,6 +1756,125 @@ class WorkTransportClient {
     });
   }
 
+  // ------------------------------------------------------------- Cloud Queue
+
+  Future<List<WorkQueuedMessage>> fetchSessionQueue(String sessionId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson('GET', '/api/v1/sessions/$sid/queue');
+    return _parseQueuedMessageList(data);
+  }
+
+  Future<({WorkQueuedMessage item, List<WorkQueuedMessage> items})> enqueueSessionTurn(
+    String sessionId, {
+    required String prompt,
+    List<String> images = const [],
+    String? modelRef,
+    String? reasoningEffort,
+    String? executionTier,
+    String? approvalPolicy,
+    String? clientMsgId,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final data = await _requestJson(
+      'POST',
+      '/api/v1/sessions/$sid/queue',
+      body: {
+        'prompt': prompt,
+        if (images.isNotEmpty) 'images': images,
+        if (modelRef != null && modelRef.trim().isNotEmpty) 'model_ref': modelRef.trim(),
+        if (reasoningEffort != null && reasoningEffort.trim().isNotEmpty) 'reasoning_effort': reasoningEffort.trim(),
+        if (executionTier != null && executionTier.trim().isNotEmpty) 'execution_tier': executionTier.trim(),
+        if (approvalPolicy != null && approvalPolicy.trim().isNotEmpty) 'approval_policy': approvalPolicy.trim(),
+        if (clientMsgId != null && clientMsgId.trim().isNotEmpty) 'client_msg_id': clientMsgId.trim(),
+      },
+    );
+    final items = _parseQueuedMessageList(data);
+    final parsedItem = _parseQueuedMessageItem(data, fallbackItems: items, clientMsgId: clientMsgId);
+    final item =
+        parsedItem ??
+        (items.isNotEmpty
+            ? items.last
+            : WorkQueuedMessage(
+                queueId: '',
+                sessionId: sessionId,
+                clientMsgId: clientMsgId ?? '',
+                prompt: prompt,
+                images: images,
+                modelRef: modelRef ?? '',
+                reasoningEffort: reasoningEffort ?? '',
+                executionTier: executionTier ?? '',
+                approvalPolicy: approvalPolicy ?? '',
+              ));
+    return (item: item, items: items.isNotEmpty ? items : [item]);
+  }
+
+  Future<({WorkQueuedMessage item, List<WorkQueuedMessage> items})> editQueuedTurn(
+    String sessionId,
+    String queueId, {
+    String? prompt,
+    List<String>? images,
+    String? modelRef,
+    String? reasoningEffort,
+    String? executionTier,
+    String? approvalPolicy,
+  }) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final qid = Uri.encodeComponent(queueId);
+    final data = await _requestJson(
+      'PATCH',
+      '/api/v1/sessions/$sid/queue/$qid',
+      body: {
+        'prompt': ?prompt,
+        'images': ?images,
+        'model_ref': ?modelRef,
+        'reasoning_effort': ?reasoningEffort,
+        'execution_tier': ?executionTier,
+        'approval_policy': ?approvalPolicy,
+      },
+    );
+    final items = _parseQueuedMessageList(data);
+    final parsedItem = _parseQueuedMessageItem(data, fallbackItems: items, queueId: queueId);
+    final item =
+        parsedItem ??
+        WorkQueuedMessage(
+          queueId: queueId,
+          sessionId: sessionId,
+          prompt: prompt ?? '',
+          images: images ?? const [],
+          modelRef: modelRef ?? '',
+          reasoningEffort: reasoningEffort ?? '',
+          executionTier: executionTier ?? '',
+          approvalPolicy: approvalPolicy ?? '',
+        );
+    return (item: item, items: items);
+  }
+
+  Future<({WorkQueuedMessage? item, List<WorkQueuedMessage> items})> popQueuedTurn(
+    String sessionId,
+    String queueId,
+  ) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final qid = Uri.encodeComponent(queueId);
+    final data = await _requestJson('POST', '/api/v1/sessions/$sid/queue/$qid/pop', body: const <String, dynamic>{});
+    final items = _parseQueuedMessageList(data);
+    final item = _parseQueuedMessageItem(data, fallbackItems: items, queueId: queueId);
+    return (item: item, items: items);
+  }
+
+  Future<List<WorkQueuedMessage>> deleteQueuedTurn(String sessionId, String queueId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final qid = Uri.encodeComponent(queueId);
+    final data = await _requestJson('DELETE', '/api/v1/sessions/$sid/queue/$qid');
+    return _parseQueuedMessageList(data);
+  }
+
+  Future<List<WorkQueuedMessage>> steerQueuedTurn(String sessionId, String queueId) async {
+    final sid = Uri.encodeComponent(sessionId);
+    final qid = Uri.encodeComponent(queueId);
+    final data = await _requestJson('POST', '/api/v1/sessions/$sid/queue/$qid/steer', body: const <String, dynamic>{});
+    return _parseQueuedMessageList(data);
+  }
+
   // ------------------------------------------------------------- internals
 
   Future<DownloadedWorkFile> _downloadFileRaw(
@@ -1920,6 +2043,45 @@ bool _isNotGitRepoError(ApiException e) {
   if (e.status != 400) return false;
   return e.message.toLowerCase().contains('not a git repository') ||
       (e.body ?? '').toLowerCase().contains('not a git repository');
+}
+
+List<WorkQueuedMessage> _parseQueuedMessageList(dynamic data) {
+  if (data == null) return const [];
+  if (data is List) return mapList(data, WorkQueuedMessage.fromJson);
+  final map = asMap(data);
+  final rawList = map['items'] ?? map['queued_messages'] ?? map['queue'] ?? map['queued'];
+  return mapList(rawList, WorkQueuedMessage.fromJson);
+}
+
+WorkQueuedMessage? _parseQueuedMessageItem(
+  dynamic data, {
+  List<WorkQueuedMessage> fallbackItems = const [],
+  String? queueId,
+  String? clientMsgId,
+}) {
+  if (data is Map) {
+    final map = asMap(data);
+    final rawItem = asMapOrNull(map['queue_item'] ?? map['item'] ?? map['queued_message'] ?? map['message']);
+    if (rawItem != null && rawItem.isNotEmpty) {
+      return WorkQueuedMessage.fromJson(rawItem);
+    }
+    if (map.containsKey('queue_id') || map.containsKey('queueId')) {
+      return WorkQueuedMessage.fromJson(map);
+    }
+  }
+  final targetQueueId = queueId?.trim() ?? '';
+  if (targetQueueId.isNotEmpty) {
+    for (final entry in fallbackItems) {
+      if (entry.queueId == targetQueueId) return entry;
+    }
+  }
+  final targetClientMsgId = clientMsgId?.trim() ?? '';
+  if (targetClientMsgId.isNotEmpty) {
+    for (final entry in fallbackItems) {
+      if (entry.clientMsgId == targetClientMsgId) return entry;
+    }
+  }
+  return null;
 }
 
 String _basenameOf(String rawPath) {

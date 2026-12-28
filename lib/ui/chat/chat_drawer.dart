@@ -8,6 +8,7 @@ import '../../core/attachments.dart';
 import '../../core/i18n.dart';
 import '../../core/release_update.dart';
 import '../../core/util.dart';
+import '../../data/assistant.dart';
 import '../../data/chat_folder.dart';
 import '../../data/database.dart';
 import '../../state/app_state.dart';
@@ -266,7 +267,20 @@ class _ChatDrawerState extends State<ChatDrawer> {
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
-    final s = context.watch<SettingsStore>().value;
+    final drawerSettings = context
+        .select<
+          SettingsStore,
+          ({String assistantId, bool sortByCreation, String userName, String userAvatar, List<ChatFolder> folders})
+        >((store) {
+          final v = store.value;
+          return (
+            assistantId: v.currentAssistantId,
+            sortByCreation: v.display.conversationSortByCreation,
+            userName: v.display.userName,
+            userAvatar: v.display.userAvatar,
+            folders: v.chatFolders,
+          );
+        });
     final work = maybeWatchWorkState(context);
     if (work != null && _lastSyncedWorkMode != work.mode) {
       _lastSyncedWorkMode = work.mode;
@@ -277,24 +291,24 @@ class _ChatDrawerState extends State<ChatDrawer> {
     final reduceMotion = MewMotion.reduceMotion(context);
     final scheme = Theme.of(context).colorScheme;
     final current = app.chat.conversation.id;
-    final folders = s.chatFolders.where((f) => f.assistantId == s.currentAssistantId).toList();
+    final folders = drawerSettings.folders.where((f) => f.assistantId == drawerSettings.assistantId).toList();
     if (_selectedFolderId != null && !folders.any((f) => f.id == _selectedFolderId)) {
       _selectedFolderId = null;
     }
     final list = app.conversations
-        .where((c) => c.assistantId == s.currentAssistantId)
+        .where((c) => c.assistantId == drawerSettings.assistantId)
         .where((c) => c.folder == _selectedFolderId)
         .toList();
     list.sort((a, b) {
-      final aDate = s.display.conversationSortByCreation ? a.createdAt : a.updatedAt;
-      final bDate = s.display.conversationSortByCreation ? b.createdAt : b.updatedAt;
+      final aDate = drawerSettings.sortByCreation ? a.createdAt : a.updatedAt;
+      final bDate = drawerSettings.sortByCreation ? b.createdAt : b.updatedAt;
       return bDate.compareTo(aDate);
     });
     final pinned = list.where((c) => c.pinned).toList();
     final rest = list.where((c) => !c.pinned).toList();
     final groups = <String, List<ConversationSummary>>{};
     for (final c in rest) {
-      groups.putIfAbsent(_bucket(s.display.conversationSortByCreation ? c.createdAt : c.updatedAt), () => []).add(c);
+      groups.putIfAbsent(_bucket(drawerSettings.sortByCreation ? c.createdAt : c.updatedAt), () => []).add(c);
     }
 
     final items = <Widget>[];
@@ -356,7 +370,7 @@ class _ChatDrawerState extends State<ChatDrawer> {
                 SidebarChatToolbar(
                   folders: folders,
                   selectedFolderId: _selectedFolderId,
-                  sortByCreation: s.display.conversationSortByCreation,
+                  sortByCreation: drawerSettings.sortByCreation,
                   onNewFolder: () => _createFolder(app),
                   onSelectFolder: (id) {
                     setState(() => _selectedFolderId = id);
@@ -395,8 +409,8 @@ class _ChatDrawerState extends State<ChatDrawer> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           UserProfileHeader(
-            name: s.display.userName,
-            avatar: s.display.userAvatar,
+            name: drawerSettings.userName,
+            avatar: drawerSettings.userAvatar,
             onTap: () => _editProfile(context.read<SettingsStore>()),
           ),
           SidebarReleaseNotice(releaseUpdate: widget.releaseUpdate),
@@ -914,14 +928,12 @@ class _AssistantHeaderState extends State<_AssistantHeader> {
 
   @override
   Widget build(BuildContext context) {
-    final store = context.watch<SettingsStore>();
     final app = context.read<AppState>();
-    final s = store.value;
+    final a = context.select<SettingsStore, Assistant>((st) => st.value.currentAssistant);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final a = s.currentAssistant;
     final bg = _open
         ? mew.accentSoft.withValues(alpha: dark ? 0.90 : 0.96)
         : Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.05 : 0.025), scheme.surfaceContainerLow);
@@ -961,7 +973,7 @@ class _AssistantHeaderState extends State<_AssistantHeader> {
                   onHighlightChanged: (v) {
                     if (_pressed != v) setState(() => _pressed = v);
                   },
-                  onTap: () => unawaited(_pick(triggerContext, store, app)),
+                  onTap: () => unawaited(_pick(triggerContext, context.read<SettingsStore>(), app)),
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
                     child: Row(

@@ -10,7 +10,7 @@ import 'code_block.dart';
 import 'image_viewer.dart';
 
 /// Markdown with code highlighting, LaTeX and tables.
-class MarkdownView extends StatelessWidget {
+class MarkdownView extends StatefulWidget {
   const MarkdownView({
     super.key,
     required this.data,
@@ -41,10 +41,45 @@ class MarkdownView extends StatelessWidget {
       .replaceAllMapped(_displayParen, (m) => '\n\$\$${m.group(1)}\$\$\n')
       .replaceAllMapped(_inlineParen, (m) => '\$${m.group(1)}\$');
 
+  @override
+  State<MarkdownView> createState() => _MarkdownViewState();
+}
+
+class _MarkdownViewState extends State<MarkdownView> {
+  static final md.ExtensionSet _extWithLatex = md.ExtensionSet(
+    [...md.ExtensionSet.gitHubFlavored.blockSyntaxes, BlockMathSyntax()],
+    [...md.ExtensionSet.gitHubFlavored.inlineSyntaxes, InlineMathSyntax()],
+  );
+  static final md.ExtensionSet _extPlain = md.ExtensionSet(
+    md.ExtensionSet.gitHubFlavored.blockSyntaxes,
+    md.ExtensionSet.gitHubFlavored.inlineSyntaxes,
+  );
+
+  String? _cachedData;
+  bool? _cachedLatex;
+  bool? _cachedCodeWrap;
+  bool? _cachedForExport;
+  bool? _cachedLineNumbers;
+  bool? _cachedSelectable;
+  double? _cachedFontScale;
+  String? _cachedFontFamily;
+  Brightness? _cachedBrightness;
+  Color? _cachedPrimary;
+
+  String? _cachedText;
+  md.ExtensionSet? _cachedExt;
+  MarkdownStyleSheet? _cachedSheet;
+  Widget? _cachedBody;
+
   MarkdownStyleSheet _sheet(ThemeData theme) {
     final scheme = theme.colorScheme;
     final dark = theme.brightness == Brightness.dark;
-    final body = theme.textTheme.bodyLarge!.copyWith(fontSize: 15.5 * fontScale, height: 1.62, fontFamily: fontFamily);
+    final fontScale = widget.fontScale;
+    final body = theme.textTheme.bodyLarge!.copyWith(
+      fontSize: 15.5 * fontScale,
+      height: 1.62,
+      fontFamily: widget.fontFamily,
+    );
     return MarkdownStyleSheet.fromTheme(theme).copyWith(
       p: body,
       listBullet: body,
@@ -88,32 +123,73 @@ class MarkdownView extends StatelessWidget {
     );
   }
 
+  static void _handleTapLink(String text, String? href, String title) {
+    final u = href == null ? null : Uri.tryParse(href);
+    if (u != null && (u.scheme == 'http' || u.scheme == 'https' || u.scheme == 'mailto')) {
+      launchUrl(u, mode: LaunchMode.externalApplication);
+    }
+  }
+
+  static Widget _buildImage(Uri uri, String? title, String? alt) => NetworkImageTile(url: uri.toString());
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final sheet = _sheet(theme);
-    final text = latex ? normalizeMath(data) : data;
-    return MarkdownBody(
-      data: text,
-      selectable: selectable,
+    final brightness = theme.brightness;
+    final primary = theme.colorScheme.primary;
+
+    final dataChanged = _cachedData != widget.data || _cachedLatex != widget.latex;
+    final styleChanged =
+        _cachedBrightness != brightness ||
+        _cachedPrimary != primary ||
+        _cachedFontScale != widget.fontScale ||
+        _cachedFontFamily != widget.fontFamily;
+    final optionsChanged =
+        _cachedCodeWrap != widget.codeWrap ||
+        _cachedForExport != widget.forExport ||
+        _cachedLineNumbers != widget.lineNumbers ||
+        _cachedSelectable != widget.selectable;
+
+    if (_cachedBody != null && !dataChanged && !styleChanged && !optionsChanged) {
+      return _cachedBody!;
+    }
+
+    if (dataChanged || _cachedText == null || _cachedExt == null) {
+      _cachedData = widget.data;
+      _cachedLatex = widget.latex;
+      _cachedText = widget.latex ? MarkdownView.normalizeMath(widget.data) : widget.data;
+      _cachedExt = widget.latex ? _extWithLatex : _extPlain;
+    }
+
+    if (styleChanged || _cachedSheet == null) {
+      _cachedBrightness = brightness;
+      _cachedPrimary = primary;
+      _cachedFontScale = widget.fontScale;
+      _cachedFontFamily = widget.fontFamily;
+      _cachedSheet = _sheet(theme);
+    }
+
+    _cachedCodeWrap = widget.codeWrap;
+    _cachedForExport = widget.forExport;
+    _cachedLineNumbers = widget.lineNumbers;
+    _cachedSelectable = widget.selectable;
+
+    final sheet = _cachedSheet!;
+    final body = MarkdownBody(
+      data: _cachedText!,
+      selectable: widget.selectable,
       softLineBreak: true,
       styleSheet: sheet,
-      extensionSet: md.ExtensionSet(
-        [...md.ExtensionSet.gitHubFlavored.blockSyntaxes, if (latex) BlockMathSyntax()],
-        [...md.ExtensionSet.gitHubFlavored.inlineSyntaxes, if (latex) InlineMathSyntax()],
-      ),
+      extensionSet: _cachedExt!,
       builders: {
-        'pre': _CodeBuilder(wrap: codeWrap, lineNumbers: lineNumbers, forExport: forExport),
-        if (latex) 'math': _MathBuilder(sheet.p!),
+        'pre': _CodeBuilder(wrap: widget.codeWrap, lineNumbers: widget.lineNumbers, forExport: widget.forExport),
+        if (widget.latex) 'math': _MathBuilder(sheet.p!),
       },
-      onTapLink: (text, href, title) {
-        final u = href == null ? null : Uri.tryParse(href);
-        if (u != null && (u.scheme == 'http' || u.scheme == 'https' || u.scheme == 'mailto')) {
-          launchUrl(u, mode: LaunchMode.externalApplication);
-        }
-      },
-      imageBuilder: (uri, title, alt) => NetworkImageTile(url: uri.toString()),
+      onTapLink: _handleTapLink,
+      imageBuilder: _buildImage,
     );
+    _cachedBody = body;
+    return body;
   }
 }
 

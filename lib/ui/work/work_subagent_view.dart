@@ -330,10 +330,12 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (agent.isActive) ...[
-                              SizedBox(
-                                width: 9,
-                                height: 9,
-                                child: CircularProgressIndicator(strokeWidth: 1.4, color: statusColor),
+                              RepaintBoundary(
+                                child: SizedBox(
+                                  width: 9,
+                                  height: 9,
+                                  child: CircularProgressIndicator(strokeWidth: 1.4, color: statusColor),
+                                ),
                               ),
                               const SizedBox(width: 5),
                             ] else ...[

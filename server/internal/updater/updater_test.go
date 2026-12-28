@@ -1232,11 +1232,11 @@ func TestExtractTarGzSafeSymlinks(t *testing.T) {
 
 func TestSetAgentRuntimeInfoInStatus(t *testing.T) {
 	homeDir := t.TempDir()
-	mgr := NewManager(homeDir, "2.4.0", "0.180.0", "stable", "", nil, nil)
+	mgr := NewManager(homeDir, "2.5.0", "0.180.0", "stable", "", nil, nil)
 	mgr.SetAgentRuntimeInfo(" claude ", " 2.1.76 ", " 2.1.76 ")
 
 	st := mgr.Status()
-	if st.AgentKind != "claude" || st.AgentCLIVersion != "2.1.76" || st.ClaudeVersion != "2.1.76" {
+	if st.AgentKind != "claude" || st.AgentCLIVersion != "2.1.76" || st.ClaudeVersion != "2.1.76" || st.CodexVersion != "" {
 		t.Fatalf("unexpected runtime info in Status(): %+v", st)
 	}
 
@@ -1252,10 +1252,20 @@ func TestSetAgentRuntimeInfoInStatus(t *testing.T) {
 		t.Fatalf("read updater-state.json: %v", err)
 	}
 	body := string(raw)
-	for _, forbidden := range []string{`"agent_kind"`, `"claude_version"`, `"agent_cli_version"`} {
+	for _, forbidden := range []string{`"agent_kind"`, `"claude_version"`, `"opencode_version"`, `"agent_cli_version"`} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("updater-state.json must not persist runtime-only field %s:\n%s", forbidden, body)
 		}
+	}
+
+	mgr.SetAgentRuntimeInfo("opencode", "2.6.7", "")
+	stOC := mgr.Status()
+	if stOC.AgentKind != "opencode" || stOC.AgentCLIVersion != "2.6.7" || stOC.OpenCodeVersion != "2.6.7" || stOC.ClaudeVersion != "" || stOC.CodexVersion != "" {
+		t.Fatalf("unexpected opencode runtime info in Status(): %+v", stOC)
+	}
+	mgr.SetOpenCodeVersion("2.6.8")
+	if got := mgr.Status().OpenCodeVersion; got != "2.6.8" {
+		t.Fatalf("SetOpenCodeVersion did not update Status(): got %q", got)
 	}
 }
 

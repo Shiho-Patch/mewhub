@@ -52,6 +52,7 @@ type Options struct {
 	AgentKind       string
 	DefaultEngineID string
 	ClaudeVersion   string
+	OpenCodeVersion string
 }
 
 // NoProjectWorkspaceID is the reserved virtual workspace ID for scratch sessions without a project.
@@ -59,6 +60,7 @@ const NoProjectWorkspaceID = "_none"
 
 type workerLaunchSig struct {
 	providerID      string
+	approvalPolicy  string
 	sandboxClass    string
 	executionTier   string
 	reasoningEffort string
@@ -92,15 +94,19 @@ type Server struct {
 	agentKind       string
 	defaultEngineID string
 	claudeVersion   string
+	openCodeVersion string
 
 	draining atomic.Bool
 
-	workMu          sync.Mutex
-	workers         map[string]engine.Worker
-	workerSigs      map[string]workerLaunchSig // sessionID -> launch signature used when worker started
-	activeTurns     map[string]string          // sessionID -> active turnID
-	approvalMap     map[string]string          // approvalID -> sessionID
-	bridgeTurnUsage map[string]bool            // sessionID -> bridge recorded usage in current turn
+	workMu              sync.Mutex
+	workers             map[string]engine.Worker
+	workerSigs          map[string]workerLaunchSig // sessionID -> launch signature used when worker started
+	activeTurns         map[string]string          // sessionID -> active turnID
+	pendingSteerHandoff map[string]string          // sessionID -> turnID being interrupted for steer handoff
+	approvalMap         map[string]string          // approvalID -> sessionID
+	bridgeTurnUsage     map[string]bool            // sessionID -> bridge recorded usage in current turn
+	shuttingDown        bool
+	dispatchWg          sync.WaitGroup
 
 	agentsMu     sync.Mutex
 	agents       map[string]map[string]*protocol.AgentRecord // sessionID -> agentID -> record
@@ -135,11 +141,19 @@ func NewServer(opts Options) *Server {
 		defaultEngineID = config.DefaultEngineForAgentKind(agentKind)
 	}
 	claudeVersion := strings.TrimSpace(opts.ClaudeVersion)
+	openCodeVersion := strings.TrimSpace(opts.OpenCodeVersion)
+	effectiveCodexVersion := strings.TrimSpace(opts.CodexVersion)
+	if agentKind != config.AgentKindCodex {
+		effectiveCodexVersion = ""
+	}
 	if opts.Engines == nil {
 		opts.Engines = engine.NewRegistry()
-		if agentKind == config.AgentKindClaude {
+		switch agentKind {
+		case config.AgentKindClaude:
 			opts.Engines.Register(&engine.ClaudeCodeAdapter{MewHubHome: opts.Paths.HomeDir})
-		} else {
+		case config.AgentKindOpenCode:
+			opts.Engines.Register(&engine.OpenCodeAdapter{MewHubHome: opts.Paths.HomeDir})
+		default:
 			opts.Engines.Register(&engine.CodexAppServerAdapter{})
 			opts.Engines.Register(&engine.CodexExecAdapter{})
 		}
@@ -147,46 +161,48 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.4.0"
+		opts.PackVersion = "2.5.0"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
 		DataDir:      opts.Paths.DataDir,
 		PackVersion:  opts.PackVersion,
-		CodexVersion: opts.CodexVersion,
+		CodexVersion: effectiveCodexVersion,
 	})
 
 	s := &Server{
-		cfg:             opts.Config,
-		cfgPath:         opts.ConfigPath,
-		paths:           opts.Paths,
-		auth:            opts.Auth,
-		store:           opts.Store,
-		hub:             opts.Hub,
-		vault:           opts.Vault,
-		tokens:          opts.Tokens,
-		bridge:          opts.Bridge,
-		proxyAddr:       opts.ProxyAddr,
-		updater:         opts.Updater,
-		engines:         opts.Engines,
-		notifier:        opts.Notifier,
-		previews:        opts.Previews,
-		metrics:         collector,
-		sandboxProbe:    opts.SandboxProbe,
-		loopBreaker:     sandbox.NewLoopBreaker(4, 60*time.Second),
-		packVersion:     opts.PackVersion,
-		codexVersion:    opts.CodexVersion,
-		agentKind:       agentKind,
-		defaultEngineID: defaultEngineID,
-		claudeVersion:   claudeVersion,
-		workers:         make(map[string]engine.Worker),
-		workerSigs:      make(map[string]workerLaunchSig),
-		activeTurns:     make(map[string]string),
-		approvalMap:     make(map[string]string),
-		bridgeTurnUsage: make(map[string]bool),
-		agents:          make(map[string]map[string]*protocol.AgentRecord),
-		agentCancels:    make(map[string]context.CancelFunc),
-		mux:             http.NewServeMux(),
+		cfg:                 opts.Config,
+		cfgPath:             opts.ConfigPath,
+		paths:               opts.Paths,
+		auth:                opts.Auth,
+		store:               opts.Store,
+		hub:                 opts.Hub,
+		vault:               opts.Vault,
+		tokens:              opts.Tokens,
+		bridge:              opts.Bridge,
+		proxyAddr:           opts.ProxyAddr,
+		updater:             opts.Updater,
+		engines:             opts.Engines,
+		notifier:            opts.Notifier,
+		previews:            opts.Previews,
+		metrics:             collector,
+		sandboxProbe:        opts.SandboxProbe,
+		loopBreaker:         sandbox.NewLoopBreaker(4, 60*time.Second),
+		packVersion:         opts.PackVersion,
+		codexVersion:        effectiveCodexVersion,
+		agentKind:           agentKind,
+		defaultEngineID:     defaultEngineID,
+		claudeVersion:       claudeVersion,
+		openCodeVersion:     openCodeVersion,
+		workers:             make(map[string]engine.Worker),
+		workerSigs:          make(map[string]workerLaunchSig),
+		activeTurns:         make(map[string]string),
+		pendingSteerHandoff: make(map[string]string),
+		approvalMap:         make(map[string]string),
+		bridgeTurnUsage:     make(map[string]bool),
+		agents:              make(map[string]map[string]*protocol.AgentRecord),
+		agentCancels:        make(map[string]context.CancelFunc),
+		mux:                 http.NewServeMux(),
 	}
 
 	s.killSwitch = sandbox.NewKillSwitch(sandbox.KillCallbacks{
@@ -230,10 +246,15 @@ func NewServer(opts Options) *Server {
 		})
 		if st := s.updater.Status(); st.AgentKind == "" {
 			cliVer := s.codexVersion
-			if s.agentKind == config.AgentKindClaude {
+			switch s.agentKind {
+			case config.AgentKindClaude:
 				cliVer = s.claudeVersion
+			case config.AgentKindOpenCode:
+				cliVer = s.openCodeVersion
 			}
 			s.updater.SetAgentRuntimeInfo(s.agentKind, cliVer, s.claudeVersion)
+		} else if st.AgentKind == config.AgentKindOpenCode && st.OpenCodeVersion == "" && s.openCodeVersion != "" {
+			s.updater.SetOpenCodeVersion(s.openCodeVersion)
 		}
 	}
 	s.registerRoutes()
@@ -262,10 +283,15 @@ func (s *Server) Handler() http.Handler {
 
 // Shutdown cleanly closes all running engine workers, stops metrics collection, and flushes the Hub.
 func (s *Server) Shutdown(ctx context.Context) {
+	s.draining.Store(true)
+	s.workMu.Lock()
+	s.shuttingDown = true
+	s.workMu.Unlock()
 	if s.metrics != nil {
 		s.metrics.Close()
 	}
 	_ = s.hardKillAll(ctx)
+	s.dispatchWg.Wait()
 	s.hub.Close()
 }
 
@@ -411,11 +437,19 @@ func resolveServerAgentKind(opts Options) string {
 		(opts.Config != nil && strings.EqualFold(strings.TrimSpace(opts.Config.DefaultEngine), engine.EngineClaudeCode)) {
 		return config.AgentKindClaude
 	}
+	if strings.EqualFold(strings.TrimSpace(opts.DefaultEngineID), engine.EngineOpenCode) ||
+		(opts.Config != nil && strings.EqualFold(strings.TrimSpace(opts.Config.DefaultEngine), engine.EngineOpenCode)) {
+		return config.AgentKindOpenCode
+	}
 	if opts.Engines != nil {
 		_, hasClaude := opts.Engines.Get(engine.EngineClaudeCode)
+		_, hasOpenCode := opts.Engines.Get(engine.EngineOpenCode)
 		_, hasCodex := opts.Engines.Get(engine.EngineCodexAppServer)
-		if hasClaude && !hasCodex {
+		if hasClaude && !hasCodex && !hasOpenCode {
 			return config.AgentKindClaude
+		}
+		if hasOpenCode && !hasCodex && !hasClaude {
+			return config.AgentKindOpenCode
 		}
 	}
 	return config.AgentKindCodex
@@ -425,22 +459,33 @@ func (s *Server) activeAgentCLIVersion(packSt updater.PackStatus) string {
 	if v := strings.TrimSpace(packSt.AgentCLIVersion); v != "" {
 		return v
 	}
-	if s.agentKind == config.AgentKindClaude {
+	switch s.agentKind {
+	case config.AgentKindClaude:
 		return firstNonEmpty(packSt.ClaudeVersion, s.claudeVersion)
+	case config.AgentKindOpenCode:
+		return firstNonEmpty(packSt.OpenCodeVersion, s.openCodeVersion)
+	default:
+		return firstNonEmpty(packSt.CodexVersion, s.codexVersion)
 	}
-	return firstNonEmpty(packSt.CodexVersion, s.codexVersion)
 }
 
 func (s *Server) fallbackPackStatus(policy updater.UpdatePolicy) updater.PackStatus {
 	cliVer := s.codexVersion
-	if s.agentKind == config.AgentKindClaude {
+	codexVer := s.codexVersion
+	switch s.agentKind {
+	case config.AgentKindClaude:
 		cliVer = s.claudeVersion
+		codexVer = ""
+	case config.AgentKindOpenCode:
+		cliVer = s.openCodeVersion
+		codexVer = ""
 	}
 	return updater.PackStatus{
 		CurrentVersion:  s.packVersion,
-		CodexVersion:    s.codexVersion,
+		CodexVersion:    codexVer,
 		AgentKind:       s.agentKind,
 		ClaudeVersion:   s.claudeVersion,
+		OpenCodeVersion: s.openCodeVersion,
 		AgentCLIVersion: cliVer,
 		Channel:         policy.Channel,
 		ProtocolVersion: protocol.ProtocolVersion,
@@ -519,11 +564,17 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		if packSt.ClaudeVersion == "" {
 			packSt.ClaudeVersion = s.claudeVersion
 		}
+		if packSt.OpenCodeVersion == "" {
+			packSt.OpenCodeVersion = s.openCodeVersion
+		}
 		if packSt.AgentCLIVersion == "" {
 			packSt.AgentCLIVersion = s.activeAgentCLIVersion(packSt)
 		}
 	} else {
 		packSt = s.fallbackPackStatus(s.fallbackUpdatePolicy())
+	}
+	if s.agentKind != config.AgentKindCodex {
+		packSt.CodexVersion = ""
 	}
 
 	s.cfgMu.Lock()
@@ -538,6 +589,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 	enrichCancel()
 
 	claudeVer := firstNonEmpty(packSt.ClaudeVersion, s.claudeVersion)
+	openCodeVer := firstNonEmpty(packSt.OpenCodeVersion, s.openCodeVersion)
 	agentCLIVer := s.activeAgentCLIVersion(packSt)
 	features := []string{
 		"e2ee_sync_v1",
@@ -553,16 +605,23 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		"github_git_ops_v1",
 		"node_metrics_v1",
 		"storage_mgmt_v1",
-		"codex_slash_v1",
 		"auto_update_v1",
 		"file_download_v1",
 		"cloud_read_state_v1",
 		"agent_transcript_v1",
 		"codex_full_parity_v1",
 	}
+	_, hasCodex := s.engines.Get(engine.EngineCodexAppServer)
+	if s.agentKind == config.AgentKindCodex || hasCodex {
+		features = append(features, "codex_slash_v1")
+	}
 	_, hasClaude := s.engines.Get(engine.EngineClaudeCode)
 	if s.agentKind == config.AgentKindClaude || hasClaude {
 		features = append(features, "claude_code_v1")
+	}
+	_, hasOpenCode := s.engines.Get(engine.EngineOpenCode)
+	if s.agentKind == config.AgentKindOpenCode || hasOpenCode {
+		features = append(features, "opencode_v1")
 	}
 
 	return map[string]any{
@@ -574,6 +633,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		"default_engine_id":       s.defaultEngineID,
 		"codex_version":           packSt.CodexVersion,
 		"claude_version":          claudeVer,
+		"opencode_version":        openCodeVer,
 		"agent_cli_version":       agentCLIVer,
 		"available_pack_version":  packSt.AvailableVersion,
 		"security_tier":           string(s.sandboxProbe.Tier),
@@ -637,6 +697,12 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/agents/{aid}/cancel", s.requireAuth(s.handleCancelSessionAgent))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/attachments", s.requireAuth(s.handleUploadSessionAttachment))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/turns", s.requireAuth(s.handleStartTurnREST))
+	s.mux.HandleFunc("GET /api/v1/sessions/{sid}/queue", s.requireAuth(s.handleListQueueREST))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/queue", s.requireAuth(s.handleEnqueueQueueREST))
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{sid}/queue/{qid}", s.requireAuth(s.handleEditQueueREST))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/queue/{qid}/pop", s.requireAuth(s.handlePopQueueREST))
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{sid}/queue/{qid}", s.requireAuth(s.handleDeleteQueueREST))
+	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/queue/{qid}/steer", s.requireAuth(s.handleSteerQueueREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/steer", s.requireAuth(s.handleSteerREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/interrupt", s.requireAuth(s.handleInterruptREST))
 	s.mux.HandleFunc("POST /api/v1/sessions/{sid}/fork", s.requireAuth(s.handleForkREST))
@@ -843,7 +909,7 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 			clientMsgID = p.ClientMsgID
 		}
 		images := mergeUniqueStrings(p.Images, p.Attachments)
-		return s.startTurnWithTier(ctx, p.SessionID, prompt, images, modelRef, p.ReasoningEffort, p.ExecutionTier, p.ApprovalPolicy, clientMsgID)
+		return s.startTurnOrEnqueue(ctx, p.SessionID, prompt, images, modelRef, p.ReasoningEffort, p.ExecutionTier, p.ApprovalPolicy, clientMsgID)
 
 	case "turn.steer":
 		var p struct {
@@ -854,7 +920,163 @@ func (s *Server) dispatchRPC(ctx context.Context, deviceID string, frame protoco
 		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
 			return nil, errors.New("session_id is required")
 		}
-		return map[string]any{"ok": true}, s.steerSession(ctx, p.SessionID, p.TurnID, p.Text)
+		return s.steerSessionWithMode(ctx, p.SessionID, p.TurnID, p.Text)
+
+	case "queue.list":
+		var p struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		if _, err := s.store.GetSession(p.SessionID); err != nil {
+			return nil, err
+		}
+		items, err := s.store.ListQueuedMessages(p.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"session_id":   p.SessionID,
+			"items":        items,
+			"queued_count": len(items),
+		}, nil
+
+	case "queue.enqueue":
+		var p struct {
+			SessionID       string   `json:"session_id"`
+			Text            string   `json:"text"`
+			Prompt          string   `json:"prompt"`
+			Images          []string `json:"images"`
+			Attachments     []string `json:"attachments"`
+			ModelID         string   `json:"model_id"`
+			ModelRef        string   `json:"model_ref"`
+			ReasoningEffort string   `json:"reasoning_effort"`
+			ExecutionTier   string   `json:"execution_tier"`
+			ApprovalPolicy  string   `json:"approval_policy"`
+			ClientMsgID     string   `json:"client_msg_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" {
+			return nil, errors.New("session_id is required")
+		}
+		prompt := p.Prompt
+		if prompt == "" {
+			prompt = p.Text
+		}
+		modelRef := p.ModelRef
+		if modelRef == "" {
+			modelRef = p.ModelID
+		}
+		clientMsgID := frame.ClientMsgID
+		if clientMsgID == "" {
+			clientMsgID = p.ClientMsgID
+		}
+		images := mergeUniqueStrings(p.Images, p.Attachments)
+		item, items, err := s.enqueueSessionMessage(p.SessionID, prompt, images, modelRef, p.ReasoningEffort, p.ExecutionTier, p.ApprovalPolicy, clientMsgID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"queued":     true,
+			"session_id": p.SessionID,
+			"queue_item": item,
+			"items":      items,
+		}, nil
+
+	case "queue.edit":
+		var p struct {
+			SessionID       string    `json:"session_id"`
+			QueueID         string    `json:"queue_id"`
+			Prompt          *string   `json:"prompt"`
+			Text            *string   `json:"text"`
+			Images          *[]string `json:"images"`
+			Attachments     *[]string `json:"attachments"`
+			ModelRef        *string   `json:"model_ref"`
+			ModelID         *string   `json:"model_id"`
+			ReasoningEffort *string   `json:"reasoning_effort"`
+			ExecutionTier   *string   `json:"execution_tier"`
+			ApprovalPolicy  *string   `json:"approval_policy"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" || p.QueueID == "" {
+			return nil, errors.New("session_id and queue_id are required")
+		}
+		promptPtr := p.Prompt
+		if promptPtr == nil {
+			promptPtr = p.Text
+		}
+		imagesPtr := p.Images
+		if imagesPtr == nil {
+			imagesPtr = p.Attachments
+		}
+		modelRefPtr := p.ModelRef
+		if modelRefPtr == nil {
+			modelRefPtr = p.ModelID
+		}
+		item, items, err := s.editQueuedMessage(p.SessionID, p.QueueID, protocol.QueuePatch{
+			Prompt:          promptPtr,
+			Images:          imagesPtr,
+			ModelRef:        modelRefPtr,
+			ReasoningEffort: p.ReasoningEffort,
+			ExecutionTier:   p.ExecutionTier,
+			ApprovalPolicy:  p.ApprovalPolicy,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"session_id": p.SessionID,
+			"queue_item": item,
+			"items":      items,
+		}, nil
+
+	case "queue.pop":
+		var p struct {
+			SessionID string `json:"session_id"`
+			QueueID   string `json:"queue_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" || p.QueueID == "" {
+			return nil, errors.New("session_id and queue_id are required")
+		}
+		item, items, err := s.popQueuedMessage(p.SessionID, p.QueueID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"session_id": p.SessionID,
+			"queue_item": item,
+			"items":      items,
+		}, nil
+
+	case "queue.delete":
+		var p struct {
+			SessionID string `json:"session_id"`
+			QueueID   string `json:"queue_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" || p.QueueID == "" {
+			return nil, errors.New("session_id and queue_id are required")
+		}
+		item, items, err := s.deleteQueuedMessage(p.SessionID, p.QueueID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":         true,
+			"deleted":    true,
+			"session_id": p.SessionID,
+			"queue_id":   p.QueueID,
+			"queue_item": item,
+			"items":      items,
+		}, nil
+
+	case "queue.steer":
+		var p struct {
+			SessionID string `json:"session_id"`
+			QueueID   string `json:"queue_id"`
+		}
+		if err := json.Unmarshal(frame.Params, &p); err != nil || p.SessionID == "" || p.QueueID == "" {
+			return nil, errors.New("session_id and queue_id are required")
+		}
+		return s.steerQueuedMessage(ctx, p.SessionID, p.QueueID)
 
 	case "turn.interrupt":
 		var p struct {
@@ -1064,6 +1286,7 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	if approvalPolicy == "" {
 		approvalPolicy = s.cfg.DefaultApprovalPolicy
 	}
+	approvalPolicy = engine.NormalizeApprovalPolicy(approvalPolicy)
 	rawEffortExplicit := strings.TrimSpace(reasoningEffort) != ""
 	tierExplicitUltra := strings.EqualFold(strings.TrimSpace(executionTier), "ultra")
 	reasoningEffort = normalizeSessionEffort(reasoningEffort)
@@ -1139,6 +1362,13 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 			opts.ModelRef = &normalized
 		}
 	}
+	var updatedPolicy string
+	hasPolicyUpdate := false
+	if opts.ApprovalPolicy != nil {
+		updatedPolicy = engine.NormalizeApprovalPolicy(*opts.ApprovalPolicy)
+		opts.ApprovalPolicy = &updatedPolicy
+		hasPolicyUpdate = true
+	}
 	tierExplicitUltra := opts.ExecutionTier != nil && strings.EqualFold(strings.TrimSpace(*opts.ExecutionTier), "ultra")
 	if opts.ExecutionTier != nil {
 		t := engine.NormalizeExecutionTier(*opts.ExecutionTier)
@@ -1158,6 +1388,55 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 	updated, err := s.store.UpdateSessionFields(sessionID, opts)
 	if err != nil {
 		return nil, err
+	}
+	if hasPolicyUpdate {
+		// 1. Propagate live to active engine worker.
+		s.workMu.Lock()
+		w := s.workers[sessionID]
+		s.workMu.Unlock()
+		if apw, ok := w.(engine.ApprovalPolicyWorker); ok {
+			apw.SetApprovalPolicy(updatedPolicy)
+		}
+
+		// 2. Sync queued items whose explicit approval_policy differs from the new session policy.
+		if items, qErr := s.store.ListQueuedMessages(sessionID); qErr == nil {
+			changed := false
+			for _, qm := range items {
+				if strings.TrimSpace(qm.ApprovalPolicy) != "" && engine.NormalizeApprovalPolicy(qm.ApprovalPolicy) != updatedPolicy {
+					p := updatedPolicy
+					if _, uErr := s.store.UpdateQueuedMessage(sessionID, qm.QueueID, protocol.QueuePatch{ApprovalPolicy: &p}); uErr == nil {
+						changed = true
+					}
+				}
+			}
+			if changed {
+				if updatedItems, lErr := s.store.ListQueuedMessages(sessionID); lErr == nil {
+					s.publishQueueUpdated(sessionID, "edited", "", updatedItems)
+				}
+			}
+		}
+
+		// 3. Auto-resolve currently pending approvals matching the new policy.
+		if pending, pErr := s.store.ListPendingApprovals(sessionID); pErr == nil {
+			for _, pa := range pending {
+				if pa.Status != "pending" || pa.Kind == "user_input" {
+					continue
+				}
+				riskLvl := sandbox.RiskLevel(pa.RiskLevel)
+				if sandbox.ShouldAutoApprove(updatedPolicy, riskLvl) {
+					autoDec := "allow_once"
+					if sandbox.IsFullBypassPolicy(updatedPolicy) {
+						autoDec = "allow_session"
+					}
+					_ = s.respondApproval(context.Background(), pa.ApprovalID, sessionID, autoDec, "", "policy_auto")
+				} else if updatedPolicy == "plan" && riskLvl != sandbox.RiskL0 {
+					_ = s.respondApproval(context.Background(), pa.ApprovalID, sessionID, "deny", "Plan mode enabled", "policy_plan")
+				}
+			}
+		}
+		if refreshed, rErr := s.store.GetSession(sessionID); rErr == nil && refreshed != nil {
+			updated = refreshed
+		}
 	}
 	if opts.Archived != nil && *opts.Archived {
 		_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionArchived, map[string]any{
@@ -1186,10 +1465,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	}
 	providerID, modelID := s.resolveProviderAndModel(effectiveRef)
 
-	effectivePolicy := strings.TrimSpace(approvalPolicyOverride)
-	if effectivePolicy == "" {
-		effectivePolicy = sess.ApprovalPolicy
-	}
+	effectivePolicy := engine.NormalizeApprovalPolicy(firstNonEmpty(approvalPolicyOverride, sess.ApprovalPolicy))
 	effectiveTier := engine.NormalizeExecutionTier(firstNonEmpty(executionTierOverride, sess.ExecutionTier))
 	rawEffort := strings.ToLower(strings.TrimSpace(reasoningEffortOverride))
 	if rawEffort == "" {
@@ -1203,6 +1479,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 
 	wantSig := workerLaunchSig{
 		providerID:      providerID,
+		approvalPolicy:  effectivePolicy,
 		sandboxClass:    sandboxClass,
 		executionTier:   effectiveTier,
 		reasoningEffort: normalizedEffort,
@@ -1212,7 +1489,8 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	existing, hasExisting := s.workers[sess.SessionID]
 	prevSig := s.workerSigs[sess.SessionID]
 	sameProvider := providerID == "" || prevSig.providerID == "" || prevSig.providerID == providerID
-	sameConfig := prevSig.sandboxClass == wantSig.sandboxClass &&
+	sameConfig := prevSig.approvalPolicy == wantSig.approvalPolicy &&
+		prevSig.sandboxClass == wantSig.sandboxClass &&
 		prevSig.executionTier == wantSig.executionTier &&
 		prevSig.reasoningEffort == wantSig.reasoningEffort
 	tokenValid := true
@@ -1307,7 +1585,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	s.syncSkillsToCodexHome(codexHome, sess.WorkspaceID)
 
 	var codexBin string
-	if sess.EngineID != engine.EngineClaudeCode {
+	if sess.EngineID != engine.EngineClaudeCode && sess.EngineID != engine.EngineOpenCode {
 		cand := filepath.Join(s.paths.CurrentLink, "bin", "codex")
 		if _, err := os.Stat(cand); err == nil {
 			codexBin = cand
@@ -1373,7 +1651,297 @@ func (s *Server) startTurn(ctx context.Context, sessionID, prompt string, images
 	return s.startTurnWithTier(ctx, sessionID, prompt, images, modelRef, reasoningEffort, "", approvalPolicy, clientMsgID)
 }
 
+func (s *Server) publishQueueUpdated(sessionID, action, queueID string, items []protocol.QueuedMessage) {
+	if s.hub == nil {
+		return
+	}
+	if items == nil {
+		items = []protocol.QueuedMessage{}
+	}
+	payload := map[string]any{
+		"session_id": sessionID,
+		"action":     action,
+		"items":      items,
+		"count":      len(items),
+	}
+	if queueID != "" {
+		payload["queue_id"] = queueID
+	}
+	_, _ = s.hub.Publish(sessionID, "", "", protocol.EventQueueUpdated, payload)
+}
+
+func (s *Server) normalizeQueueModelRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	pID, mID := s.resolveProviderAndModel(ref)
+	if pID != "" && mID != "" {
+		return pID + "/" + mID
+	}
+	return ref
+}
+
+func (s *Server) enqueueSessionMessage(sessionID, prompt string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string) (*protocol.QueuedMessage, []protocol.QueuedMessage, error) {
+	if _, err := s.store.GetSession(sessionID); err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+		return nil, nil, errors.New("prompt or images is required")
+	}
+	normModel := s.normalizeQueueModelRef(modelRef)
+	normEffort := ""
+	if strings.TrimSpace(reasoningEffort) != "" {
+		normEffort = normalizeSessionEffort(reasoningEffort)
+	}
+	normTier := ""
+	if strings.TrimSpace(executionTier) != "" {
+		normTier = engine.NormalizeExecutionTier(executionTier)
+	}
+	item, err := s.store.EnqueueMessage(protocol.QueuedMessage{
+		SessionID:       sessionID,
+		ClientMsgID:     strings.TrimSpace(clientMsgID),
+		Prompt:          prompt,
+		Images:          images,
+		ModelRef:        normModel,
+		ReasoningEffort: normEffort,
+		ExecutionTier:   normTier,
+		ApprovalPolicy:  strings.TrimSpace(approvalPolicy),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := s.store.ListQueuedMessages(sessionID)
+	if err != nil {
+		items = []protocol.QueuedMessage{*item}
+	}
+	s.publishQueueUpdated(sessionID, "enqueued", item.QueueID, items)
+	s.publishSessionUpdated(sessionID)
+	return item, items, nil
+}
+
+func (s *Server) editQueuedMessage(sessionID, queueID string, patch protocol.QueuePatch) (*protocol.QueuedMessage, []protocol.QueuedMessage, error) {
+	existing, err := s.store.GetQueuedMessage(sessionID, queueID)
+	if err != nil {
+		return nil, nil, err
+	}
+	finalPrompt := existing.Prompt
+	if patch.Prompt != nil {
+		finalPrompt = *patch.Prompt
+	}
+	finalImages := existing.Images
+	if patch.Images != nil {
+		finalImages = *patch.Images
+	}
+	if strings.TrimSpace(finalPrompt) == "" && len(finalImages) == 0 {
+		return nil, nil, errors.New("prompt or images is required")
+	}
+	if patch.ModelRef != nil {
+		norm := s.normalizeQueueModelRef(*patch.ModelRef)
+		patch.ModelRef = &norm
+	}
+	if patch.ReasoningEffort != nil && strings.TrimSpace(*patch.ReasoningEffort) != "" {
+		norm := normalizeSessionEffort(*patch.ReasoningEffort)
+		patch.ReasoningEffort = &norm
+	}
+	if patch.ExecutionTier != nil && strings.TrimSpace(*patch.ExecutionTier) != "" {
+		norm := engine.NormalizeExecutionTier(*patch.ExecutionTier)
+		patch.ExecutionTier = &norm
+	}
+	if patch.ApprovalPolicy != nil {
+		norm := strings.TrimSpace(*patch.ApprovalPolicy)
+		patch.ApprovalPolicy = &norm
+	}
+	updated, err := s.store.UpdateQueuedMessage(sessionID, queueID, patch)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, err := s.store.ListQueuedMessages(sessionID)
+	if err != nil {
+		items = []protocol.QueuedMessage{*updated}
+	}
+	s.publishQueueUpdated(sessionID, "edited", updated.QueueID, items)
+	s.publishSessionUpdated(sessionID)
+	return updated, items, nil
+}
+
+func (s *Server) popQueuedMessage(sessionID, queueID string) (*protocol.QueuedMessage, []protocol.QueuedMessage, error) {
+	popped, remaining, err := s.store.DeleteQueuedMessage(sessionID, queueID)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.publishQueueUpdated(sessionID, "popped", queueID, remaining)
+	s.publishSessionUpdated(sessionID)
+	return popped, remaining, nil
+}
+
+func (s *Server) deleteQueuedMessage(sessionID, queueID string) (*protocol.QueuedMessage, []protocol.QueuedMessage, error) {
+	deleted, remaining, err := s.store.DeleteQueuedMessage(sessionID, queueID)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.publishQueueUpdated(sessionID, "deleted", queueID, remaining)
+	s.publishSessionUpdated(sessionID)
+	return deleted, remaining, nil
+}
+
+func (s *Server) steerQueuedMessage(ctx context.Context, sessionID, queueID string) (map[string]any, error) {
+	item, remaining, err := s.store.DeleteQueuedMessage(sessionID, queueID)
+	if err != nil {
+		return nil, err
+	}
+	s.publishQueueUpdated(sessionID, "steered", queueID, remaining)
+	s.publishSessionUpdated(sessionID)
+
+	res, err := s.steerOrResumeSession(ctx, sessionID, "", item.Prompt, item.Images, item.ModelRef, item.ReasoningEffort, item.ExecutionTier, item.ApprovalPolicy, item.ClientMsgID, true)
+	if err != nil {
+		if _, rErr := s.store.RequeueMessageFront(*item); rErr == nil {
+			restored, _ := s.store.ListQueuedMessages(sessionID)
+			s.publishQueueUpdated(sessionID, "enqueued", item.QueueID, restored)
+			s.publishSessionUpdated(sessionID)
+		}
+		return nil, err
+	}
+
+	out := map[string]any{
+		"ok":         true,
+		"steered":    true,
+		"session_id": sessionID,
+		"queue_id":   queueID,
+		"items":      remaining,
+		"mode":       res["mode"],
+	}
+	if tid, ok := res["turn_id"]; ok && tid != nil {
+		out["turn_id"] = tid
+	}
+	if itid, ok := res["interrupted_turn_id"]; ok && itid != nil {
+		out["interrupted_turn_id"] = itid
+	}
+	return out, nil
+}
+
+func (s *Server) tryDispatchNextQueuedTurn(sessionID string) {
+	s.workMu.Lock()
+	if s.draining.Load() || s.shuttingDown || s.activeTurns[sessionID] != "" || s.pendingSteerHandoff[sessionID] != "" {
+		s.workMu.Unlock()
+		return
+	}
+	reservedTurnID := "trn_" + uuid.NewString()
+	s.activeTurns[sessionID] = reservedTurnID
+	s.workMu.Unlock()
+
+	next, remaining, err := s.store.PopNextQueuedMessage(sessionID)
+	if err != nil || next == nil {
+		s.workMu.Lock()
+		if s.activeTurns[sessionID] == reservedTurnID {
+			delete(s.activeTurns, sessionID)
+		}
+		s.workMu.Unlock()
+		return
+	}
+
+	s.publishQueueUpdated(sessionID, "dispatched", next.QueueID, remaining)
+	s.publishSessionUpdated(sessionID)
+
+	s.workMu.Lock()
+	if s.shuttingDown || s.draining.Load() {
+		if s.activeTurns[sessionID] == reservedTurnID {
+			delete(s.activeTurns, sessionID)
+		}
+		s.workMu.Unlock()
+		if _, rErr := s.store.RequeueMessageFront(*next); rErr == nil {
+			items, _ := s.store.ListQueuedMessages(sessionID)
+			s.publishQueueUpdated(sessionID, "enqueued", next.QueueID, items)
+			s.publishSessionUpdated(sessionID)
+		}
+		return
+	}
+	s.dispatchWg.Add(1)
+	s.workMu.Unlock()
+
+	go func(item protocol.QueuedMessage, turnID string) {
+		defer s.dispatchWg.Done()
+		_, err := s.startTurnReserved(context.Background(), turnID, item.SessionID, item.Prompt, item.Images, item.ModelRef, item.ReasoningEffort, item.ExecutionTier, item.ApprovalPolicy, item.ClientMsgID)
+		if err != nil {
+			s.workMu.Lock()
+			if s.activeTurns[item.SessionID] == turnID {
+				delete(s.activeTurns, item.SessionID)
+			}
+			s.workMu.Unlock()
+			if _, rErr := s.store.RequeueMessageFront(item); rErr == nil {
+				items, _ := s.store.ListQueuedMessages(item.SessionID)
+				s.publishQueueUpdated(item.SessionID, "enqueued", item.QueueID, items)
+				s.publishSessionUpdated(item.SessionID)
+			}
+			_, _ = s.hub.Publish(item.SessionID, "", "", protocol.EventSystemNotice, map[string]any{
+				"severity": "warning",
+				"code":     "queue_dispatch_failed",
+				"message":  fmt.Sprintf("Failed to dispatch queued message %s: %v", item.QueueID, err),
+			})
+		}
+	}(*next, reservedTurnID)
+}
+
+func (s *Server) startTurnOrEnqueue(ctx context.Context, sessionID, prompt string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string) (map[string]any, error) {
+	if s.draining.Load() {
+		return nil, errors.New("node is draining for upgrade; new turns temporarily paused")
+	}
+	if _, err := s.store.GetSession(sessionID); err != nil {
+		return nil, err
+	}
+
+	s.workMu.Lock()
+	busy := s.activeTurns[sessionID] != "" || s.pendingSteerHandoff[sessionID] != ""
+	if !busy {
+		reservedTurnID := "trn_" + uuid.NewString()
+		s.activeTurns[sessionID] = reservedTurnID
+		s.workMu.Unlock()
+		res, err := s.startTurnReserved(ctx, reservedTurnID, sessionID, prompt, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+		if err != nil {
+			s.workMu.Lock()
+			if s.activeTurns[sessionID] == reservedTurnID {
+				delete(s.activeTurns, sessionID)
+			}
+			s.workMu.Unlock()
+			return nil, err
+		}
+		return res, nil
+	}
+	s.workMu.Unlock()
+
+	item, items, err := s.enqueueSessionMessage(sessionID, prompt, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"queued":     true,
+		"queue_item": item,
+		"items":      items,
+		"session_id": sessionID,
+	}, nil
+}
+
 func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string) (map[string]any, error) {
+	if s.draining.Load() {
+		return nil, errors.New("node is draining for upgrade; new turns temporarily paused")
+	}
+	turnID := "trn_" + uuid.NewString()
+	s.workMu.Lock()
+	s.activeTurns[sessionID] = turnID
+	s.workMu.Unlock()
+	res, err := s.startTurnReserved(ctx, turnID, sessionID, prompt, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+	if err != nil {
+		s.workMu.Lock()
+		if s.activeTurns[sessionID] == turnID {
+			delete(s.activeTurns, sessionID)
+		}
+		s.workMu.Unlock()
+		return nil, err
+	}
+	return res, nil
+}
+
+func (s *Server) startTurnReserved(ctx context.Context, turnID, sessionID, prompt string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string) (map[string]any, error) {
 	if s.draining.Load() {
 		return nil, errors.New("node is draining for upgrade; new turns temporarily paused")
 	}
@@ -1392,10 +1960,7 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 		resolvedRef = providerID + "/" + modelID
 	}
 
-	effectivePolicy := strings.TrimSpace(approvalPolicy)
-	if effectivePolicy == "" {
-		effectivePolicy = sess.ApprovalPolicy
-	}
+	effectivePolicy := engine.NormalizeApprovalPolicy(firstNonEmpty(approvalPolicy, sess.ApprovalPolicy))
 	effortExplicit := strings.TrimSpace(reasoningEffort) != ""
 	tierExplicit := strings.TrimSpace(executionTier) != ""
 	tierExplicitUltra := strings.EqualFold(strings.TrimSpace(executionTier), "ultra")
@@ -1447,7 +2012,9 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 		}
 	}
 
-	turnID := "trn_" + uuid.NewString()
+	if turnID == "" {
+		turnID = "trn_" + uuid.NewString()
+	}
 
 	var workPath string
 	if ws, err := s.resolveWorkspace(sess.WorkspaceID); err == nil {
@@ -1519,7 +2086,9 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 	})
 	if err != nil {
 		s.workMu.Lock()
-		delete(s.activeTurns, sessionID)
+		if s.activeTurns[sessionID] == turnID {
+			delete(s.activeTurns, sessionID)
+		}
 		s.workMu.Unlock()
 		s.finishTurnAgents(sessionID, turnID, false, err.Error())
 		_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateError, "")
@@ -1529,7 +2098,10 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 		s.publishSessionUpdated(sessionID)
 		return nil, err
 	}
-	if actualTurnID != "" && actualTurnID != turnID {
+	if actualTurnID == "" {
+		actualTurnID = turnID
+	}
+	if actualTurnID != turnID {
 		s.workMu.Lock()
 		if s.activeTurns[sessionID] == turnID {
 			s.activeTurns[sessionID] = actualTurnID
@@ -1547,16 +2119,171 @@ func (s *Server) startTurnWithTier(ctx context.Context, sessionID, prompt string
 }
 
 func (s *Server) steerSession(ctx context.Context, sessionID, turnID, text string) error {
+	_, err := s.steerSessionWithMode(ctx, sessionID, turnID, text)
+	return err
+}
+
+func (s *Server) steerSessionWithMode(ctx context.Context, sessionID, turnID, text string) (map[string]any, error) {
+	return s.steerOrResumeSession(ctx, sessionID, turnID, text, nil, "", "", "", "", "", false)
+}
+
+func isTurnAlreadyFinishedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no active turn") ||
+		strings.Contains(msg, "not running") ||
+		strings.Contains(msg, "already completed") ||
+		strings.Contains(msg, "already finished") ||
+		strings.Contains(msg, "turn finished") ||
+		strings.Contains(msg, "unknown turn") ||
+		strings.Contains(msg, "turn not found")
+}
+
+func (s *Server) steerOrResumeSession(ctx context.Context, sessionID, turnID, text string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string, startIfIdle bool) (map[string]any, error) {
 	s.workMu.Lock()
-	w, ok := s.workers[sessionID]
-	if turnID == "" {
-		turnID = s.activeTurns[sessionID]
+	w, hasWorker := s.workers[sessionID]
+	activeTurnID := turnID
+	if activeTurnID == "" {
+		activeTurnID = s.activeTurns[sessionID]
 	}
 	s.workMu.Unlock()
-	if !ok {
-		return errors.New("no active worker for session")
+
+	if !hasWorker || w == nil {
+		if startIfIdle {
+			res, err := s.startTurnWithTier(ctx, sessionID, text, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"ok":         true,
+				"steered":    true,
+				"mode":       "started",
+				"session_id": sessionID,
+				"turn_id":    res["turn_id"],
+			}, nil
+		}
+		return nil, errors.New("no active worker for session")
 	}
-	return w.SteerTurn(ctx, turnID, text)
+
+	supportsNativeSteer := false
+	if ad, ok := s.engines.Get(w.EngineID()); ok && ad.Capabilities().MidTurnSteer {
+		supportsNativeSteer = true
+	}
+
+	if activeTurnID == "" {
+		if startIfIdle {
+			res, err := s.startTurnWithTier(ctx, sessionID, text, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"ok":         true,
+				"steered":    true,
+				"mode":       "started",
+				"session_id": sessionID,
+				"turn_id":    res["turn_id"],
+			}, nil
+		}
+		if supportsNativeSteer {
+			if err := w.SteerTurn(ctx, turnID, text); err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"ok":         true,
+				"steered":    true,
+				"mode":       "native",
+				"session_id": sessionID,
+				"turn_id":    turnID,
+			}, nil
+		}
+		return nil, errors.New("no active turn to steer")
+	}
+
+	if supportsNativeSteer {
+		err := w.SteerTurn(ctx, activeTurnID, text)
+		if err == nil {
+			return map[string]any{
+				"ok":         true,
+				"steered":    true,
+				"mode":       "native",
+				"session_id": sessionID,
+				"turn_id":    activeTurnID,
+			}, nil
+		}
+		s.workMu.Lock()
+		turnEnded := s.activeTurns[sessionID] == "" || s.activeTurns[sessionID] != activeTurnID
+		if turnEnded || isTurnAlreadyFinishedError(err) {
+			if s.activeTurns[sessionID] == activeTurnID {
+				delete(s.activeTurns, sessionID)
+			}
+			s.workMu.Unlock()
+			res, startErr := s.startTurnWithTier(ctx, sessionID, text, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+			if startErr != nil {
+				return nil, startErr
+			}
+			return map[string]any{
+				"ok":         true,
+				"steered":    true,
+				"mode":       "started",
+				"session_id": sessionID,
+				"turn_id":    res["turn_id"],
+			}, nil
+		}
+		s.workMu.Unlock()
+		return nil, err
+	}
+
+	// Server-coordinated interrupt-and-resume steer for engines without native MidTurnSteer
+	// (e.g. claude-code, opencode, codex-exec, shell).
+	s.workMu.Lock()
+	s.pendingSteerHandoff[sessionID] = activeTurnID
+	s.workMu.Unlock()
+
+	if intErr := w.InterruptTurn(ctx, activeTurnID); intErr != nil {
+		s.workMu.Lock()
+		stillActive := s.activeTurns[sessionID] == activeTurnID
+		if stillActive {
+			if s.pendingSteerHandoff[sessionID] == activeTurnID {
+				delete(s.pendingSteerHandoff, sessionID)
+			}
+			s.workMu.Unlock()
+			return nil, intErr
+		}
+		s.workMu.Unlock()
+	}
+
+	s.workMu.Lock()
+	if s.activeTurns[sessionID] == activeTurnID {
+		delete(s.activeTurns, sessionID)
+	}
+	s.workMu.Unlock()
+
+	_, _ = s.hub.Publish(sessionID, activeTurnID, "", protocol.EventTurnSteered, map[string]any{
+		"text":    text,
+		"mode":    "interrupt_resume",
+		"turn_id": activeTurnID,
+	})
+
+	res, err := s.startTurnWithTier(ctx, sessionID, text, images, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID)
+	if err != nil {
+		s.workMu.Lock()
+		if s.pendingSteerHandoff[sessionID] == activeTurnID {
+			delete(s.pendingSteerHandoff, sessionID)
+		}
+		s.workMu.Unlock()
+		return nil, err
+	}
+
+	return map[string]any{
+		"ok":                  true,
+		"steered":             true,
+		"mode":                "interrupt_resume",
+		"session_id":          sessionID,
+		"turn_id":             res["turn_id"],
+		"interrupted_turn_id": activeTurnID,
+	}, nil
 }
 
 func (s *Server) interruptSession(ctx context.Context, sessionID string) error {
@@ -1564,6 +2291,7 @@ func (s *Server) interruptSession(ctx context.Context, sessionID string) error {
 	w, ok := s.workers[sessionID]
 	turnID := s.activeTurns[sessionID]
 	delete(s.activeTurns, sessionID)
+	delete(s.pendingSteerHandoff, sessionID)
 	s.workMu.Unlock()
 	if !ok {
 		return nil
@@ -1584,6 +2312,7 @@ func (s *Server) hardKillSession(_ context.Context, sessionID string) error {
 	delete(s.workers, sessionID)
 	delete(s.workerSigs, sessionID)
 	delete(s.activeTurns, sessionID)
+	delete(s.pendingSteerHandoff, sessionID)
 	s.workMu.Unlock()
 
 	s.agentsMu.Lock()
@@ -1690,8 +2419,11 @@ func (s *Server) compactSession(ctx context.Context, sessionID string) (map[stri
 	if cw, ok := w.(engine.CompactableWorker); ok {
 		if err := cw.CompactThread(ctx); err == nil {
 			msg := "Context compacted natively via Codex app-server."
-			if sess.EngineID == engine.EngineClaudeCode {
+			switch sess.EngineID {
+			case engine.EngineClaudeCode:
 				msg = "Context compacted natively via Claude Code."
+			case engine.EngineOpenCode:
+				msg = "Context compacted natively via OpenCode."
 			}
 			_, _ = s.hub.Publish(sessionID, "", "", protocol.EventSystemNotice, map[string]any{
 				"severity": "info",
@@ -1813,15 +2545,84 @@ func (s *Server) respondApprovalWithAnswers(ctx context.Context, approvalID, ses
 		return err
 	}
 	_ = s.store.ResolveApproval(approvalID, "resolved", decision, deviceID)
-	_ = s.store.UpdateSessionState(sessionID, protocol.SessionStateRunning, "")
+	nextState := protocol.SessionStateIdle
+	s.workMu.Lock()
+	hasActiveTurn := s.activeTurns[sessionID] != ""
+	delete(s.approvalMap, approvalID)
+	s.workMu.Unlock()
+	if hasActiveTurn {
+		nextState = protocol.SessionStateRunning
+	}
+	if remaining, rErr := s.store.ListPendingApprovals(sessionID); rErr == nil {
+		hasPendingApproval := false
+		hasPendingInput := false
+		for _, pa := range remaining {
+			if pa.Status != "pending" {
+				continue
+			}
+			if pa.Kind == "user_input" {
+				hasPendingInput = true
+			} else {
+				hasPendingApproval = true
+			}
+		}
+		if hasPendingApproval {
+			nextState = protocol.SessionStateWaitingApproval
+		} else if hasPendingInput {
+			nextState = protocol.SessionStateWaitingInput
+		}
+	}
+	_ = s.store.UpdateSessionState(sessionID, nextState, "")
 	_, _ = s.hub.Publish(sessionID, "", "", protocol.EventSessionStateChanged, map[string]any{
-		"state": protocol.SessionStateRunning,
+		"state": nextState,
 	})
 	s.publishSessionUpdated(sessionID)
 	return nil
 }
 
 func (s *Server) handleEngineApprovalRequest(req engine.ApprovalNotice) {
+	// Defense-in-depth against stale workers or race windows after a live policy switch.
+	if req.Kind != "user_input" {
+		if sess, err := s.store.GetSession(req.SessionID); err == nil && sess != nil {
+			normPolicy := engine.NormalizeApprovalPolicy(sess.ApprovalPolicy)
+			riskLvl := sandbox.RiskLevel(req.RiskLevel)
+			s.workMu.Lock()
+			w := s.workers[req.SessionID]
+			s.workMu.Unlock()
+			if w != nil {
+				if sandbox.ShouldAutoApprove(normPolicy, riskLvl) {
+					autoDec := "allow_once"
+					if sandbox.IsFullBypassPolicy(normPolicy) {
+						autoDec = "allow_session"
+					}
+					if err := w.ResolveApproval(context.Background(), req.ApprovalID, autoDec, ""); err == nil {
+						_, _ = s.hub.Publish(req.SessionID, req.TurnID, "", protocol.EventApprovalResolved, map[string]any{
+							"approval_id": req.ApprovalID,
+							"kind":        req.Kind,
+							"method":      req.Method,
+							"risk_level":  req.RiskLevel,
+							"decision":    autoDec,
+							"resolved_by": "policy_auto",
+						})
+						return
+					}
+				} else if normPolicy == "plan" && riskLvl != sandbox.RiskL0 {
+					if err := w.ResolveApproval(context.Background(), req.ApprovalID, "deny", "Plan mode enabled"); err == nil {
+						_, _ = s.hub.Publish(req.SessionID, req.TurnID, "", protocol.EventApprovalResolved, map[string]any{
+							"approval_id": req.ApprovalID,
+							"kind":        req.Kind,
+							"method":      req.Method,
+							"risk_level":  req.RiskLevel,
+							"decision":    "deny",
+							"resolved_by": "policy_plan",
+						})
+						return
+					}
+				}
+			}
+		}
+	}
+
 	s.workMu.Lock()
 	s.approvalMap[req.ApprovalID] = req.SessionID
 	s.workMu.Unlock()
@@ -1910,7 +2711,7 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 	}
 
 	if ev.Type == protocol.EventUsageMetrics {
-		if src, _ := ev.Payload["source"].(string); src == "claude_code" {
+		if src, _ := ev.Payload["source"].(string); src == "claude_code" || src == "opencode" {
 			s.workMu.Lock()
 			bridgeSaw := s.bridgeTurnUsage[sessionID]
 			s.workMu.Unlock()
@@ -1998,7 +2799,27 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 
 	case protocol.EventTurnCompleted, protocol.EventTurnFailed, protocol.EventTurnInterrupted:
 		s.workMu.Lock()
-		delete(s.activeTurns, sessionID)
+		handoffTurnID := s.pendingSteerHandoff[sessionID]
+		curActive := s.activeTurns[sessionID]
+		if ev.Type == protocol.EventTurnInterrupted && handoffTurnID != "" && (ev.TurnID == "" || ev.TurnID == handoffTurnID) {
+			delete(s.pendingSteerHandoff, sessionID)
+			if curActive == handoffTurnID {
+				delete(s.activeTurns, sessionID)
+			}
+			s.workMu.Unlock()
+			return
+		}
+		suppressDrain := false
+		if handoffTurnID != "" {
+			if (ev.TurnID != "" && ev.TurnID == handoffTurnID) || (ev.TurnID == "" && (curActive == "" || curActive == handoffTurnID)) {
+				suppressDrain = true
+			} else {
+				delete(s.pendingSteerHandoff, sessionID)
+			}
+		}
+		if ev.TurnID == "" || curActive == "" || curActive == ev.TurnID {
+			delete(s.activeTurns, sessionID)
+		}
 		s.workMu.Unlock()
 
 		nextState := protocol.SessionStateIdle
@@ -2040,6 +2861,9 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 				Title: fmt.Sprintf("[%s] Work Turn %s", s.cfg.NodeName, strings.TrimPrefix(ev.Type, "turn.")),
 				Body:  "Your remote work session has finished.",
 			})
+		}
+		if ev.Type == protocol.EventTurnCompleted && !s.draining.Load() && !suppressDrain {
+			s.tryDispatchNextQueuedTurn(sessionID)
 		}
 	}
 }

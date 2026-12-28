@@ -1,8 +1,11 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:http/http.dart' as http;
 
 import '../ai/provider_config.dart';
+import '../core/net.dart';
 import '../core/util.dart';
 import '../data/database.dart';
 import '../data/settings.dart';
@@ -91,17 +94,24 @@ class WorkSessionController extends ChangeNotifier {
   final String Function(String ref)? _modelRefNormalizer;
   final void Function(String modelRef)? _onModelUsed;
 
+  static const Duration _kSessionSaveDebounce = Duration(milliseconds: 350);
+  static const Duration _kNotifyCoalesceInterval = Duration(milliseconds: 16);
+
   WorkSession _session;
   final List<WorkEvent> _events = [];
   final Set<int> _seenSeqs = {};
   final Set<String> _recordedUsageEventIds = {};
+  final WorkEventReducerAccumulator _reducerAccumulator = WorkEventReducerAccumulator();
   List<WorkOutboxItem> _pendingOutbox = const [];
+  List<WorkQueuedMessage> _cloudQueue = const [];
+  bool _hasLoadedCloudQueue = false;
   List<WorkAgentInfo> _remoteAgents = const [];
   List<WorkDiffFile> _remoteDiffs = const [];
   WorkDiffSummary? _remoteDiffSummary;
   bool _hasRemoteDiffs = false;
   WorkReducedState _state = const WorkReducedState();
   WorkReasoningEffort? _reasoningEffortOverride;
+  WorkApprovalPolicy? _approvalPolicyOverride;
   String? _lastError;
   bool _loaded = false;
   bool _hydratingState = false;
@@ -109,10 +119,15 @@ class WorkSessionController extends ChangeNotifier {
   bool _disposed = false;
   bool _flushingOutbox = false;
   Future<int>? _hydrating;
+  Timer? _sessionSaveTimer;
+  bool _sessionSaveDirty = false;
+  Timer? _notifyThrottleTimer;
+  bool _notifyPending = false;
 
   WorkSession get session => _session;
   List<WorkEvent> get events => List<WorkEvent>.unmodifiable(_events);
   List<WorkOutboxItem> get pendingOutbox => List<WorkOutboxItem>.unmodifiable(_pendingOutbox);
+  List<WorkQueuedMessage> get cloudQueue => List<WorkQueuedMessage>.unmodifiable(_cloudQueue);
   WorkReducedState get state => _state;
   String? get lastError => _lastError;
   bool get isLoaded => _loaded;
@@ -226,13 +241,19 @@ class WorkSessionController extends ChangeNotifier {
         ? remote.lastReadAtMs
         : (remote.lastReadAtMs > _session.lastReadAtMs ? remote.lastReadAtMs : _session.lastReadAtMs);
     final nextArchived = remote.archived;
+    final nextQueuedCount = _hasLoadedCloudQueue ? _cloudQueue.length : remote.queuedCount;
+    final pendingPolicy = _approvalPolicyOverride;
+    final nextApprovalPolicy = pendingPolicy ?? remote.approvalPolicy;
+    if (pendingPolicy != null && remote.approvalPolicy == pendingPolicy) {
+      _approvalPolicyOverride = null;
+    }
     final changed =
         _session.title != remote.title ||
         _session.workspacePath != remote.workspacePath ||
         _session.workspaceName != remote.workspaceName ||
         _session.gitBranch != remote.gitBranch ||
         _session.modelRef != remote.modelRef ||
-        _session.approvalPolicy != remote.approvalPolicy ||
+        _session.approvalPolicy != nextApprovalPolicy ||
         effortOrTierChanged ||
         _session.engineId != remote.engineId ||
         _session.pinned != remote.pinned ||
@@ -245,6 +266,7 @@ class WorkSessionController extends ChangeNotifier {
         _session.lastCompletedAtMs != nextLastCompletedAtMs ||
         _session.lastReadSeq != nextLastReadSeq ||
         _session.lastReadAtMs != nextLastReadAtMs ||
+        _session.queuedCount != nextQueuedCount ||
         _session.archived != nextArchived ||
         (_events.isEmpty && _session.state != remote.state);
     if (effortOrTierChanged) {
@@ -256,7 +278,7 @@ class WorkSessionController extends ChangeNotifier {
       gitBranch: remote.gitBranch,
       title: remote.title,
       modelRef: remote.modelRef,
-      approvalPolicy: remote.approvalPolicy,
+      approvalPolicy: nextApprovalPolicy,
       reasoningEffort: remote.reasoningEffort,
       executionTier: remote.executionTier,
       engineId: remote.engineId,
@@ -270,6 +292,7 @@ class WorkSessionController extends ChangeNotifier {
       lastCompletedAtMs: nextLastCompletedAtMs,
       lastReadSeq: nextLastReadSeq,
       lastReadAtMs: nextLastReadAtMs,
+      queuedCount: nextQueuedCount,
       archived: nextArchived,
       state: _events.isEmpty ? remote.state : _session.state,
       updatedAt: remote.updatedAt.isAfter(_session.updatedAt) ? remote.updatedAt : _session.updatedAt,
@@ -329,6 +352,7 @@ class WorkSessionController extends ChangeNotifier {
 
     final List<WorkEvent> newEvents;
     List<WorkEvent>? replacedEvents;
+    final ephemeralQueueEvents = <WorkEvent>[];
     if (latestResetIndex >= 0) {
       final bySeq = <int, WorkEvent>{};
       for (var i = latestResetIndex; i < relevant.length; i++) {
@@ -344,15 +368,21 @@ class WorkSessionController extends ChangeNotifier {
     } else {
       newEvents = <WorkEvent>[];
       for (final event in relevant) {
+        if (event.type == 'queue.updated' && event.seq <= 0) {
+          ephemeralQueueEvents.add(event);
+          continue;
+        }
         if (_seenSeqs.add(event.seq)) {
           newEvents.add(event);
         }
       }
-      if (newEvents.isEmpty) return 0;
-      await _db.insertWorkEvents(newEvents);
+      if (newEvents.isEmpty && ephemeralQueueEvents.isEmpty) return 0;
+      if (newEvents.isNotEmpty) {
+        await _db.insertWorkEvents(newEvents);
+      }
     }
 
-    if (_disposed) return newEvents.length;
+    if (_disposed) return newEvents.length + ephemeralQueueEvents.length;
 
     // Clear confirmed offline outbox items when echoed back by the daemon.
     final echoedIds = <String>{};
@@ -362,12 +392,14 @@ class WorkSessionController extends ChangeNotifier {
         echoedIds.add(echoedClientMsgId);
       }
     }
+    var outboxChanged = false;
     if (echoedIds.isNotEmpty && _pendingOutbox.isNotEmpty) {
       final matchedIds = _pendingOutbox
           .where((item) => echoedIds.contains(item.clientMsgId))
           .map((item) => item.clientMsgId)
           .toSet();
       if (matchedIds.isNotEmpty) {
+        outboxChanged = true;
         for (final clientMsgId in matchedIds) {
           await _db.deleteWorkOutboxByClientMsgId(clientMsgId);
         }
@@ -375,8 +407,31 @@ class WorkSessionController extends ChangeNotifier {
       }
     }
 
-    // Attribute remote token usage into MewHub's unified usage_stats table with source='work'.
+    // Track cloud queue updates, diff invalidation, effort resets, and token usage attribution.
+    var queueChanged = false;
+    var needsQueueRefresh = false;
+    void applyQueueEvent(WorkEvent event) {
+      if (event.type == 'session.snapshot_reset' && event.payload.containsKey('queued_messages')) {
+        final raw = event.payload['queued_messages'];
+        final next = raw is List ? _parseQueueItems(raw) : const <WorkQueuedMessage>[];
+        _hasLoadedCloudQueue = true;
+        _cloudQueue = List<WorkQueuedMessage>.unmodifiable(next);
+        queueChanged = true;
+      } else if (event.type == 'queue.updated') {
+        final raw = event.payload['items'];
+        if (raw is List) {
+          final next = _parseQueueItems(raw);
+          _hasLoadedCloudQueue = true;
+          _cloudQueue = List<WorkQueuedMessage>.unmodifiable(next);
+          queueChanged = true;
+        } else {
+          needsQueueRefresh = true;
+        }
+      }
+    }
+
     for (final event in newEvents) {
+      applyQueueEvent(event);
       if (event.type == 'file.diff_updated' || event.type == 'file.diff' || event.type == 'session.snapshot_reset') {
         _hasRemoteDiffs = false;
       }
@@ -405,21 +460,40 @@ class WorkSessionController extends ChangeNotifier {
         }
       }
     }
+    for (final event in ephemeralQueueEvents) {
+      applyQueueEvent(event);
+    }
+    if (needsQueueRefresh) {
+      unawaited(refreshQueue());
+    }
 
-    if (_disposed) return newEvents.length;
+    if (_disposed) return newEvents.length + ephemeralQueueEvents.length;
     if (replacedEvents != null) {
       _events
         ..clear()
         ..addAll(replacedEvents);
-    } else {
+      _recomputeState();
+    } else if (newEvents.isNotEmpty) {
       _events.addAll(newEvents);
+      if (_reducerAccumulator.tryApplyIncremental(newEvents)) {
+        _rebuildStateFromAccumulator();
+      } else {
+        _recomputeState();
+      }
     }
-    _recomputeState();
 
-    var maxSeq = _session.lastAckedSeq;
-    var maxTsMs = _session.updatedAt.millisecondsSinceEpoch;
-    var nextCompletedSeq = _session.lastCompletedSeq;
-    var nextCompletedAtMs = _session.lastCompletedAtMs;
+    final prevSession = _session;
+    final isPureDeltaBatch =
+        replacedEvents == null &&
+        !outboxChanged &&
+        !queueChanged &&
+        newEvents.isNotEmpty &&
+        newEvents.every((e) => WorkEventReducer.isStreamingDeltaEvent(e.type));
+
+    var maxSeq = prevSession.lastAckedSeq;
+    var maxTsMs = prevSession.updatedAt.millisecondsSinceEpoch;
+    var nextCompletedSeq = prevSession.lastCompletedSeq;
+    var nextCompletedAtMs = prevSession.lastCompletedAtMs;
     for (final ev in newEvents) {
       if (ev.seq > maxSeq) maxSeq = ev.seq;
       if (ev.tsMs > maxTsMs) maxTsMs = ev.tsMs;
@@ -430,20 +504,20 @@ class WorkSessionController extends ChangeNotifier {
     }
     if (_state.lastSeq > maxSeq) maxSeq = _state.lastSeq;
 
-    var latestPreview = _session.lastPreview;
+    var latestPreview = prevSession.lastPreview;
     for (var i = _state.entries.length - 1; i >= 0; i--) {
       final entry = _state.entries[i];
       if (entry is AssistantMessageEntry && entry.text.trim().isNotEmpty) {
-        latestPreview = truncate(entry.text.trim().replaceAll(RegExp(r'\s+'), ' '), 120);
+        latestPreview = _extractPreview(entry.text);
         break;
       }
       if (entry is UserPromptEntry && entry.text.trim().isNotEmpty) {
-        latestPreview = truncate(entry.text.trim().replaceAll(RegExp(r'\s+'), ' '), 120);
+        latestPreview = _extractPreview(entry.text);
         break;
       }
     }
 
-    _session = _session.copyWith(
+    _session = prevSession.copyWith(
       state: _state.sessionState,
       lastAckedSeq: maxSeq,
       unreadApprovals: _state.pendingApprovals.length,
@@ -457,13 +531,34 @@ class WorkSessionController extends ChangeNotifier {
       deletions: totalDeletions,
       lastCompletedSeq: nextCompletedSeq,
       lastCompletedAtMs: nextCompletedAtMs,
+      queuedCount: _hasLoadedCloudQueue ? _cloudQueue.length : prevSession.queuedCount,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(maxTsMs),
     );
-    await _db.saveWorkSession(_session);
-    _syncBackgroundTask();
-    _onSessionChanged?.call(_session);
-    notifyListeners();
-    return newEvents.length;
+
+    final sessionHeaderChanged =
+        queueChanged ||
+        prevSession.state != _session.state ||
+        prevSession.title != _session.title ||
+        prevSession.modelRef != _session.modelRef ||
+        prevSession.activeAgentCount != _session.activeAgentCount ||
+        prevSession.filesChanged != _session.filesChanged ||
+        prevSession.additions != _session.additions ||
+        prevSession.deletions != _session.deletions ||
+        prevSession.unreadApprovals != _session.unreadApprovals ||
+        prevSession.lastCompletedSeq != _session.lastCompletedSeq ||
+        prevSession.queuedCount != _session.queuedCount;
+
+    if (isPureDeltaBatch && !sessionHeaderChanged) {
+      _scheduleDebouncedSessionSave();
+      _syncBackgroundTask();
+      _notifyCoalesced();
+    } else {
+      await _persistSessionNow();
+      _syncBackgroundTask();
+      _onSessionChanged?.call(_session);
+      _notifyImmediate();
+    }
+    return newEvents.length + ephemeralQueueEvents.length;
   }
 
   /// Downloads missing session event pages from the remote daemon into SQLite.
@@ -501,6 +596,17 @@ class WorkSessionController extends ChangeNotifier {
       if (!_disposed && totalApplied > 0 && transport.isConnected && cursor > 0) {
         unawaited(transport.sendAck(_session.id, cursor));
       }
+
+      if (!_disposed && transport.isConnected) {
+        try {
+          final q = await transport.fetchSessionQueue(_session.id);
+          if (!_disposed) {
+            await _applyCloudQueueUpdate(q, notify: false);
+          }
+        } catch (_) {
+          // Older daemons without /api/v1/sessions/:id/queue return 404/405.
+        }
+      }
       return totalApplied;
     } finally {
       _hydratingState = false;
@@ -508,9 +614,23 @@ class WorkSessionController extends ChangeNotifier {
     }
   }
 
-  /// Sends a new user prompt turn, queueing idempotently in SQLite `work_outbox`
-  /// with a UUIDv7 `client_msg_id` whenever the node is offline or unreachable.
-  Future<void> sendTurn(
+  /// Refreshes the remote server-persisted cloud queue for this session.
+  Future<void> refreshQueue() async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    try {
+      final items = await transport.fetchSessionQueue(_session.id);
+      if (!_disposed) {
+        await _applyCloudQueueUpdate(items);
+      }
+    } catch (_) {
+      // Safe no-op for older daemons without cloud queue endpoints.
+    }
+  }
+
+  /// Enqueues a follow-up turn onto the remote server's FIFO cloud queue,
+  /// falling back to the local offline outbox when disconnected.
+  Future<WorkQueuedMessage?> enqueueTurn(
     String prompt, {
     List<String> attachments = const [],
     String? modelRef,
@@ -519,7 +639,7 @@ class WorkSessionController extends ChangeNotifier {
     WorkApprovalPolicy? approvalPolicy,
   }) async {
     final trimmed = prompt.trim();
-    if (trimmed.isEmpty && attachments.isEmpty) return;
+    if (trimmed.isEmpty && attachments.isEmpty) return null;
     final effectivePrompt = trimmed.isNotEmpty ? trimmed : 'Inspect the attached image(s).';
     _lastError = null;
 
@@ -547,6 +667,130 @@ class WorkSessionController extends ChangeNotifier {
       _onModelUsed?.call(effectiveModel);
     }
 
+    await _maybeDeriveTitleAndBindModel(effectivePrompt, effectiveModel);
+
+    final transport = _transportProvider();
+    if (transport != null && transport.isConnected) {
+      try {
+        final res = await transport.enqueueSessionTurn(
+          _session.id,
+          prompt: effectivePrompt,
+          images: attachments,
+          modelRef: effectiveModel.isEmpty ? null : effectiveModel,
+          reasoningEffort: effectiveEffort,
+          executionTier: effectiveTier.wire,
+          approvalPolicy: approvalPolicy?.wire,
+          clientMsgId: clientMsgId,
+        );
+        if (!_disposed) {
+          await _applyCloudQueueUpdate(res.items);
+        }
+        return res.item;
+      } catch (e) {
+        if (e is ApiException && (e.status == 404 || e.status == 405)) {
+          // Graceful fallback for older daemons without /queue.
+          await _sendOrEnqueue(kind: 'turn.start', clientMsgId: clientMsgId, params: params);
+          return null;
+        }
+        _lastError = e.toString();
+        if (_isTransportDisconnectError(e, transportConnected: transport.isConnected)) {
+          await _sendOrEnqueue(kind: 'turn.start', clientMsgId: clientMsgId, params: params);
+          return null;
+        }
+        if (!_disposed) _notifyImmediate();
+        return null;
+      }
+    }
+
+    await _sendOrEnqueue(kind: 'turn.start', clientMsgId: clientMsgId, params: params);
+    return null;
+  }
+
+  /// Pops a queued cloud message back to the composer for re-editing.
+  Future<WorkQueuedMessage?> popQueuedMessage(String queueId) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return null;
+    _lastError = null;
+    try {
+      final res = await transport.popQueuedTurn(_session.id, queueId);
+      if (!_disposed) {
+        await _applyCloudQueueUpdate(res.items);
+      }
+      return res.item;
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) _notifyImmediate();
+      return null;
+    }
+  }
+
+  /// Edits a queued cloud message in place.
+  Future<void> editQueuedMessage(String queueId, {String? prompt, List<String>? images}) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    _lastError = null;
+    try {
+      final res = await transport.editQueuedTurn(_session.id, queueId, prompt: prompt, images: images);
+      if (!_disposed) {
+        await _applyCloudQueueUpdate(res.items);
+      }
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) _notifyImmediate();
+    }
+  }
+
+  /// Deletes a queued cloud message.
+  Future<void> deleteQueuedMessage(String queueId) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    _lastError = null;
+    try {
+      final items = await transport.deleteQueuedTurn(_session.id, queueId);
+      if (!_disposed) {
+        await _applyCloudQueueUpdate(items);
+      }
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) _notifyImmediate();
+    }
+  }
+
+  /// Promotes a queued cloud message into an immediate mid-turn steering instruction.
+  Future<void> steerQueuedMessage(String queueId) async {
+    final transport = _transportProvider();
+    if (_disposed || transport == null || !transport.isConnected) return;
+    _lastError = null;
+    try {
+      final items = await transport.steerQueuedTurn(_session.id, queueId);
+      if (!_disposed) {
+        await _applyCloudQueueUpdate(items);
+      }
+    } catch (e) {
+      _lastError = e.toString();
+      if (!_disposed) _notifyImmediate();
+    }
+  }
+
+  Future<void> _applyCloudQueueUpdate(List<WorkQueuedMessage> next, {bool notify = true}) async {
+    _hasLoadedCloudQueue = true;
+    _cloudQueue = List<WorkQueuedMessage>.unmodifiable(next);
+    if (_session.queuedCount != _cloudQueue.length) {
+      _session = _session.copyWith(queuedCount: _cloudQueue.length);
+      await _persistSessionNow();
+      _onSessionChanged?.call(_session);
+    }
+    if (notify && !_disposed) {
+      _notifyImmediate();
+    }
+  }
+
+  static List<WorkQueuedMessage> _parseQueueItems(List<dynamic> raw) => raw
+      .whereType<Map<dynamic, dynamic>>()
+      .map((e) => WorkQueuedMessage.fromJson(Map<String, dynamic>.from(e)))
+      .toList();
+
+  Future<void> _maybeDeriveTitleAndBindModel(String effectivePrompt, String effectiveModel) async {
     final shouldDeriveTitle = _session.title.trim().isEmpty;
     final shouldBindModel = _session.modelRef.trim().isEmpty && effectiveModel.isNotEmpty;
     if (shouldDeriveTitle || shouldBindModel) {
@@ -558,10 +802,66 @@ class WorkSessionController extends ChangeNotifier {
         modelRef: shouldBindModel ? effectiveModel : _session.modelRef,
         updatedAt: DateTime.now(),
       );
-      await _db.saveWorkSession(_session);
+      await _persistSessionNow();
       _onSessionChanged?.call(_session);
     }
+  }
 
+  /// Sends a new user prompt turn, queueing onto the server cloud queue when a
+  /// turn is actively running online, or queueing idempotently in SQLite
+  /// `work_outbox` with a UUIDv7 `client_msg_id` when offline.
+  Future<void> sendTurn(
+    String prompt, {
+    List<String> attachments = const [],
+    String? modelRef,
+    String? reasoningEffort,
+    WorkExecutionTier? executionTier,
+    WorkApprovalPolicy? approvalPolicy,
+  }) async {
+    final trimmed = prompt.trim();
+    if (trimmed.isEmpty && attachments.isEmpty) return;
+
+    final transport = _transportProvider();
+    if (isRunning && transport != null && transport.isConnected) {
+      await enqueueTurn(
+        prompt,
+        attachments: attachments,
+        modelRef: modelRef,
+        reasoningEffort: reasoningEffort,
+        executionTier: executionTier,
+        approvalPolicy: approvalPolicy,
+      );
+      return;
+    }
+
+    final effectivePrompt = trimmed.isNotEmpty ? trimmed : 'Inspect the attached image(s).';
+    _lastError = null;
+
+    final clientMsgId = newUuidV7();
+    final effectiveModel = _normalizeModelRef(modelRef ?? _session.modelRef);
+    final effectivePolicy = approvalPolicy ?? _session.approvalPolicy;
+    final effectiveEffort = (reasoningEffort != null && reasoningEffort.trim().isNotEmpty)
+        ? reasoningEffort.trim()
+        : _session.reasoningEffort.wire;
+    final resolvedEffort = WorkReasoningEffort.fromWire(effectiveEffort, _session.reasoningEffort);
+    final effectiveTier = executionTier ?? (resolvedEffort.isUltra ? WorkExecutionTier.ultra : _session.executionTier);
+    final params = <String, dynamic>{
+      'session_id': _session.id,
+      'client_msg_id': clientMsgId,
+      'prompt': effectivePrompt,
+      if (attachments.isNotEmpty) 'attachments': attachments,
+      if (attachments.isNotEmpty) 'images': attachments,
+      if (effectiveModel.isNotEmpty) 'model_ref': effectiveModel,
+      'reasoning_effort': effectiveEffort,
+      'execution_tier': effectiveTier.wire,
+      'approval_policy': effectivePolicy.wire,
+    };
+
+    if (effectiveModel.isNotEmpty) {
+      _onModelUsed?.call(effectiveModel);
+    }
+
+    await _maybeDeriveTitleAndBindModel(effectivePrompt, effectiveModel);
     await _sendOrEnqueue(kind: 'turn.start', clientMsgId: clientMsgId, params: params);
   }
 
@@ -647,14 +947,40 @@ class WorkSessionController extends ChangeNotifier {
 
   /// Updates the session's default approval policy and persists it.
   Future<void> updateApprovalPolicy(WorkApprovalPolicy policy) async {
+    final previousPolicy = _session.approvalPolicy;
+    _lastError = null;
+    _approvalPolicyOverride = policy;
     _session = _session.copyWith(approvalPolicy: policy, updatedAt: DateTime.now());
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
+    final params = <String, dynamic>{'session_id': _session.id, 'approval_policy': policy.wire};
     if (transport != null && transport.isConnected) {
-      unawaited(transport.updateRemoteSession(_session.id, approvalPolicy: policy).catchError((Object _) => null));
+      try {
+        final updated = await transport.updateRemoteSession(_session.id, approvalPolicy: policy);
+        if (_disposed) return;
+        if (_approvalPolicyOverride == policy && (updated == null || updated.approvalPolicy == policy)) {
+          _approvalPolicyOverride = null;
+        }
+      } catch (e) {
+        if (_disposed) return;
+        _lastError = e.toString();
+        if (_isTransportDisconnectError(e, transportConnected: transport.isConnected)) {
+          await _sendOrEnqueue(kind: 'session.update', clientMsgId: newUuidV7(), params: params);
+        } else {
+          if (_approvalPolicyOverride == policy) {
+            _approvalPolicyOverride = null;
+            _session = _session.copyWith(approvalPolicy: previousPolicy, updatedAt: DateTime.now());
+            await _persistSessionNow();
+            _onSessionChanged?.call(_session);
+          }
+          _notifyImmediate();
+        }
+      }
+      return;
     }
+    await _sendOrEnqueue(kind: 'session.update', clientMsgId: newUuidV7(), params: params);
   }
 
   /// Updates the session's reasoning effort (and implied execution tier) and syncs it to the remote node.
@@ -662,7 +988,7 @@ class WorkSessionController extends ChangeNotifier {
     final impliedTier = effort.impliedExecutionTier;
     _reasoningEffortOverride = effort;
     _session = _session.copyWith(reasoningEffort: effort, executionTier: impliedTier, updatedAt: DateTime.now());
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
@@ -685,7 +1011,7 @@ class WorkSessionController extends ChangeNotifier {
       _reasoningEffortOverride = nextEffort;
     }
     _session = _session.copyWith(executionTier: tier, reasoningEffort: nextEffort, updatedAt: DateTime.now());
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
@@ -706,7 +1032,7 @@ class WorkSessionController extends ChangeNotifier {
       _onModelUsed?.call(canonical);
     }
     _session = _session.copyWith(modelRef: canonical, updatedAt: DateTime.now());
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
@@ -719,7 +1045,7 @@ class WorkSessionController extends ChangeNotifier {
   Future<void> rename(String title) async {
     final trimmed = title.trim();
     _session = _session.copyWith(title: trimmed, updatedAt: DateTime.now());
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     final transport = _transportProvider();
@@ -744,7 +1070,7 @@ class WorkSessionController extends ChangeNotifier {
         additions: result.summary.additions,
         deletions: result.summary.deletions,
       );
-      await _db.saveWorkSession(_session);
+      await _persistSessionNow();
       _onSessionChanged?.call(_session);
       notifyListeners();
     } catch (e) {
@@ -762,7 +1088,7 @@ class WorkSessionController extends ChangeNotifier {
       if (_disposed) return agents;
       _remoteAgents = list;
       _session = _session.copyWith(activeAgentCount: activeAgentCount);
-      await _db.saveWorkSession(_session);
+      await _persistSessionNow();
       _onSessionChanged?.call(_session);
       notifyListeners();
     } catch (e) {
@@ -800,7 +1126,7 @@ class WorkSessionController extends ChangeNotifier {
     }
     _remoteAgents = next;
     _session = _session.copyWith(activeAgentCount: activeAgentCount);
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
     return created;
@@ -814,7 +1140,7 @@ class WorkSessionController extends ChangeNotifier {
     if (_disposed) return;
     _remoteAgents = [for (final a in _remoteAgents) a.agentId == agentId ? a.copyWith(status: 'cancelled') : a];
     _session = _session.copyWith(activeAgentCount: activeAgentCount);
-    await _db.saveWorkSession(_session);
+    await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
   }
@@ -1019,8 +1345,8 @@ class WorkSessionController extends ChangeNotifier {
       }
       _pendingOutbox = await _db.listWorkOutbox(sessionId: _session.id);
       if (!_disposed) {
-        _recomputeState();
-        notifyListeners();
+        _rebuildStateFromAccumulator();
+        _notifyImmediate();
       }
     } finally {
       _flushingOutbox = false;
@@ -1033,8 +1359,25 @@ class WorkSessionController extends ChangeNotifier {
     await _db.deleteWorkOutboxByClientMsgId(clientMsgId);
     _pendingOutbox = _pendingOutbox.where((item) => item.clientMsgId != clientMsgId).toList();
     if (!_disposed) {
-      _recomputeState();
-      notifyListeners();
+      _rebuildStateFromAccumulator();
+      _notifyImmediate();
+    }
+  }
+
+  /// Flushes any debounced session-header SQLite write and coalesced UI
+  /// notification immediately.
+  Future<void> flushPendingPersistence() async {
+    final notifyTimer = _notifyThrottleTimer;
+    if (notifyTimer != null) {
+      notifyTimer.cancel();
+      _notifyThrottleTimer = null;
+      if (_notifyPending && !_disposed) {
+        _notifyPending = false;
+        notifyListeners();
+      }
+    }
+    if (_sessionSaveDirty || _sessionSaveTimer != null) {
+      await _persistSessionNow();
     }
   }
 
@@ -1050,6 +1393,11 @@ class WorkSessionController extends ChangeNotifier {
         return;
       } catch (e) {
         _lastError = e.toString();
+        if (!_isTransportDisconnectError(e, transportConnected: transport.isConnected)) {
+          // Remote node explicitly rejected the RPC; do not replay via offline outbox.
+          if (!_disposed) _notifyImmediate();
+          return;
+        }
       }
     }
 
@@ -1066,13 +1414,127 @@ class WorkSessionController extends ChangeNotifier {
     await _db.enqueueWorkOutbox(item);
     _pendingOutbox = await _db.listWorkOutbox(sessionId: _session.id);
     if (!_disposed) {
-      _recomputeState();
+      _rebuildStateFromAccumulator();
+      _notifyImmediate();
+    }
+  }
+
+  static bool _isTransportDisconnectError(Object error, {required bool transportConnected}) {
+    if (!transportConnected) return true;
+    if (error is SocketException ||
+        error is IOException ||
+        error is TimeoutException ||
+        error is http.ClientException ||
+        error is StateError) {
+      return true;
+    }
+    if (error is ApiException) {
+      final cause = error.cause;
+      if (cause != null &&
+          (cause is SocketException ||
+              cause is IOException ||
+              cause is TimeoutException ||
+              cause is http.ClientException ||
+              cause is StateError)) {
+        return true;
+      }
+      // WorkTransportClient._teardownStreams completes pending RPCs with
+      // ApiException('Connection closed') (no HTTP status or cause).
+      // Explicit server RPC errors carry either an HTTP status or the remote
+      // error string from `ok: false`.
+      return error.status == null && error.message == 'Connection closed';
+    }
+    return false;
+  }
+
+  Future<void> _persistSessionNow() async {
+    _sessionSaveTimer?.cancel();
+    _sessionSaveTimer = null;
+    _sessionSaveDirty = false;
+    await _db.saveWorkSession(_session);
+  }
+
+  void _scheduleDebouncedSessionSave() {
+    _sessionSaveDirty = true;
+    _sessionSaveTimer?.cancel();
+    _sessionSaveTimer = Timer(_kSessionSaveDebounce, () {
+      _sessionSaveTimer = null;
+      if (!_sessionSaveDirty || _disposed) return;
+      _sessionSaveDirty = false;
+      unawaited(_db.saveWorkSession(_session).catchError((Object _) {}));
+    });
+  }
+
+  void _notifyImmediate() {
+    _notifyThrottleTimer?.cancel();
+    _notifyThrottleTimer = null;
+    _notifyPending = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  void _notifyCoalesced() {
+    if (_disposed) return;
+    if (_notifyThrottleTimer == null) {
+      // Deliver the first delta immediately (leading edge) and coalesce any
+      // burst that follows within one 60Hz frame window.
       notifyListeners();
+      _notifyThrottleTimer = Timer(_kNotifyCoalesceInterval, () {
+        _notifyThrottleTimer = null;
+        if (_notifyPending && !_disposed) {
+          _notifyPending = false;
+          notifyListeners();
+        }
+      });
+    } else {
+      _notifyPending = true;
     }
   }
 
   void _recomputeState() {
-    _state = WorkEventReducer.reduce(_events, pendingOutbox: _pendingOutbox);
+    _reducerAccumulator.resetAndReduce(_events);
+    _rebuildStateFromAccumulator();
+  }
+
+  void _rebuildStateFromAccumulator() {
+    _state = _reducerAccumulator.build(pendingOutbox: _pendingOutbox);
+  }
+
+  static String _extractPreview(String raw, [int max = 120]) {
+    final buf = StringBuffer();
+    var wroteAny = false;
+    var pendingSpace = false;
+    var len = 0;
+    for (var i = 0; i < raw.length; i++) {
+      final cu = raw.codeUnitAt(i);
+      final isWs = cu <= 0x20
+          ? (cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0B || cu == 0x0C)
+          : (cu >= 0x85 &&
+                (cu == 0x85 ||
+                    cu == 0xA0 ||
+                    cu == 0x1680 ||
+                    (cu >= 0x2000 && cu <= 0x200A) ||
+                    cu == 0x2028 ||
+                    cu == 0x2029 ||
+                    cu == 0x202F ||
+                    cu == 0x205F ||
+                    cu == 0x3000 ||
+                    cu == 0xFEFF));
+      if (isWs) {
+        if (wroteAny) pendingSpace = true;
+        continue;
+      }
+      if (pendingSpace) {
+        if (len >= max) return '${buf.toString()}…';
+        buf.writeCharCode(0x20);
+        len++;
+        pendingSpace = false;
+      }
+      if (len >= max) return '${buf.toString()}…';
+      buf.writeCharCode(cu);
+      len++;
+      wroteAny = true;
+    }
+    return buf.toString();
   }
 
   void _syncBackgroundTask() {
@@ -1089,6 +1551,15 @@ class WorkSessionController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _notifyThrottleTimer?.cancel();
+    _notifyThrottleTimer = null;
+    _notifyPending = false;
+    _sessionSaveTimer?.cancel();
+    _sessionSaveTimer = null;
+    if (_sessionSaveDirty) {
+      _sessionSaveDirty = false;
+      unawaited(_db.saveWorkSession(_session).catchError((Object _) {}));
+    }
     if (_backgroundActive) {
       _backgroundActive = false;
       unawaited(BackgroundGeneration.stop('work:${_session.id}'));

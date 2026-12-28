@@ -76,6 +76,17 @@ type codexExecWorker struct {
 
 func (w *codexExecWorker) EngineID() string { return EngineCodexExec }
 
+func (w *codexExecWorker) SetApprovalPolicy(policy string) {
+	norm := NormalizeApprovalPolicy(policy)
+	w.mu.Lock()
+	w.cfg.ApprovalPolicy = norm
+	cfgCopy := w.cfg
+	w.mu.Unlock()
+	if cfgCopy.CodexHome != "" {
+		_, _ = WriteCodexConfigTOML(cfgCopy)
+	}
+}
+
 func (w *codexExecWorker) StartThread(_ context.Context) (string, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -104,6 +115,7 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 
 	w.mu.Lock()
 	tid := w.threadID
+	curPolicy := w.cfg.ApprovalPolicy
 	w.mu.Unlock()
 
 	args := []string{"exec"}
@@ -112,13 +124,13 @@ func (w *codexExecWorker) StartTurn(ctx context.Context, req TurnRequest) (strin
 	}
 	args = append(args, "--json")
 
-	effectivePolicy := strings.TrimSpace(req.ApprovalPolicy)
-	if effectivePolicy == "" {
-		effectivePolicy = w.cfg.ApprovalPolicy
-	}
-	if sandbox.IsFullBypassPolicy(effectivePolicy) {
+	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(req.ApprovalPolicy, curPolicy))
+	switch effectivePolicy {
+	case "full_bypass":
 		args = append(args, "--ask-for-approval", "never", "--sandbox", "danger-full-access")
-	} else if strings.EqualFold(effectivePolicy, "sandbox_auto") {
+	case "plan":
+		args = append(args, "--ask-for-approval", "never", "--sandbox", "read-only")
+	case "sandbox_auto":
 		args = append(args, "--full-auto")
 	}
 

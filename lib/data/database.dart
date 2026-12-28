@@ -75,6 +75,20 @@ class AppDatabase {
     final db = await openDatabase(
       path ?? AppPaths.dbPath,
       version: 5,
+      onConfigure: (db) async {
+        try {
+          await db.execute('PRAGMA foreign_keys = ON');
+        } catch (_) {}
+        try {
+          await db.rawQuery('PRAGMA journal_mode = WAL');
+        } catch (_) {}
+        try {
+          await db.execute('PRAGMA synchronous = NORMAL');
+        } catch (_) {}
+        try {
+          await db.execute('PRAGMA temp_store = MEMORY');
+        } catch (_) {}
+      },
       onCreate: (db, v) async {
         await db.execute('''CREATE TABLE conversations(
           id TEXT PRIMARY KEY,

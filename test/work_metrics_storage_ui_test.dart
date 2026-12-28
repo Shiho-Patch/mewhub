@@ -869,9 +869,13 @@ void main() {
     expect(find.byKey(const ValueKey('node-detail-turn-budget-field')), findsNothing);
     expect(find.byKey(const ValueKey('node-detail-daily-budget-field')), findsNothing);
     expect(find.byType(SegmentedButton<WorkExecutionTier>), findsNothing);
-    expect(find.byKey(const ValueKey('node-detail-coding-engines-tile')), findsOneWidget);
-    expect(find.text('Codex CLI · 当前实例'), findsOneWidget);
-    expect(find.textContaining('Claude Code'), findsOneWidget);
+    final enginesTile = find.byKey(const ValueKey('node-detail-coding-engines-tile'));
+    expect(enginesTile, findsOneWidget);
+    expect(find.descendant(of: enginesTile, matching: find.text('Codex CLI · 当前实例')), findsOneWidget);
+    expect(find.descendant(of: enginesTile, matching: find.text('Claude Code')), findsOneWidget);
+    expect(find.descendant(of: enginesTile, matching: find.text('OpenCode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('node-detail-deploy-claude-btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('node-detail-deploy-opencode-btn')), findsOneWidget);
 
     // Open effort dropdown and verify no "思考强度" text and 6 unified options exist
     await tester.tap(find.byKey(const ValueKey('node-detail-reasoning-dropdown')));

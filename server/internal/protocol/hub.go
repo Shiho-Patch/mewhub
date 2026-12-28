@@ -341,6 +341,10 @@ func (h *Hub) Subscribe(sessionID string, lastSeq int64) (*SubscriptionResult, e
 func (h *Hub) buildSnapshotReset(sessionID string, headSeq int64) (EventEnvelope, error) {
 	sess, _ := h.store.GetSession(sessionID)
 	approvals, _ := h.store.ListPendingApprovals(sessionID)
+	queued, _ := h.store.ListQueuedMessages(sessionID)
+	if queued == nil {
+		queued = []QueuedMessage{}
+	}
 	recentLimit := 200
 	if h.replayWindow < recentLimit {
 		recentLimit = h.replayWindow
@@ -351,6 +355,7 @@ func (h *Hub) buildSnapshotReset(sessionID string, headSeq int64) (EventEnvelope
 		"session":           sess,
 		"head_seq":          headSeq,
 		"pending_approvals": approvals,
+		"queued_messages":   queued,
 		"recent_events":     recent,
 		"reason":            "replay_window_exceeded",
 	})

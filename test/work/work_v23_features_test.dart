@@ -887,9 +887,9 @@ void main() {
         );
         await _frames(tester);
 
-        // Activity strip shows running tasks only; unread-completed banner is removed while folder pill remains.
-        expect(find.byKey(const ValueKey('work-drawer-activity-strip')), findsOneWidget);
-        expect(find.text('正在运行 (1)'), findsOneWidget);
+        // Standalone activity strip banner is removed while folder pills remain.
+        expect(find.byKey(const ValueKey('work-drawer-activity-strip')), findsNothing);
+        expect(find.text('正在运行 (1)'), findsNothing);
         expect(find.textContaining('已完成未读'), findsNothing);
         expect(find.byKey(const ValueKey('work-folder-unread-ws-main')), findsOneWidget);
         expect(find.text('1 未读'), findsOneWidget);

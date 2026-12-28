@@ -297,6 +297,104 @@ func TestInstallClaudeDefaultsAndIsolationAndAttach(t *testing.T) {
 	}
 }
 
+func TestInstallOpenCodeDefaultsAndIsolationAndAttach(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MEWHUB_HOME", "")
+	oldGlobal := globalAgentFlag
+	globalAgentFlag = ""
+	t.Cleanup(func() { globalAgentFlag = oldGlobal })
+
+	_, ocAgent, ocRest, err := parseLeadingGlobalFlags([]string{"--agent", "open-code", "status"})
+	if err != nil || ocAgent != config.AgentKindOpenCode || len(ocRest) != 1 || ocRest[0] != "status" {
+		t.Fatalf("unexpected open-code parse: agent=%q rest=%v err=%v", ocAgent, ocRest, err)
+	}
+	cfgInferredOC := &config.ServerConfig{DefaultEngine: "opencode"}
+	if got := effectiveAgentKind(cfgInferredOC, ""); got != config.AgentKindOpenCode {
+		t.Fatalf("effectiveAgentKind inferred opencode = %q, want opencode", got)
+	}
+
+	ocPaths := resolveWithHomeAndAgent("", "opencode")
+	if !strings.Contains(ocPaths.HomeDir, "mewhub-opencode") {
+		t.Fatalf("expected mewhub-opencode in default opencode home, got %q", ocPaths.HomeDir)
+	}
+
+	home := t.TempDir()
+	ws := filepath.Join(home, "repo")
+	_ = os.MkdirAll(ws, 0o755)
+	if err := cmdInstall([]string{"--apply", "--agent", "opencode", "--home", home, "--workspace", ws, "--with-docker"}); err != nil {
+		t.Fatalf("cmdInstall opencode: %v", err)
+	}
+	paths := config.ResolvePathsForAgent(home, "opencode", "linux", 1000)
+	cfg, err := config.Load(paths.ConfigFile)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if cfg.ListenPort != config.DefaultOpenCodeListenPort {
+		t.Fatalf("ListenPort=%d, want %d", cfg.ListenPort, config.DefaultOpenCodeListenPort)
+	}
+	if cfg.AgentKind != config.AgentKindOpenCode || cfg.DefaultEngine != "opencode" {
+		t.Fatalf("unexpected opencode config: kind=%q engine=%q", cfg.AgentKind, cfg.DefaultEngine)
+	}
+	if !strings.HasSuffix(cfg.NodeName, " (OpenCode)") {
+		t.Fatalf("expected NodeName suffix ' (OpenCode)', got %q", cfg.NodeName)
+	}
+	composeRaw, err := os.ReadFile(filepath.Join(home, "docker-compose.work.yml"))
+	if err != nil {
+		t.Fatalf("read docker-compose.work.yml: %v", err)
+	}
+	compose := string(composeRaw)
+	if !strings.Contains(compose, "mewhub-work-opencode") || !strings.Contains(compose, "127.0.0.1:8448") {
+		t.Fatalf("unexpected opencode docker-compose content:\n%s", compose)
+	}
+
+	pairURI, err := auth.BuildPairURI(auth.PairPayload{
+		V:            1,
+		NodeID:       cfg.NodeID,
+		NodeName:     cfg.NodeName,
+		Address:      "127.0.0.1",
+		Port:         cfg.ListenPort,
+		UseTLS:       true,
+		AgentKind:    cfg.AgentKind,
+		EngineID:     cfg.DefaultEngine,
+		AccessSecret: "dummy",
+	})
+	if err != nil {
+		t.Fatalf("BuildPairURI: %v", err)
+	}
+	parsed, err := auth.ParsePairURI(pairURI)
+	if err != nil {
+		t.Fatalf("ParsePairURI: %v", err)
+	}
+	if parsed.AgentKind != "opencode" || parsed.EngineID != "opencode" || parsed.Port != 8447 {
+		t.Fatalf("unexpected parsed opencode pair payload: %+v", parsed)
+	}
+
+	if err := cmdDoctor([]string{"--home", home}); err != nil {
+		t.Fatalf("cmdDoctor opencode: %v", err)
+	}
+	if err := cmdStatus([]string{"--home", home}); err != nil {
+		t.Fatalf("cmdStatus opencode: %v", err)
+	}
+
+	st, err := protocol.OpenStore(protocol.StoreOptions{DBPath: paths.DBFile, NodeID: cfg.NodeID})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	sess, err := st.CreateSession(protocol.Session{
+		WorkspaceID: "ws_default",
+		Title:       "OpenCode attach test",
+		EngineID:    "opencode",
+		ThreadID:    "ses_opencode_123",
+	})
+	_ = st.Close()
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if err := cmdAttach([]string{"--home", home, sess.SessionID}); err != nil {
+		t.Fatalf("cmdAttach opencode: %v", err)
+	}
+}
+
 func TestNotifyWatchdogRestartUsesSafePort(t *testing.T) {
 	var hit atomic.Bool
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
