@@ -1176,6 +1176,7 @@ void main() {
           }
           final bodyText = await utf8.decoder.bind(req).join();
           final body = bodyText.isEmpty ? <String, dynamic>{} : jsonDecode(bodyText) as Map<String, dynamic>;
+          req.response.persistentConnection = false;
           req.response.headers.contentType = ContentType.json;
           switch ('${req.method} ${req.uri.path}') {
             case 'GET /api/v1/node/capabilities':
@@ -1344,6 +1345,12 @@ void main() {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
         await _pumpFrames(tester, 2);
         expect(tester.takeException(), isNull);
+        await tester.runAsync(() async {
+          await work.disconnectNode('n-codex');
+          await work.disconnectNode('n-claude');
+        });
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump(const Duration(seconds: 31));
       }, _DirectHttpOverrides());
     });
 

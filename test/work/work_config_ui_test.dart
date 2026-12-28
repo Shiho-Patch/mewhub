@@ -614,12 +614,17 @@ void main() {
         'https://mirror.internal/v1',
       );
 
+      // Clear the top-mounted save toast before scrolling and tapping below the AppBar.
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pumpAndSettle();
+
       // Section 4: Change approval policy
       final policySeg = find.byKey(const ValueKey('node-detail-policy-segment'));
       await tester.scrollUntilVisible(policySeg, 300, scrollable: find.byType(Scrollable).first);
-      await tester.ensureVisible(policySeg);
+      final sandboxAuto = find.descendant(of: policySeg, matching: find.text('沙箱自动'));
+      await Scrollable.ensureVisible(tester.element(sandboxAuto), alignment: 0.5);
       await tester.pumpAndSettle();
-      await tester.tap(find.descendant(of: policySeg, matching: find.text('沙箱自动')));
+      await tester.tap(sandboxAuto);
       await _pumpUntil(
         tester,
         () =>
