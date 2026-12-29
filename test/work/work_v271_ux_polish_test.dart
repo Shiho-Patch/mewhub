@@ -363,118 +363,127 @@ void main() {
     testWidgets('toggling node-detail-sandbox-network-switch persists via PUT /api/v1/node/config', (tester) async {
       await HttpOverrides.runWithHttpOverrides(() async {
         final requests = <({String method, String path, Map<String, dynamic> body})>[];
-        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-        addTearDown(() => server.close(force: true));
-        unawaited(() async {
-          await for (final req in server) {
-            if (req.uri.path == '/api/v1/node/config') {
-              final raw = await utf8.decoder.bind(req).join();
-              final body = jsonDecode(raw) as Map<String, dynamic>;
-              requests.add((method: req.method, path: req.uri.path, body: body));
-              req.response.statusCode = HttpStatus.ok;
-              req.response.headers.contentType = ContentType.json;
-              req.response.write(jsonEncode({'sandbox_network': body['sandbox_network']}));
-            } else {
-              req.response.statusCode = HttpStatus.ok;
-              req.response.headers.contentType = ContentType.json;
-              req.response.write(jsonEncode({}));
+        final server = (await tester.runAsync(() async {
+          final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          s.idleTimeout = null;
+          unawaited(() async {
+            await for (final req in s) {
+              req.response.persistentConnection = false;
+              if (req.uri.path == '/api/v1/node/config') {
+                final raw = await utf8.decoder.bind(req).join();
+                final body = jsonDecode(raw) as Map<String, dynamic>;
+                requests.add((method: req.method, path: req.uri.path, body: body));
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({'sandbox_network': body['sandbox_network']}));
+              } else {
+                req.response.statusCode = HttpStatus.ok;
+                req.response.headers.contentType = ContentType.json;
+                req.response.write(jsonEncode({}));
+              }
+              await req.response.close();
             }
-            await req.response.close();
+          }());
+          return s;
+        }))!;
+
+        WorkTransportClient? realHttpClient;
+        try {
+          final h = await tester.runAsync(_createHarness);
+          final node = WorkNode(
+            id: 'node-cfg-ui',
+            name: 'Loopback Box',
+            address: '127.0.0.1',
+            port: server.port,
+            useTls: false,
+            packVersion: '2.7.1',
+          );
+          final keys = await tester.runAsync(() => generateDeviceKeys(deviceId: 'dev-cfg'));
+          final secrets = WorkNodeSecrets(
+            deviceId: keys!.deviceId,
+            deviceEd25519PrivB64: keys.ed25519PrivB64,
+            deviceEd25519PubB64: keys.ed25519PubB64,
+            accessToken: 'tok-cfg',
+          );
+          realHttpClient = WorkTransportClient(node: node, secrets: secrets, direct: true);
+
+          final bridgeWork = WorkAppState(
+            store: h!.store,
+            db: h.db,
+            transportFactory:
+                ({
+                  required node,
+                  required secrets,
+                  proxy,
+                  direct = false,
+                  onTokenRefreshed,
+                  onLatencyMeasured,
+                  onConnectionStateChanged,
+                }) => _LoopbackConfigTransport(
+                  node: node,
+                  realClient: realHttpClient!,
+                  onStateChanged: onConnectionStateChanged,
+                ),
+          );
+          await tester.runAsync(() async {
+            await bridgeWork.init(autoConnect: false);
+            await bridgeWork.saveNode(node, secrets: secrets);
+            bridgeWork.selectNode(node.id);
+            await bridgeWork.connectNode(node.id);
+            expect(bridgeWork.connectionStateFor(node.id), WorkConnectionState.connected);
+          });
+          addTearDown(() async {
+            bridgeWork.dispose();
+            await tester.runAsync(h.dispose);
+          });
+
+          tester.view.physicalSize = const Size(1280, 1400);
+          tester.view.devicePixelRatio = 1;
+          addTearDown(tester.view.reset);
+
+          await tester.pumpWidget(
+            _wrap(
+              h: h,
+              work: bridgeWork,
+              child: WorkNodeDetailPage(nodeId: node.id),
+            ),
+          );
+          await _frames(tester);
+
+          final sw = find.byKey(const ValueKey('node-detail-sandbox-network-switch'));
+          await tester.scrollUntilVisible(sw, 300, scrollable: find.byType(Scrollable).first);
+          await _frames(tester);
+          expect(tester.widget<SwitchListTile>(sw).value, isTrue);
+
+          await tester.tap(sw);
+          final deadline = DateTime.now().add(const Duration(seconds: 4));
+          while ((requests.isEmpty || tester.widget<SwitchListTile>(sw).onChanged == null) &&
+              DateTime.now().isBefore(deadline)) {
+            await tester.pump(const Duration(milliseconds: 20));
+            await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
           }
-        }());
+          await _frames(tester);
 
-        final h = await tester.runAsync(_createHarness);
-        final node = WorkNode(
-          id: 'node-cfg-ui',
-          name: 'Loopback Box',
-          address: '127.0.0.1',
-          port: server.port,
-          useTls: false,
-          packVersion: '2.7.1',
-        );
-        final keys = await tester.runAsync(() => generateDeviceKeys(deviceId: 'dev-cfg'));
-        final secrets = WorkNodeSecrets(
-          deviceId: keys!.deviceId,
-          deviceEd25519PrivB64: keys.ed25519PrivB64,
-          deviceEd25519PubB64: keys.ed25519PubB64,
-          accessToken: 'tok-cfg',
-        );
-        final realHttpClient = WorkTransportClient(node: node, secrets: secrets, direct: true);
-        addTearDown(realHttpClient.close);
-
-        final bridgeWork = WorkAppState(
-          store: h!.store,
-          db: h.db,
-          transportFactory:
-              ({
-                required node,
-                required secrets,
-                proxy,
-                direct = false,
-                onTokenRefreshed,
-                onLatencyMeasured,
-                onConnectionStateChanged,
-              }) => _LoopbackConfigTransport(
-                node: node,
-                realClient: realHttpClient,
-                onStateChanged: onConnectionStateChanged,
-              ),
-        );
-        await tester.runAsync(() async {
-          await bridgeWork.init(autoConnect: false);
-          await bridgeWork.saveNode(node, secrets: secrets);
-          bridgeWork.selectNode(node.id);
-          await bridgeWork.connectNode(node.id);
-          expect(bridgeWork.connectionStateFor(node.id), WorkConnectionState.connected);
-        });
-        addTearDown(() async {
-          bridgeWork.dispose();
-          await tester.runAsync(h.dispose);
-        });
-
-        tester.view.physicalSize = const Size(1280, 1400);
-        tester.view.devicePixelRatio = 1;
-        addTearDown(tester.view.reset);
-
-        await tester.pumpWidget(
-          _wrap(
-            h: h,
-            work: bridgeWork,
-            child: WorkNodeDetailPage(nodeId: node.id),
-          ),
-        );
-        await _frames(tester);
-
-        final sw = find.byKey(const ValueKey('node-detail-sandbox-network-switch'));
-        await tester.scrollUntilVisible(sw, 300, scrollable: find.byType(Scrollable).first);
-        await _frames(tester);
-        expect(tester.widget<SwitchListTile>(sw).value, isTrue);
-
-        await tester.tap(sw);
-        final deadline = DateTime.now().add(const Duration(seconds: 4));
-        while ((requests.isEmpty || tester.widget<SwitchListTile>(sw).onChanged == null) &&
-            DateTime.now().isBefore(deadline)) {
-          await tester.pump(const Duration(milliseconds: 20));
-          await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+          expect(
+            requests,
+            hasLength(1),
+            reason:
+                'activeNode.sandboxNetwork=${bridgeWork.activeNode?.sandboxNetwork}, '
+                'conn=${bridgeWork.connectionStateFor(node.id)}, '
+                'switchValue=${tester.widget<SwitchListTile>(sw).value}',
+          );
+          expect(requests.single.method, 'PUT');
+          expect(requests.single.path, '/api/v1/node/config');
+          expect(requests.single.body, {'sandbox_network': false});
+          expect(bridgeWork.activeNode?.sandboxNetwork, isFalse);
+          expect(tester.widget<SwitchListTile>(sw).value, isFalse);
+          // Drain ProviderLogo's 6s site-icon fetch timeout timer created by WorkNodeDetailPage.
+          await tester.pump(const Duration(seconds: 7));
+          expect(tester.takeException(), isNull);
+        } finally {
+          realHttpClient?.close();
+          await tester.runAsync(() => server.close(force: true));
         }
-        await _frames(tester);
-
-        expect(
-          requests,
-          hasLength(1),
-          reason:
-              'activeNode.sandboxNetwork=${bridgeWork.activeNode?.sandboxNetwork}, '
-              'conn=${bridgeWork.connectionStateFor(node.id)}, '
-              'switchValue=${tester.widget<SwitchListTile>(sw).value}',
-        );
-        expect(requests.single.method, 'PUT');
-        expect(requests.single.path, '/api/v1/node/config');
-        expect(requests.single.body, {'sandbox_network': false});
-        expect(bridgeWork.activeNode?.sandboxNetwork, isFalse);
-        expect(tester.widget<SwitchListTile>(sw).value, isFalse);
-        // Drain ProviderLogo's 6s site-icon fetch timeout timer created by WorkNodeDetailPage.
-        await tester.pump(const Duration(seconds: 7));
-        expect(tester.takeException(), isNull);
       }, _DirectHttpOverrides());
     });
   });
