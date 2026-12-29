@@ -949,12 +949,15 @@ void main() {
       );
       expect(find.byKey(const ValueKey('work-folder-pin-badge-ws-beta')), findsNothing);
 
-      // Pin ws-beta via folder menu.
+      // Pin ws-beta via folder menu; flush before the 400ms save debounce fires in FakeAsync,
+      // then pump past WorkAppState's 500ms _syncDebounceTimer.
       await tester.tap(find.byKey(const ValueKey('work-folder-menu-ws-beta')));
       await _frames(tester);
       await tester.tap(find.byKey(const ValueKey('work-ws-action-pin')));
-      await tester.runAsync(() => h.store.flush());
       await _frames(tester);
+      await tester.runAsync(h.store.flush);
+      await tester.pump(const Duration(milliseconds: 600));
+      await _frames(tester, 4);
 
       expect(find.byKey(const ValueKey('work-folder-pin-badge-ws-beta')), findsOneWidget);
       expect(
@@ -967,8 +970,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('work-folder-menu-ws-beta')));
       await _frames(tester);
       await tester.tap(find.byKey(const ValueKey('work-ws-action-pin')));
-      await tester.runAsync(() => h.store.flush());
       await _frames(tester);
+      await tester.runAsync(h.store.flush);
+      await tester.pump(const Duration(milliseconds: 600));
+      await _frames(tester, 4);
 
       expect(find.byKey(const ValueKey('work-folder-pin-badge-ws-beta')), findsNothing);
       expect(
