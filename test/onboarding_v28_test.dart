@@ -313,4 +313,218 @@ void main() {
     expect(find.byType(SingleChildScrollView), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('PageView disables horizontal swiping and navigates strictly via buttons', (tester) async {
+    I18n.isZh = true;
+    final store = _TestSettingsStore();
+    addTearDown(store.dispose);
+
+    await _pumpOnboarding(tester, store: store, theme: MewTheme.light(0), size: const Size(390, 844));
+    final pageView = find.byType(PageView);
+
+    // Page 0: dragging left or right must never advance or change page.
+    expect(find.text('MewHub'), findsOneWidget);
+    await tester.drag(pageView, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('MewHub'), findsOneWidget);
+    expect(find.text('Codex CLI'), findsNothing);
+    await tester.drag(pageView, const Offset(320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('MewHub'), findsOneWidget);
+
+    // Button advances Page 0 -> Page 1.
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+
+    // Page 1: dragging left or right must never leave Page 1.
+    await tester.drag(pageView, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+    expect(find.text('ZaKoAPI'), findsNothing);
+    await tester.drag(pageView, const Offset(320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+    expect(find.text('MewHub'), findsNothing);
+
+    // Button advances Page 1 -> Page 2.
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('ZaKoAPI'), findsOneWidget);
+
+    // Page 2: dragging left or right must never leave Page 2.
+    await tester.drag(pageView, const Offset(320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('ZaKoAPI'), findsOneWidget);
+    expect(find.text('Codex CLI'), findsNothing);
+    await tester.drag(pageView, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    expect(find.text('ZaKoAPI'), findsOneWidget);
+
+    // Back button steps Page 2 -> Page 1 -> Page 0.
+    await tester.tap(find.byKey(const ValueKey('onboarding-back-btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('onboarding-back-btn')));
+    await tester.pumpAndSettle();
+    expect(find.text('MewHub'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final size in [const Size(390, 844), const Size(412, 915)]) {
+    testWidgets(
+      'Page 3 keeps focus, card/field sizes, and key field visibility under soft keyboard at ${size.width.toInt()}x${size.height.toInt()}',
+      (tester) async {
+        I18n.isZh = true;
+        final store = _TestSettingsStore();
+        addTearDown(store.dispose);
+
+        const pastedKey = 'sk-zako-keyboard-test';
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+          if (call.method == 'Clipboard.getData') {
+            return <String, dynamic>{'text': pastedKey};
+          }
+          return null;
+        });
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+
+        tester.view.physicalSize = size;
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final viewInsets = ValueNotifier<EdgeInsets>(EdgeInsets.zero);
+        addTearDown(viewInsets.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<EdgeInsets>(
+            valueListenable: viewInsets,
+            builder: (context, insets, child) => MediaQuery(
+              data: MediaQueryData(
+                size: size,
+                padding: const EdgeInsets.only(top: 34, bottom: 24),
+                viewInsets: insets,
+                disableAnimations: true,
+              ),
+              child: child!,
+            ),
+            child: ChangeNotifierProvider<SettingsStore>.value(
+              value: store,
+              child: MaterialApp(theme: MewTheme.light(0), home: const OnboardingPage()),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('onboarding-next-0')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('onboarding-next-1')));
+        await tester.pumpAndSettle();
+
+        final fieldFinder = find.byKey(const ValueKey('onboarding-zako-key-field'));
+        final cardFinder = find.byKey(const ValueKey('onboarding-zako-card'));
+
+        await tester.tap(fieldFinder);
+        await tester.pump();
+        await tester.enterText(fieldFinder, 'sk-initial-key');
+        await tester.pump();
+
+        bool fieldHasFocus() => tester.state<EditableTextState>(find.byType(EditableText)).widget.focusNode.hasFocus;
+        expect(fieldHasFocus(), isTrue);
+
+        final baseFieldSize = tester.getSize(fieldFinder);
+        final baseCardSize = tester.getSize(cardFinder);
+        _expectNoVerticalScroll();
+        expect(tester.takeException(), isNull);
+
+        for (final insetBottom in [140.0, 280.0, 360.0, 410.0]) {
+          viewInsets.value = EdgeInsets.only(bottom: insetBottom);
+          await tester.pumpAndSettle();
+
+          expect(fieldHasFocus(), isTrue, reason: 'Focus dropped at viewInsets.bottom=$insetBottom');
+          _expectNoVerticalScroll();
+          expect(tester.takeException(), isNull);
+
+          if (insetBottom == 360.0) {
+            expect(tester.getSize(fieldFinder), equals(baseFieldSize));
+            expect(tester.getSize(cardFinder), equals(baseCardSize));
+          }
+          if (insetBottom == 360.0 || insetBottom == 410.0) {
+            final rect = tester.getRect(fieldFinder);
+            expect(rect.top, greaterThanOrEqualTo(34 + 52));
+            expect(rect.bottom, lessThanOrEqualTo(size.height - insetBottom));
+          }
+        }
+
+        // Tapping the field again, toggling visibility, and pasting must keep focus intact.
+        await tester.tap(fieldFinder);
+        await tester.pump();
+        expect(fieldHasFocus(), isTrue);
+
+        await tester.tap(find.byIcon(Icons.visibility_outlined));
+        await tester.pump();
+        expect(fieldHasFocus(), isTrue);
+        expect(tester.widget<TextField>(fieldFinder).obscureText, isFalse);
+
+        await tester.tap(find.byKey(const ValueKey('onboarding-paste-key-btn')));
+        await tester.pumpAndSettle();
+        expect(fieldHasFocus(), isTrue);
+        expect(tester.widget<TextField>(fieldFinder).controller!.text, pastedKey);
+        _expectNoVerticalScroll();
+        expect(tester.takeException(), isNull);
+
+        // Returning keyboard to 0 preserves focus and identical sizes.
+        viewInsets.value = EdgeInsets.zero;
+        await tester.pumpAndSettle();
+        expect(fieldHasFocus(), isTrue);
+        expect(tester.getSize(fieldFinder), equals(baseFieldSize));
+        expect(tester.getSize(cardFinder), equals(baseCardSize));
+        _expectNoVerticalScroll();
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('PopScope system back unfocuses key field first, then steps Page 3 -> 2 -> 1', (tester) async {
+    I18n.isZh = true;
+    final store = _TestSettingsStore();
+    addTearDown(store.dispose);
+
+    await _pumpOnboarding(tester, store: store, theme: MewTheme.light(0), size: const Size(390, 844));
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-1')));
+    await tester.pumpAndSettle();
+
+    final fieldFinder = find.byKey(const ValueKey('onboarding-zako-key-field'));
+    await tester.tap(fieldFinder);
+    await tester.pump();
+    bool fieldHasFocus() => tester.state<EditableTextState>(find.byType(EditableText)).widget.focusNode.hasFocus;
+    expect(fieldHasFocus(), isTrue);
+    expect(find.text('ZaKoAPI'), findsOneWidget);
+
+    // 1st back: unfocuses field while remaining on Page 3.
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(OnboardingPage), findsOneWidget);
+    expect(find.text('ZaKoAPI'), findsOneWidget);
+    expect(fieldHasFocus(), isFalse);
+
+    // 2nd back: Page 3 -> Page 2 (index 1).
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(OnboardingPage), findsOneWidget);
+    expect(find.text('Codex CLI'), findsOneWidget);
+
+    // 3rd back: Page 2 -> Page 1 (index 0).
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(OnboardingPage), findsOneWidget);
+    expect(find.text('MewHub'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

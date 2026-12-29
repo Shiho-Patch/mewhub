@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -47,6 +49,9 @@ class _OnboardingPageState extends State<OnboardingPage> {
 
   final _pages = PageController();
   final _key = TextEditingController();
+  final _keyFocus = FocusNode();
+  final _zakoFieldBoxKey = GlobalKey();
+  final _zakoStartBoxKey = GlobalKey();
   int _page = 0;
   bool _hasKey = false;
   bool _busy = false;
@@ -56,13 +61,16 @@ class _OnboardingPageState extends State<OnboardingPage> {
   void initState() {
     super.initState();
     _key.addListener(_handleKeyChanged);
+    _keyFocus.addListener(_handleFocusChanged);
   }
 
   @override
   void dispose() {
     _key.removeListener(_handleKeyChanged);
+    _keyFocus.removeListener(_handleFocusChanged);
     _pages.dispose();
     _key.dispose();
+    _keyFocus.dispose();
     super.dispose();
   }
 
@@ -73,11 +81,15 @@ class _OnboardingPageState extends State<OnboardingPage> {
     }
   }
 
+  void _handleFocusChanged() {
+    if (mounted) setState(() {});
+  }
+
   void _finish() => context.read<SettingsStore>().update((s) => s.copyWith(onboarded: true));
 
   void _goToPage(int index) {
     final target = index.clamp(0, 2);
-    if (target != 2) FocusScope.of(context).unfocus();
+    if (target != 2) _keyFocus.unfocus();
     final duration = MewMotion.duration(context, MewMotion.emphasized);
     if (duration == Duration.zero) {
       _pages.jumpToPage(target);
@@ -117,7 +129,7 @@ class _OnboardingPageState extends State<OnboardingPage> {
   Future<void> _activateZako() async {
     final apiKey = _key.text.trim();
     if (apiKey.isEmpty || _busy) return;
-    FocusScope.of(context).unfocus();
+    _keyFocus.unfocus();
     setState(() => _busy = true);
 
     final store = context.read<SettingsStore>();
@@ -182,79 +194,97 @@ class _OnboardingPageState extends State<OnboardingPage> {
     final scheme = Theme.of(context).colorScheme;
     final reduce = MewMotion.reduceMotion(context);
 
-    return Scaffold(
-      body: AmbientBackground(
-        intensity: 1.35,
-        child: SafeArea(
-          child: Column(
-            children: [
-              SizedBox(
-                height: 52,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Row(
-                    children: [
-                      AnimatedOpacity(
-                        opacity: _page > 0 ? 1 : 0,
-                        duration: MewMotion.duration(context, MewMotion.fast),
-                        child: IgnorePointer(
-                          ignoring: _page == 0,
-                          child: MewIconButton(
-                            icon: Icons.arrow_back_rounded,
-                            onTap: _back,
-                            tooltip: t('返回', 'Back'),
-                            size: 38,
-                            iconSize: 19,
+    return PopScope(
+      canPop: _page == 0 && !_busy && !_keyFocus.hasFocus,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop || _busy) return;
+        if (_keyFocus.hasFocus) {
+          _keyFocus.unfocus();
+          return;
+        }
+        if (_page > 0) _back();
+      },
+      child: Scaffold(
+        resizeToAvoidBottomInset: false,
+        body: AmbientBackground(
+          intensity: 1.35,
+          child: SafeArea(
+            child: Column(
+              children: [
+                SizedBox(
+                  height: 52,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        AnimatedOpacity(
+                          opacity: _page > 0 ? 1 : 0,
+                          duration: MewMotion.duration(context, MewMotion.fast),
+                          child: IgnorePointer(
+                            ignoring: _page == 0,
+                            child: MewIconButton(
+                              key: const ValueKey('onboarding-back-btn'),
+                              icon: Icons.arrow_back_rounded,
+                              onTap: _back,
+                              tooltip: t('返回', 'Back'),
+                              size: 38,
+                              iconSize: 19,
+                            ),
                           ),
                         ),
-                      ),
-                      const Spacer(),
-                      if (_page == 2)
-                        TextButton(
-                          key: const ValueKey('onboarding-skip-btn'),
-                          onPressed: _busy ? null : _finish,
-                          style: TextButton.styleFrom(
-                            foregroundColor: scheme.onSurfaceVariant,
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-                            minimumSize: const Size(0, 36),
+                        const Spacer(),
+                        if (_page == 2)
+                          TextButton(
+                            key: const ValueKey('onboarding-skip-btn'),
+                            onPressed: _busy ? null : _finish,
+                            style: TextButton.styleFrom(
+                              foregroundColor: scheme.onSurfaceVariant,
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                              minimumSize: const Size(0, 36),
+                            ),
+                            child: Text(t('跳过', 'Skip')),
                           ),
-                          child: Text(t('跳过', 'Skip')),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: PageView(
+                    controller: _pages,
+                    physics: const NeverScrollableScrollPhysics(),
+                    onPageChanged: (i) {
+                      if (i != 2) _keyFocus.unfocus();
+                      setState(() => _page = i);
+                    },
+                    children: [
+                      _buildBrandPage(context),
+                      _buildCapabilitiesPage(context),
+                      _buildZakoGatewayPage(context),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8, bottom: 16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      for (var i = 0; i < 3; i++)
+                        AnimatedContainer(
+                          duration: reduce ? Duration.zero : MewMotion.standard,
+                          curve: MewMotion.decelerate,
+                          margin: const EdgeInsets.symmetric(horizontal: 4),
+                          width: _page == i ? 24 : 7,
+                          height: 7,
+                          decoration: BoxDecoration(
+                            color: _page == i ? scheme.primary : scheme.outline.withValues(alpha: 0.42),
+                            borderRadius: MewRadius.rPill,
+                          ),
                         ),
                     ],
                   ),
                 ),
-              ),
-              Expanded(
-                child: PageView(
-                  controller: _pages,
-                  onPageChanged: (i) {
-                    if (i != 2) FocusScope.of(context).unfocus();
-                    setState(() => _page = i);
-                  },
-                  children: [_buildBrandPage(context), _buildCapabilitiesPage(context), _buildZakoGatewayPage(context)],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(top: 8, bottom: 16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    for (var i = 0; i < 3; i++)
-                      AnimatedContainer(
-                        duration: reduce ? Duration.zero : MewMotion.standard,
-                        curve: MewMotion.decelerate,
-                        margin: const EdgeInsets.symmetric(horizontal: 4),
-                        width: _page == i ? 24 : 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          color: _page == i ? scheme.primary : scheme.outline.withValues(alpha: 0.42),
-                          borderRadius: MewRadius.rPill,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -302,86 +332,306 @@ class _OnboardingPageState extends State<OnboardingPage> {
     final dark = theme.brightness == Brightness.dark;
     final reduce = MewMotion.reduceMotion(context);
 
-    final manifesto = [
-      (
-        Icons.forum_outlined,
-        scheme.primary,
-        t('多模态灵动对话', 'Multimodal Fluid Chat'),
-        t('流式思考链、消息分支树、联网搜索与绘图渲染', 'Streaming reasoning, branch trees, web search & plots'),
-      ),
-      (
-        Icons.terminal_rounded,
-        mew.accentPartner,
-        t('云端编程双模切换', 'Dual-Mode Cloud Coding'),
-        t('一键切入远端服务器 AI 研发工作区', 'One-tap access to your remote AI coding workspace'),
-      ),
-      (
-        Icons.shield_outlined,
-        mew.success,
-        t('本机优先隐私主权', 'Local-First Privacy'),
-        t('本地 SQLite 存储、系统钥匙串加密与多端同步', 'Local SQLite, system keychain & cross-device sync'),
-      ),
-    ];
-
     return _pageFrame(
       context,
       builder: (context, density, allowScroll, innerHeight) {
         final compact = density == _Density.compact;
         final spacious = density == _Density.spacious;
-        final showSubCaptions = innerHeight >= 460;
-        final iconSize = switch (density) {
-          _Density.compact => 56.0,
-          _Density.regular => 80.0,
+        final showMotto = !compact && innerHeight >= 560;
+        final stageSize = switch (density) {
+          _Density.compact => 84.0,
+          _Density.regular => 126.0,
+          _Density.spacious => 140.0,
+        };
+        final medallionSize = switch (density) {
+          _Density.compact => 62.0,
+          _Density.regular => 86.0,
           _Density.spacious => 96.0,
         };
-        final pedestalPad = compact ? 5.0 : 7.0;
-        final innerPad = compact ? 4.0 : 6.0;
-        final rowVPadding = switch (density) {
-          _Density.compact => 9.0,
-          _Density.regular => 13.0,
-          _Density.spacious => 16.0,
-        };
-        final badgeSize = compact ? 34.0 : 38.0;
-        final sectionGap = switch (density) {
-          _Density.compact => 14.0,
-          _Density.regular => 22.0,
-          _Density.spacious => 30.0,
-        };
-
-        final heroPedestal = Container(
-          padding: EdgeInsets.all(pedestalPad),
-          decoration: BoxDecoration(
-            color: mew.cardSurface.withValues(alpha: dark ? 0.88 : 0.96),
-            borderRadius: BorderRadius.circular(compact ? 22 : 30),
-            border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.95 : 0.9), width: 1.0),
-            boxShadow: MewShadows.floating(context),
+        final squircleRadius = compact ? 36.0 : 52.0;
+        final medallionShape = ContinuousRectangleBorder(
+          borderRadius: BorderRadius.circular(squircleRadius),
+          side: BorderSide(
+            color: dark ? Colors.white.withValues(alpha: 0.14) : Colors.white.withValues(alpha: 0.92),
+            width: 1.1,
           ),
-          child: Container(
-            padding: EdgeInsets.all(innerPad),
-            decoration: BoxDecoration(
-              color: mew.accentSoft.withValues(alpha: dark ? 0.55 : 0.72),
-              borderRadius: BorderRadius.circular(compact ? 17 : 23),
-              border: Border.all(color: mew.subtleBorder.withValues(alpha: dark ? 0.65 : 0.95), width: 0.85),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(compact ? 14 : 19),
-              child: Image.asset('assets/images/icon.png', width: iconSize, height: iconSize),
-            ),
+        );
+        final sectionGap = switch (density) {
+          _Density.compact => 12.0,
+          _Density.regular => 22.0,
+          _Density.spacious => 28.0,
+        };
+        final bentoGap = compact ? 8.0 : 10.0;
+        final ctaHeight = compact ? 48.0 : 52.0;
+
+        final emblemStage = SizedBox(
+          width: stageSize,
+          height: stageSize,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                width: stageSize,
+                height: stageSize,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  gradient: RadialGradient(
+                    colors: [
+                      scheme.primary.withValues(alpha: dark ? 0.24 : 0.16),
+                      scheme.primary.withValues(alpha: dark ? 0.08 : 0.05),
+                      scheme.primary.withValues(alpha: 0.0),
+                    ],
+                    stops: const [0.0, 0.52, 1.0],
+                  ),
+                ),
+              ),
+              SizedBox(
+                width: stageSize,
+                height: stageSize,
+                child: CustomPaint(
+                  painter: _BrandOrbitPainter(primary: scheme.primary, border: mew.cardBorder, dark: dark),
+                ),
+              ),
+              Container(
+                width: medallionSize,
+                height: medallionSize,
+                decoration: ShapeDecoration(
+                  shape: medallionShape,
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: dark
+                        ? const [Color(0xFF302820), Color(0xFF221C17), Color(0xFF1A1511)]
+                        : const [Color(0xFFFFFFFF), Color(0xFFFCF6EE), Color(0xFFF2E5D5)],
+                  ),
+                  shadows: [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: dark ? 0.30 : 0.18),
+                      blurRadius: 26,
+                      offset: const Offset(0, 10),
+                    ),
+                    BoxShadow(
+                      color: mew.shadowColor.withValues(alpha: dark ? 0.32 : 0.08),
+                      blurRadius: 10,
+                      offset: const Offset(0, 3),
+                    ),
+                  ],
+                ),
+                child: ClipPath(
+                  clipper: ShapeBorderClipper(
+                    shape: ContinuousRectangleBorder(borderRadius: BorderRadius.circular(squircleRadius)),
+                  ),
+                  child: Transform.scale(
+                    scale: 1.22,
+                    child: Image.asset(
+                      'assets/images/icon_fg.png',
+                      width: medallionSize,
+                      height: medallionSize,
+                      filterQuality: FilterQuality.high,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ),
         );
 
-        final wordmarkStyle = (compact ? theme.textTheme.headlineMedium : theme.textTheme.displaySmall)?.copyWith(
+        final editionPill = Container(
+          padding: EdgeInsets.symmetric(horizontal: 11, vertical: compact ? 3.5 : 4.5),
+          decoration: BoxDecoration(
+            color: scheme.primary.withValues(alpha: dark ? 0.14 : 0.08),
+            borderRadius: MewRadius.rPill,
+            border: Border.all(color: scheme.primary.withValues(alpha: dark ? 0.30 : 0.20), width: 0.8),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                width: 5,
+                height: 5,
+                decoration: BoxDecoration(
+                  color: scheme.primary,
+                  shape: BoxShape.circle,
+                  boxShadow: [BoxShadow(color: scheme.primary.withValues(alpha: dark ? 0.55 : 0.40), blurRadius: 6)],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  t('旗舰对话 · 云端编程 · 隐私主权', 'AI CHAT · CLOUD AGENTS · LOCAL-FIRST'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.6,
+                    color: scheme.primary,
+                    height: 1.15,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+
+        final wordmarkStyle = theme.textTheme.displaySmall?.copyWith(
+          fontSize: compact ? 30 : (spacious ? 40 : 35),
           fontWeight: FontWeight.w800,
-          letterSpacing: -1.1,
+          letterSpacing: -1.2,
+          height: 1.1,
           color: scheme.onSurface,
         );
+
+        Widget buildMonoTag(String label, Color accent) {
+          final fg = dark ? Color.lerp(accent, Colors.white, 0.24)! : accent;
+          return Container(
+            padding: EdgeInsets.symmetric(horizontal: compact ? 6.5 : 8, vertical: compact ? 2.5 : 3),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: dark ? 0.16 : 0.09),
+              borderRadius: MewRadius.rPill,
+              border: Border.all(color: accent.withValues(alpha: dark ? 0.28 : 0.18), width: 0.7),
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontSize: compact ? 9.5 : 10,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.5,
+                color: fg,
+                height: 1.1,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          );
+        }
+
+        final featuredBento = Container(
+          padding: EdgeInsets.symmetric(horizontal: compact ? 13 : 16, vertical: compact ? 11 : 14),
+          decoration: ShapeDecoration(
+            shape: ContinuousRectangleBorder(
+              borderRadius: BorderRadius.circular(compact ? 30 : 38),
+              side: BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.28 : 0.18), width: 0.9),
+            ),
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [
+                mew.elevatedSurface,
+                Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.10 : 0.055), mew.cardSurface),
+              ],
+            ),
+            shadows: MewShadows.soft(context),
+          ),
+          child: Row(
+            children: [
+              IconBadge(
+                Icons.auto_awesome_rounded,
+                color: scheme.primary,
+                size: compact ? 34 : 38,
+                iconSize: compact ? 17 : 19,
+                radius: compact ? 11 : 13,
+              ),
+              SizedBox(width: compact ? 11 : 13),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            t('多模态灵动对话', 'Multimodal Fluid Chat'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.titleSmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        buildMonoTag(t('流式 · 分支', 'STREAM · TREE'), scheme.primary),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      t('思考链透视 · 消息分支树 · 联网与函数绘图', 'Live reasoning · Branch trees · Search & plots'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.3),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+
+        Widget miniBentoCard({
+          required IconData icon,
+          required Color accent,
+          required String tag,
+          required String title,
+          required String subtitle,
+        }) {
+          return Container(
+            padding: EdgeInsets.symmetric(horizontal: compact ? 12 : 14, vertical: compact ? 10 : 13),
+            decoration: ShapeDecoration(
+              shape: ContinuousRectangleBorder(
+                borderRadius: BorderRadius.circular(compact ? 28 : 34),
+                side: BorderSide(color: accent.withValues(alpha: dark ? 0.26 : 0.18), width: 0.85),
+              ),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  mew.cardSurface,
+                  Color.alphaBlend(accent.withValues(alpha: dark ? 0.09 : 0.045), mew.cardSurface),
+                ],
+              ),
+              shadows: dark ? null : MewShadows.soft(context),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    IconBadge(icon, color: accent, size: compact ? 30 : 34, iconSize: compact ? 15 : 17, radius: 10),
+                    const Spacer(),
+                    buildMonoTag(tag, accent),
+                  ],
+                ),
+                SizedBox(height: compact ? 7 : 10),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: scheme.onSurface,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.2,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, height: 1.25),
+                ),
+              ],
+            ),
+          );
+        }
 
         return Column(
           mainAxisSize: allowScroll ? MainAxisSize.min : MainAxisSize.max,
           children: [
             if (!allowScroll) const Spacer(flex: 3),
             if (reduce)
-              heroPedestal
+              emblemStage
             else
               TweenAnimationBuilder<double>(
                 tween: Tween(begin: 0, end: 1),
@@ -389,13 +639,15 @@ class _OnboardingPageState extends State<OnboardingPage> {
                 curve: MewMotion.spring,
                 builder: (context, v, child) => Opacity(
                   opacity: v.clamp(0.0, 1.0),
-                  child: Transform.scale(scale: 0.86 + 0.14 * v, child: child),
+                  child: Transform.scale(scale: 0.88 + 0.12 * v, child: child),
                 ),
-                child: heroPedestal,
+                child: emblemStage,
               ),
-            SizedBox(height: compact ? 12 : (spacious ? 22 : 18)),
+            SizedBox(height: compact ? 10 : (spacious ? 18 : 14)),
+            EntranceFx(index: 1, child: editionPill),
+            SizedBox(height: compact ? 5 : 8),
             EntranceFx(index: 1, child: Text('MewHub', style: wordmarkStyle)),
-            SizedBox(height: compact ? 4 : 6),
+            SizedBox(height: compact ? 4 : 5),
             EntranceFx(
               index: 2,
               child: Text(
@@ -406,20 +658,22 @@ class _OnboardingPageState extends State<OnboardingPage> {
                 style: (compact ? theme.textTheme.bodyMedium : theme.textTheme.titleMedium)?.copyWith(
                   color: scheme.onSurfaceVariant,
                   fontWeight: FontWeight.w500,
-                  height: 1.35,
+                  height: 1.32,
                 ),
               ),
             ),
-            if (!compact) ...[
-              const SizedBox(height: 12),
+            if (showMotto) ...[
+              const SizedBox(height: 6),
               EntranceFx(
                 index: 2,
-                child: Container(
-                  width: 30,
-                  height: 2.5,
-                  decoration: BoxDecoration(
-                    color: scheme.primary.withValues(alpha: 0.42),
-                    borderRadius: MewRadius.rPill,
+                child: Text(
+                  t('将灵动思考与远端工程，凝练于一处静谧空间', 'Fluid reasoning and remote engineering in one quiet space'),
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                    height: 1.3,
                   ),
                 ),
               ),
@@ -427,84 +681,66 @@ class _OnboardingPageState extends State<OnboardingPage> {
             SizedBox(height: sectionGap),
             EntranceFx(
               index: 3,
-              child: MewCard(
-                borderRadius: MewRadius.rXl,
-                padding: EdgeInsets.symmetric(vertical: compact ? 4 : 6),
-                child: Column(
-                  children: [
-                    for (var i = 0; i < manifesto.length; i++) ...[
-                      Padding(
-                        padding: EdgeInsets.symmetric(horizontal: compact ? 14 : 18, vertical: rowVPadding),
-                        child: Row(
-                          children: [
-                            IconBadge(
-                              manifesto[i].$1,
-                              color: manifesto[i].$2,
-                              size: badgeSize,
-                              iconSize: compact ? 17 : 19,
-                            ),
-                            SizedBox(width: compact ? 12 : 14),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    manifesto[i].$3,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: theme.textTheme.titleSmall?.copyWith(
-                                      color: scheme.onSurface,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -0.15,
-                                    ),
-                                  ),
-                                  if (showSubCaptions) ...[
-                                    const SizedBox(height: 2),
-                                    Text(
-                                      manifesto[i].$4,
-                                      maxLines: compact ? 1 : 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: theme.textTheme.bodySmall?.copyWith(
-                                        color: scheme.onSurfaceVariant,
-                                        height: 1.3,
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ],
+              child: Column(
+                children: [
+                  featuredBento,
+                  SizedBox(height: bentoGap),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: miniBentoCard(
+                          icon: Icons.terminal_rounded,
+                          accent: mew.accentPartner,
+                          tag: 'SSH',
+                          title: t('云端编程双模', 'Cloud Coding'),
+                          subtitle: t('远端 Agent 随时协同', 'Remote AI workspace'),
                         ),
                       ),
-                      if (i < manifesto.length - 1)
-                        Divider(
-                          indent: compact ? 60 : 70,
-                          endIndent: compact ? 14 : 18,
-                          height: 1,
-                          color: mew.subtleBorder,
+                      SizedBox(width: bentoGap),
+                      Expanded(
+                        child: miniBentoCard(
+                          icon: Icons.shield_outlined,
+                          accent: mew.success,
+                          tag: 'E2EE',
+                          title: t('本机隐私主权', 'Local-First'),
+                          subtitle: t('钥匙串加密与云同步', 'Keychain & WebDAV'),
                         ),
+                      ),
                     ],
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
             if (allowScroll) SizedBox(height: sectionGap) else const Spacer(flex: 4),
             EntranceFx(
               index: 4,
-              child: SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  key: const ValueKey('onboarding-next-0'),
-                  onPressed: () => _goToPage(1),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Flexible(
-                        child: Text(t('探索核心特性', 'Explore Features'), maxLines: 1, overflow: TextOverflow.ellipsis),
-                      ),
-                      const SizedBox(width: 6),
-                      const Icon(Icons.arrow_forward_rounded, size: 18),
-                    ],
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: MewRadius.rPill,
+                  boxShadow: [
+                    BoxShadow(
+                      color: scheme.primary.withValues(alpha: dark ? 0.28 : 0.22),
+                      blurRadius: 20,
+                      offset: const Offset(0, 7),
+                    ),
+                  ],
+                ),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    key: const ValueKey('onboarding-next-0'),
+                    onPressed: () => _goToPage(1),
+                    style: FilledButton.styleFrom(minimumSize: Size.fromHeight(ctaHeight)),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Flexible(
+                          child: Text(t('探索核心特性', 'Explore Features'), maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
+                        const SizedBox(width: 6),
+                        const Icon(Icons.arrow_forward_rounded, size: 18),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -914,317 +1150,520 @@ class _OnboardingPageState extends State<OnboardingPage> {
       ('assets/providers/deepseek.png', 'DeepSeek'),
     ];
 
-    return _pageFrame(
-      context,
-      builder: (context, density, allowScroll, innerHeight) {
-        final compact = density == _Density.compact;
-        final spacious = density == _Density.spacious;
-        final logoSize = compact ? 40.0 : 48.0;
-        final gap = switch (density) {
-          _Density.compact => 10.0,
-          _Density.regular => 14.0,
-          _Density.spacious => 18.0,
-        };
-        final showSecurityNote = innerHeight >= 480;
-        final zakoAccent = dark ? const Color(0xFFD6A07F) : const Color(0xFF9C6241);
+    final bottomChrome = MediaQuery.paddingOf(context).bottom + 31.0;
+    final intrusion = math.max(0.0, MediaQuery.viewInsetsOf(context).bottom - bottomChrome);
 
-        final brandCard = Container(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                mew.elevatedSurface,
-                Color.alphaBlend(zakoAccent.withValues(alpha: dark ? 0.14 : 0.085), mew.cardSurface),
-              ],
-            ),
-            borderRadius: compact ? MewRadius.rLg : MewRadius.rXl,
-            border: Border.all(color: zakoAccent.withValues(alpha: dark ? 0.34 : 0.24), width: 0.95),
-            boxShadow: dark ? null : MewShadows.soft(context),
-          ),
-          padding: EdgeInsets.all(compact ? 12 : (spacious ? 20 : 16)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+    return ClipRect(
+      child: _KeyboardLiftStage(
+        intrusion: intrusion,
+        fieldKey: _zakoFieldBoxKey,
+        startKey: _zakoStartBoxKey,
+        child: _pageFrame(
+          context,
+          builder: (context, density, allowScroll, innerHeight) {
+            final compact = density == _Density.compact;
+            final spacious = density == _Density.spacious;
+            final logoSize = compact ? 40.0 : 48.0;
+            final gap = switch (density) {
+              _Density.compact => 10.0,
+              _Density.regular => 14.0,
+              _Density.spacious => 18.0,
+            };
+            final showSecurityNote = innerHeight >= 480;
+            final zakoAccent = dark ? const Color(0xFFD6A07F) : const Color(0xFF9C6241);
+
+            final brandCard = Container(
+              key: const ValueKey('onboarding-zako-card'),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    mew.elevatedSurface,
+                    Color.alphaBlend(zakoAccent.withValues(alpha: dark ? 0.14 : 0.085), mew.cardSurface),
+                  ],
+                ),
+                borderRadius: compact ? MewRadius.rLg : MewRadius.rXl,
+                border: Border.all(color: zakoAccent.withValues(alpha: dark ? 0.34 : 0.24), width: 0.95),
+                boxShadow: dark ? null : MewShadows.soft(context),
+              ),
+              padding: EdgeInsets.all(compact ? 12 : (spacious ? 20 : 16)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Container(
-                    width: logoSize,
-                    height: logoSize,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(compact ? 12 : 14),
-                      border: Border.all(color: zakoAccent.withValues(alpha: 0.28), width: 0.9),
-                      boxShadow: [
-                        BoxShadow(
-                          color: mew.shadowColor.withValues(alpha: dark ? 0.32 : 0.12),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
+                  Row(
+                    children: [
+                      Container(
+                        width: logoSize,
+                        height: logoSize,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(compact ? 12 : 14),
+                          border: Border.all(color: zakoAccent.withValues(alpha: 0.28), width: 0.9),
+                          boxShadow: [
+                            BoxShadow(
+                              color: mew.shadowColor.withValues(alpha: dark ? 0.32 : 0.12),
+                              blurRadius: 10,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
                         ),
-                      ],
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(compact ? 11 : 13),
-                      child: Image.asset('assets/providers/zako.png', fit: BoxFit.cover),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(compact ? 11 : 13),
+                          child: Image.asset('assets/providers/zako.png', fit: BoxFit.cover),
+                        ),
+                      ),
+                      SizedBox(width: compact ? 10 : 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'ZaKoAPI',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: (compact ? theme.textTheme.titleMedium : theme.textTheme.titleLarge)?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: -0.4,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                            Text(
+                              zakoWebsiteHost,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      MewPillBadge(
+                        label: t('官方推荐网关', 'OFFICIAL PARTNER'),
+                        icon: Icons.verified_rounded,
+                        color: zakoAccent,
+                        compact: true,
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: compact ? 10 : 14),
+                  Text(
+                    t('一把密钥，直连全球旗舰大模型', 'One Key, All Flagship AI Models'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: (compact ? theme.textTheme.titleSmall : theme.textTheme.titleMedium)?.copyWith(
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.25,
+                      color: scheme.onSurface,
+                      height: 1.28,
                     ),
                   ),
-                  SizedBox(width: compact ? 10 : 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'ZaKoAPI',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: (compact ? theme.textTheme.titleMedium : theme.textTheme.titleLarge)?.copyWith(
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -0.4,
-                            color: scheme.onSurface,
+                  SizedBox(height: compact ? 4 : 6),
+                  Text(
+                    t(
+                      '告别多重月费订阅，按量计费、多号池高并发自动容灾。原生驱动 MewHub 对话与云端 Codex / Claude Code / OpenCode。',
+                      'Skip multiple monthly subscriptions. Pay-as-you-go with multi-pool auto-failover across chat & cloud coding agents.',
+                    ),
+                    maxLines: compact ? 2 : 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: (compact ? theme.textTheme.labelSmall : theme.textTheme.bodySmall)?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      height: 1.4,
+                      fontWeight: FontWeight.w400,
+                    ),
+                  ),
+                  SizedBox(height: compact ? 9 : 13),
+                  Wrap(
+                    spacing: compact ? 5 : 7,
+                    runSpacing: compact ? 5 : 7,
+                    children: [
+                      for (final family in modelFamilies)
+                        Container(
+                          padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 8.5, vertical: compact ? 3.5 : 4.5),
+                          decoration: BoxDecoration(
+                            color: mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.92),
+                            borderRadius: MewRadius.rPill,
+                            border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.75),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              ClipOval(
+                                child: Image.asset(family.$1, width: compact ? 14 : 15, height: compact ? 14 : 15),
+                              ),
+                              const SizedBox(width: 5),
+                              Text(
+                                family.$2,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: scheme.onSurface,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.1,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        Text(
-                          zakoWebsiteHost,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                      Container(
+                        padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 8.5, vertical: compact ? 3.5 : 4.5),
+                        decoration: BoxDecoration(
+                          color: mew.accentSoft.withValues(alpha: dark ? 0.6 : 0.8),
+                          borderRadius: MewRadius.rPill,
+                          border: Border.all(color: mew.subtleBorder, width: 0.75),
+                        ),
+                        child: Text(
+                          'Kimi / GLM / MiniMax',
                           style: theme.textTheme.labelSmall?.copyWith(
                             color: scheme.onSurfaceVariant,
-                            fontWeight: FontWeight.w500,
+                            fontWeight: FontWeight.w600,
+                            height: 1.1,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  SizedBox(height: compact ? 9 : 13),
+                  Container(
+                    width: double.infinity,
+                    padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 12, vertical: compact ? 6 : 8),
+                    decoration: BoxDecoration(
+                      color: mew.codeSurface.withValues(alpha: dark ? 0.72 : 0.9),
+                      borderRadius: MewRadius.rXs,
+                      border: Border.all(color: mew.subtleBorder, width: 0.8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.link_rounded, size: 14, color: scheme.onSurfaceVariant),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            t('接入端点 · $zakoBaseUrl', 'Endpoint · $zakoBaseUrl'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w500,
+                            ),
                           ),
                         ),
                       ],
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  MewPillBadge(
-                    label: t('官方推荐网关', 'OFFICIAL PARTNER'),
-                    icon: Icons.verified_rounded,
-                    color: zakoAccent,
-                    compact: true,
-                  ),
                 ],
               ),
-              SizedBox(height: compact ? 10 : 14),
-              Text(
-                t('一把密钥，直连全球旗舰大模型', 'One Key, All Flagship AI Models'),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: (compact ? theme.textTheme.titleSmall : theme.textTheme.titleMedium)?.copyWith(
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.25,
-                  color: scheme.onSurface,
-                  height: 1.28,
-                ),
-              ),
-              SizedBox(height: compact ? 4 : 6),
-              Text(
-                t(
-                  '告别多重月费订阅，按量计费、多号池高并发自动容灾。原生驱动 MewHub 对话与云端 Codex / Claude Code / OpenCode。',
-                  'Skip multiple monthly subscriptions. Pay-as-you-go with multi-pool auto-failover across chat & cloud coding agents.',
-                ),
-                maxLines: compact ? 2 : 4,
-                overflow: TextOverflow.ellipsis,
-                style: (compact ? theme.textTheme.labelSmall : theme.textTheme.bodySmall)?.copyWith(
-                  color: scheme.onSurfaceVariant,
-                  height: 1.4,
-                  fontWeight: FontWeight.w400,
-                ),
-              ),
-              SizedBox(height: compact ? 9 : 13),
-              Wrap(
-                spacing: compact ? 5 : 7,
-                runSpacing: compact ? 5 : 7,
-                children: [
-                  for (final family in modelFamilies)
-                    Container(
-                      padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 8.5, vertical: compact ? 3.5 : 4.5),
-                      decoration: BoxDecoration(
-                        color: mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.92),
-                        borderRadius: MewRadius.rPill,
-                        border: Border.all(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.75),
+            );
+
+            final keyField = TextField(
+              key: const ValueKey('onboarding-zako-key-field'),
+              controller: _key,
+              focusNode: _keyFocus,
+              autofocus: false,
+              obscureText: _obscureKey,
+              autocorrect: false,
+              enableSuggestions: false,
+              keyboardType: TextInputType.visiblePassword,
+              textInputAction: TextInputAction.done,
+              onTapOutside: (_) => _keyFocus.unfocus(),
+              onSubmitted: (_) {
+                if (_hasKey && !_busy) unawaited(_activateZako());
+              },
+              onChanged: (_) => _handleKeyChanged(),
+              decoration: InputDecoration(
+                labelText: 'API Key',
+                hintText: t('粘贴 ZaKoAPI 密钥 (sk-...)', 'Paste your ZaKoAPI key (sk-...)'),
+                contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: compact ? 11 : 14),
+                suffixIcon: ExcludeFocus(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        key: const ValueKey('onboarding-paste-key-btn'),
+                        tooltip: t('粘贴密钥', 'Paste key'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: _busy ? null : _pasteKey,
+                        icon: const Icon(Icons.content_paste_rounded, size: 18),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          ClipOval(
-                            child: Image.asset(family.$1, width: compact ? 14 : 15, height: compact ? 14 : 15),
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            family.$2,
+                      IconButton(
+                        tooltip: _obscureKey ? t('显示 API Key', 'Show API key') : t('隐藏 API Key', 'Hide API key'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                        icon: Icon(_obscureKey ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18),
+                      ),
+                      const SizedBox(width: 4),
+                    ],
+                  ),
+                ),
+              ),
+            );
+
+            final startEnabled = _hasKey && !_busy;
+
+            return Column(
+              mainAxisSize: allowScroll ? MainAxisSize.min : MainAxisSize.max,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (!allowScroll) const Spacer(flex: 2),
+                EntranceFx(child: brandCard),
+                SizedBox(height: gap),
+                EntranceFx(
+                  index: 1,
+                  child: KeyedSubtree(key: _zakoFieldBoxKey, child: keyField),
+                ),
+                if (showSecurityNote) ...[
+                  SizedBox(height: compact ? 6 : 8),
+                  EntranceFx(
+                    index: 2,
+                    child: Row(
+                      children: [
+                        Icon(Icons.lock_outline_rounded, size: 13.5, color: scheme.onSurfaceVariant),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            t(
+                              '密钥加密保存在系统钥匙串中，仅发送至 $zakoBaseUrl。',
+                              'Stored encrypted in your system keychain and sent only to $zakoBaseUrl.',
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.labelSmall?.copyWith(
-                              color: scheme.onSurface,
-                              fontWeight: FontWeight.w600,
-                              height: 1.1,
+                              color: scheme.onSurfaceVariant,
+                              fontWeight: FontWeight.w400,
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                  Container(
-                    padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 8.5, vertical: compact ? 3.5 : 4.5),
-                    decoration: BoxDecoration(
-                      color: mew.accentSoft.withValues(alpha: dark ? 0.6 : 0.8),
-                      borderRadius: MewRadius.rPill,
-                      border: Border.all(color: mew.subtleBorder, width: 0.75),
-                    ),
-                    child: Text(
-                      'Kimi / GLM / MiniMax',
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontWeight: FontWeight.w600,
-                        height: 1.1,
-                      ),
+                        ),
+                      ],
                     ),
                   ),
                 ],
-              ),
-              SizedBox(height: compact ? 9 : 13),
-              Container(
-                width: double.infinity,
-                padding: EdgeInsets.symmetric(horizontal: compact ? 10 : 12, vertical: compact ? 6 : 8),
-                decoration: BoxDecoration(
-                  color: mew.codeSurface.withValues(alpha: dark ? 0.72 : 0.9),
-                  borderRadius: MewRadius.rXs,
-                  border: Border.all(color: mew.subtleBorder, width: 0.8),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.link_rounded, size: 14, color: scheme.onSurfaceVariant),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        t('接入端点 · $zakoBaseUrl', 'Endpoint · $zakoBaseUrl'),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w500,
-                        ),
+                if (allowScroll) SizedBox(height: gap + 4) else const Spacer(flex: 3),
+                EntranceFx(
+                  index: 3,
+                  child: SizedBox(
+                    key: _zakoStartBoxKey,
+                    width: double.infinity,
+                    child: FilledButton(
+                      key: const ValueKey('onboarding-start-btn'),
+                      onPressed: startEnabled ? _activateZako : null,
+                      child: MewAnimatedSwitcher(
+                        duration: MewMotion.fast,
+                        child: _busy
+                            ? SizedBox(
+                                key: const ValueKey('busy'),
+                                width: 20,
+                                height: 20,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: scheme.onPrimary),
+                              )
+                            : Text(t('开始使用', 'Start Using MewHub'), key: const ValueKey('idle')),
                       ),
                     ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        );
-
-        final keyField = TextField(
-          key: const ValueKey('onboarding-zako-key-field'),
-          controller: _key,
-          autofocus: false,
-          obscureText: _obscureKey,
-          autocorrect: false,
-          enableSuggestions: false,
-          onChanged: (_) => _handleKeyChanged(),
-          decoration: InputDecoration(
-            labelText: 'API Key',
-            hintText: t('粘贴 ZaKoAPI 密钥 (sk-...)', 'Paste your ZaKoAPI key (sk-...)'),
-            contentPadding: EdgeInsets.symmetric(horizontal: 16, vertical: compact ? 11 : 14),
-            suffixIcon: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  key: const ValueKey('onboarding-paste-key-btn'),
-                  tooltip: t('粘贴密钥', 'Paste key'),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: _busy ? null : _pasteKey,
-                  icon: const Icon(Icons.content_paste_rounded, size: 18),
-                ),
-                IconButton(
-                  tooltip: _obscureKey ? t('显示 API Key', 'Show API key') : t('隐藏 API Key', 'Hide API key'),
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => setState(() => _obscureKey = !_obscureKey),
-                  icon: Icon(_obscureKey ? Icons.visibility_outlined : Icons.visibility_off_outlined, size: 18),
-                ),
-                const SizedBox(width: 4),
-              ],
-            ),
-          ),
-        );
-
-        final startEnabled = _hasKey && !_busy;
-
-        return Column(
-          mainAxisSize: allowScroll ? MainAxisSize.min : MainAxisSize.max,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (!allowScroll) const Spacer(flex: 2),
-            EntranceFx(child: brandCard),
-            SizedBox(height: gap),
-            EntranceFx(index: 1, child: keyField),
-            if (showSecurityNote) ...[
-              SizedBox(height: compact ? 6 : 8),
-              EntranceFx(
-                index: 2,
-                child: Row(
-                  children: [
-                    Icon(Icons.lock_outline_rounded, size: 13.5, color: scheme.onSurfaceVariant),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        t(
-                          '密钥加密保存在系统钥匙串中，仅发送至 $zakoBaseUrl。',
-                          'Stored encrypted in your system keychain and sent only to $zakoBaseUrl.',
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.labelSmall?.copyWith(
-                          color: scheme.onSurfaceVariant,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-            if (allowScroll) SizedBox(height: gap + 4) else const Spacer(flex: 3),
-            EntranceFx(
-              index: 3,
-              child: SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  key: const ValueKey('onboarding-start-btn'),
-                  onPressed: startEnabled ? _activateZako : null,
-                  child: MewAnimatedSwitcher(
-                    duration: MewMotion.fast,
-                    child: _busy
-                        ? SizedBox(
-                            key: const ValueKey('busy'),
-                            width: 20,
-                            height: 20,
-                            child: CircularProgressIndicator(strokeWidth: 2, color: scheme.onPrimary),
-                          )
-                        : Text(t('开始使用', 'Start Using MewHub'), key: const ValueKey('idle')),
                   ),
                 ),
-              ),
-            ),
-            SizedBox(height: compact ? 2 : 6),
-            EntranceFx(
-              index: 4,
-              child: TextButton(
-                key: const ValueKey('onboarding-zako-site-btn'),
-                onPressed: () =>
-                    _openExternal(zakoWebsite, errorLabel: t('无法打开 ZaKoAPI 官网', 'Could not open ZaKoAPI website')),
-                style: TextButton.styleFrom(
-                  foregroundColor: zakoAccent,
-                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 6 : 8),
-                  minimumSize: Size(0, compact ? 34 : 38),
+                SizedBox(height: compact ? 2 : 6),
+                EntranceFx(
+                  index: 4,
+                  child: TextButton(
+                    key: const ValueKey('onboarding-zako-site-btn'),
+                    onPressed: () =>
+                        _openExternal(zakoWebsite, errorLabel: t('无法打开 ZaKoAPI 官网', 'Could not open ZaKoAPI website')),
+                    style: TextButton.styleFrom(
+                      foregroundColor: zakoAccent,
+                      padding: EdgeInsets.symmetric(horizontal: 10, vertical: compact ? 6 : 8),
+                      minimumSize: Size(0, compact ? 34 : 38),
+                    ),
+                    child: Text(
+                      t(
+                        '还没有 API Key？前往 ZaKoAPI 官网获取 (zakoapi.ai) ↗',
+                        'No API key yet? Get one at ZaKoAPI (zakoapi.ai) ↗',
+                      ),
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(color: zakoAccent, fontWeight: FontWeight.w600),
+                    ),
+                  ),
                 ),
-                child: Text(
-                  t('还没有 API Key？前往 ZaKoAPI 官网获取 (zakoapi.ai) ↗', 'No API key yet? Get one at ZaKoAPI (zakoapi.ai) ↗'),
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelMedium?.copyWith(color: zakoAccent, fontWeight: FontWeight.w600),
-                ),
-              ),
-            ),
-          ],
-        );
-      },
+              ],
+            );
+          },
+        ),
+      ),
     );
+  }
+}
+
+class _BrandOrbitPainter extends CustomPainter {
+  const _BrandOrbitPainter({required this.primary, required this.border, required this.dark});
+
+  final Color primary;
+  final Color border;
+  final bool dark;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final shortest = size.shortestSide;
+    final outerRadius = shortest * 0.49;
+    final innerRadius = shortest * 0.41;
+
+    final innerRing = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.75
+      ..color = Color.lerp(border, primary, 0.25)!.withValues(alpha: dark ? 0.22 : 0.20);
+    canvas.drawCircle(center, innerRadius, innerRing);
+
+    final innerAccentArc = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round
+      ..color = primary.withValues(alpha: dark ? 0.26 : 0.22);
+    canvas.drawArc(Rect.fromCircle(center: center, radius: innerRadius), -1.2, 1.35, false, innerAccentArc);
+
+    final outerArc = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.85
+      ..strokeCap = StrokeCap.round
+      ..color = primary.withValues(alpha: dark ? 0.20 : 0.16);
+    final outerRect = Rect.fromCircle(center: center, radius: outerRadius);
+    canvas.drawArc(outerRect, -2.55, 1.65, false, outerArc);
+    canvas.drawArc(outerRect, 0.35, 1.5, false, outerArc);
+
+    final outerHairline = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 0.65
+      ..strokeCap = StrokeCap.round
+      ..color = border.withValues(alpha: dark ? 0.20 : 0.24);
+    canvas.drawArc(outerRect, -0.55, 0.65, false, outerHairline);
+    canvas.drawArc(outerRect, 2.15, 0.9, false, outerHairline);
+
+    const dotAngles = [(-0.62, 1.0, 0.52), (2.32, 0.83, 0.36), (1.02, 1.0, 0.28)];
+    for (final (angle, factor, alpha) in dotAngles) {
+      final radius = factor == 1.0 ? outerRadius : innerRadius;
+      final point = Offset(center.dx + math.cos(angle) * radius, center.dy + math.sin(angle) * radius);
+      if (alpha > 0.45) {
+        canvas.drawCircle(point, 3.2, Paint()..color = primary.withValues(alpha: dark ? 0.20 : 0.15));
+      }
+      canvas.drawCircle(point, 1.25, Paint()..color = primary.withValues(alpha: alpha));
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _BrandOrbitPainter oldDelegate) =>
+      oldDelegate.primary != primary || oldDelegate.border != border || oldDelegate.dark != dark;
+}
+
+class _KeyboardLiftStage extends SingleChildRenderObjectWidget {
+  const _KeyboardLiftStage({
+    required this.intrusion,
+    required this.fieldKey,
+    required this.startKey,
+    required super.child,
+  });
+
+  final double intrusion;
+  final GlobalKey fieldKey;
+  final GlobalKey startKey;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderKeyboardLiftStage(intrusion: intrusion, fieldKey: fieldKey, startKey: startKey);
+
+  @override
+  void updateRenderObject(BuildContext context, covariant _RenderKeyboardLiftStage renderObject) {
+    renderObject
+      ..intrusion = intrusion
+      ..fieldKey = fieldKey
+      ..startKey = startKey;
+  }
+}
+
+class _RenderKeyboardLiftStage extends RenderShiftedBox {
+  _RenderKeyboardLiftStage({required this._intrusion, required this._fieldKey, required this._startKey}) : super(null);
+
+  double _intrusion;
+  double get intrusion => _intrusion;
+  set intrusion(double value) {
+    if (_intrusion == value) return;
+    _intrusion = value;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  GlobalKey _fieldKey;
+  GlobalKey get fieldKey => _fieldKey;
+  set fieldKey(GlobalKey value) {
+    if (identical(_fieldKey, value)) return;
+    _fieldKey = value;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  GlobalKey _startKey;
+  GlobalKey get startKey => _startKey;
+  set startKey(GlobalKey value) {
+    if (identical(_startKey, value)) return;
+    _startKey = value;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+  }
+
+  double _resolveDy() {
+    final c = child;
+    if (_intrusion <= 0 || c == null || !c.hasSize || !hasSize) return 0.0;
+    final fieldObj = _fieldKey.currentContext?.findRenderObject();
+    if (fieldObj is! RenderBox || !fieldObj.attached || !fieldObj.hasSize) return 0.0;
+
+    final fieldTop = fieldObj.localToGlobal(Offset.zero, ancestor: c).dy;
+    final visibleBottom = size.height - _intrusion - 14.0;
+    final fieldBottom = fieldTop + fieldObj.size.height;
+
+    final startObj = _startKey.currentContext?.findRenderObject();
+    final startBox = startObj is RenderBox && startObj.attached && startObj.hasSize ? startObj : null;
+    final startTop = startBox?.localToGlobal(Offset.zero, ancestor: c).dy;
+    final startBottom = (startTop ?? fieldBottom) + (startBox?.size.height ?? 0.0);
+
+    final wantLift = math.max(0.0, startBottom - visibleBottom);
+    final minLift = math.max(0.0, fieldBottom - visibleBottom);
+    final maxLift = math.max(0.0, fieldTop - 10.0);
+    return -math.min(maxLift, math.max(minLift, wantLift));
+  }
+
+  @override
+  void performLayout() {
+    final c = child;
+    if (c == null) {
+      size = constraints.smallest;
+      return;
+    }
+    c.layout(constraints, parentUsesSize: true);
+    size = constraints.constrain(c.size);
+    (c.parentData! as BoxParentData).offset = Offset.zero;
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = child;
+    if (c != null) {
+      context.paintChild(c, offset + Offset(0, _resolveDy()));
+    }
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final c = child;
+    if (c == null) return false;
+    return result.addWithPaintOffset(
+      offset: Offset(0, _resolveDy()),
+      position: position,
+      hitTest: (BoxHitTestResult result, Offset transformed) => c.hitTest(result, position: transformed),
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderObject child, Matrix4 transform) {
+    final dy = _resolveDy();
+    if (dy != 0.0) {
+      transform.multiply(Matrix4.translationValues(0.0, dy, 0.0));
+    }
   }
 }
