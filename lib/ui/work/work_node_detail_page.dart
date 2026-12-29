@@ -60,6 +60,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   bool _policyLoading = false;
   bool _policySaving = false;
   bool _policyUnsupported = false;
+  bool _savingSandboxNetwork = false;
   bool _lastMirrorDirty = false;
   Timer? _cooldownTimer;
 
@@ -228,6 +229,18 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
 
   Future<void> _saveNode(WorkAppState work, WorkNode updated) async {
     await work.saveNode(updated);
+  }
+
+  Future<void> _toggleSandboxNetwork(WorkAppState work, WorkNode node, bool enabled) async {
+    if (_savingSandboxNetwork) return;
+    setState(() => _savingSandboxNetwork = true);
+    try {
+      await work.setNodeSandboxNetwork(node.id, enabled);
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    } finally {
+      if (mounted) setState(() => _savingSandboxNetwork = false);
+    }
   }
 
   Future<void> _renameNode(WorkAppState work, WorkNode node) async {
@@ -2219,7 +2232,7 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
             ],
           ),
 
-          // Section 4: Engine Built-in Policy, Unified 6-Level Effort & Coding Engine
+          // Section 4: Engine Built-in Policy, Unified 6-Level Effort & Sandbox Network
           Builder(
             builder: (context) {
               final effectiveEffort = WorkReasoningEffort.effective(
@@ -2283,30 +2296,18 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                       ),
                     ),
                   ),
-                  ListTile(
-                    key: const ValueKey('node-detail-coding-engines-tile'),
-                    leading: const IconBadge(Icons.memory_rounded),
-                    title: Text(t('内置编程引擎', 'Coding Engine')),
-                    subtitle: Padding(
-                      padding: const EdgeInsets.only(top: 6),
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: [
-                          for (final engine in kWorkBuiltInCodingEngines)
-                            MewPillBadge(
-                              label: engine.id == node.codingEngine.id
-                                  ? '${engine.shortName} · ${t('当前实例', 'Active')}'
-                                  : engine.shortName,
-                              icon: engine.id == node.codingEngine.id
-                                  ? Icons.check_circle_outline_rounded
-                                  : Icons.layers_outlined,
-                              color: engine.id == node.codingEngine.id ? agentColor : scheme.onSurfaceVariant,
-                              compact: true,
-                            ),
-                        ],
+                  SwitchListTile(
+                    key: const ValueKey('node-detail-sandbox-network-switch'),
+                    secondary: const IconBadge(Icons.public_rounded),
+                    title: Text(t('允许沙盒联网与实时网页搜索', 'Sandbox network & live web search')),
+                    subtitle: Text(
+                      t(
+                        '默认开启；允许云电脑任务与沙盒命令访问外网及联网搜索',
+                        'Enabled by default; allows cloud tasks and sandbox commands to access the network and live web search',
                       ),
                     ),
+                    value: node.sandboxNetwork,
+                    onChanged: _savingSandboxNetwork ? null : (v) => unawaited(_toggleSandboxNetwork(work, node, v)),
                   ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 10, 16, 14),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -2161,6 +2162,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.entry.files.isEmpty) return const SizedBox.shrink();
     final child = widget.isRunning ? _buildRunningBar(context) : _buildCompletedCard(context);
     if (MewMotion.reduceMotion(context)) return child;
     return AnimatedSwitcher(
@@ -2224,7 +2226,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
                           children: [
                             Flexible(
                               child: Text(
-                                t('代码变更 · ${entry.files.length} 个文件', 'Code changes · ${entry.files.length} files'),
+                                t('项目变更 · ${entry.files.length} 个文件', 'Project changes · ${entry.files.length} files'),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: theme.textTheme.labelMedium?.copyWith(
@@ -2417,7 +2419,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
                                 Text(
-                                  t('代码变更', 'Code changes'),
+                                  t('项目变更', 'Project changes'),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: theme.textTheme.titleSmall?.copyWith(
@@ -3516,4 +3518,194 @@ String? _effortBadgeLabel(String raw) {
 String _formatDuration(int ms) {
   if (ms < 1000) return '${ms}ms';
   return '${(ms / 1000).toStringAsFixed(1)}s';
+}
+
+/// Calm inline Antigravity-style status indicator shown directly beneath the
+/// active turn while the session is running.
+class WorkLiveStatusIndicator extends StatefulWidget {
+  const WorkLiveStatusIndicator({
+    super.key,
+    required this.sessionState,
+    required this.entries,
+    required this.agents,
+    this.startedAt,
+  });
+
+  final WorkSessionState sessionState;
+  final List<WorkTimelineEntry> entries;
+  final List<WorkAgentInfo> agents;
+  final DateTime? startedAt;
+
+  @override
+  State<WorkLiveStatusIndicator> createState() => _WorkLiveStatusIndicatorState();
+}
+
+class _WorkLiveStatusIndicatorState extends State<WorkLiveStatusIndicator> with SingleTickerProviderStateMixin {
+  AnimationController? _controller;
+
+  void _syncTicker(bool animate) {
+    if (animate) {
+      _controller ??= AnimationController(vsync: this, duration: const Duration(milliseconds: 1100));
+      if (!_controller!.isAnimating) _controller!.repeat();
+    } else {
+      _controller?.stop();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncTicker(!MewMotion.reduceMotion(context));
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final reduce = MewMotion.reduceMotion(context);
+    final (label, isWarning) = _deriveLiveStatus(
+      sessionState: widget.sessionState,
+      entries: widget.entries,
+      agents: widget.agents,
+    );
+    final accent = isWarning ? mew.warning : scheme.onSurfaceVariant;
+    final dotColor = isWarning ? mew.warning : scheme.primary;
+    final controller = _controller;
+
+    Widget buildGrid(double phaseValue, {required bool animated}) {
+      const staticOpacities = [0.85, 0.55, 0.35];
+      Widget dot(int row, int col) {
+        final double opacity;
+        if (!animated) {
+          opacity = staticOpacities[row + col];
+        } else {
+          final phase = (phaseValue - (row + col) * 0.18) % 1.0;
+          final wave = 0.5 - 0.5 * math.cos(phase * math.pi * 2);
+          opacity = 0.25 + 0.70 * wave;
+        }
+        return Container(
+          width: 3.2,
+          height: 3.2,
+          decoration: BoxDecoration(
+            color: dotColor.withValues(alpha: opacity),
+            shape: BoxShape.circle,
+          ),
+        );
+      }
+
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(mainAxisSize: MainAxisSize.min, children: [dot(0, 0), const SizedBox(width: 2.2), dot(0, 1)]),
+          const SizedBox(height: 2.2),
+          Row(mainAxisSize: MainAxisSize.min, children: [dot(1, 0), const SizedBox(width: 2.2), dot(1, 1)]),
+        ],
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 6, 4, 10),
+      child: Row(
+        children: [
+          RepaintBoundary(
+            child: reduce || controller == null
+                ? buildGrid(0, animated: false)
+                : AnimatedBuilder(
+                    animation: controller,
+                    builder: (_, _) => buildGrid(controller.value, animated: true),
+                  ),
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontSize: 13.0,
+                fontWeight: FontWeight.w500,
+                color: accent,
+                height: 1.3,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+(String label, bool isWarning) _deriveLiveStatus({
+  required WorkSessionState sessionState,
+  required List<WorkTimelineEntry> entries,
+  required List<WorkAgentInfo> agents,
+}) {
+  if (sessionState == WorkSessionState.waitingApproval) {
+    return (t('等待审批确认…', 'Waiting for approval…'), true);
+  }
+  if (sessionState == WorkSessionState.waitingInput) {
+    return (t('等待你的回答…', 'Waiting for your answer…'), true);
+  }
+
+  final activeAgents = sortWorkAgentsForDisplay(agents).where((a) => a.isActive).toList();
+  if (activeAgents.isNotEmpty) {
+    final agent = activeAgents.first;
+    final action = agent.currentAction.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final name = agent.name.trim().isNotEmpty ? agent.name.trim() : agent.role.trim();
+    final detail = action.isNotEmpty ? action : (name.isNotEmpty ? name : t('协作中', 'working'));
+    return (t('子智能体协作中 · $detail', 'Subagent working · $detail'), false);
+  }
+
+  var turnStart = 0;
+  for (var i = entries.length - 1; i >= 0; i--) {
+    if (entries[i] is UserPromptEntry) {
+      turnStart = i + 1;
+      break;
+    }
+  }
+
+  for (var i = entries.length - 1; i >= turnStart; i--) {
+    final entry = entries[i];
+    switch (entry) {
+      case ExplorationGroupEntry(:final group) when group.isRunning:
+        return (t('正在检索代码…', 'Exploring codebase…'), false);
+      case ToolCallEntry(:final call) when call.isRunning:
+        final rawTitle = call.title.replaceAll(RegExp(r'\s+'), ' ').trim();
+        final toolTitle = rawTitle.isNotEmpty ? rawTitle : workToolKindLabel(call.kind);
+        return (t('正在执行 · $toolTitle', 'Running · $toolTitle'), false);
+      case ReasoningEntry() when !entry.completed:
+        final preview = _extractReasoningPreview(entry.text);
+        return (preview ?? t('思考中…', 'Thinking…'), false);
+      case AssistantMessageEntry() when !entry.completed:
+        return (entry.text.trim().isEmpty ? t('思考中…', 'Thinking…') : t('正在生成回复…', 'Generating response…'), false);
+      default:
+        break;
+    }
+  }
+
+  return (t('思考中…', 'Thinking…'), false);
+}
+
+String? _extractReasoningPreview(String raw) {
+  final lines = raw.split(RegExp(r'\r?\n'));
+  for (var i = lines.length - 1; i >= 0; i--) {
+    var line = lines[i].trim();
+    if (line.isEmpty) continue;
+    line = line
+        .replaceFirst(RegExp(r'^(?:#{1,6}\s+|>\s*|[-*+]\s+)'), '')
+        .replaceAll('**', '')
+        .replaceAll('__', '')
+        .replaceAll('`', '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (line.isNotEmpty) return line;
+  }
+  return null;
 }

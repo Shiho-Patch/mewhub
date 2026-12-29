@@ -530,6 +530,7 @@ class WorkNode {
     this.defaultReasoningEffort = WorkReasoningEffort.high,
     this.defaultExecutionTier = WorkExecutionTier.standard,
     this.defaultEngineId = 'codex-appserver',
+    this.sandboxNetwork = true,
     this.agentKind = '',
     this.claudeVersion = '',
     this.opencodeVersion = '',
@@ -565,6 +566,7 @@ class WorkNode {
   final WorkReasoningEffort defaultReasoningEffort;
   final WorkExecutionTier defaultExecutionTier;
   final String defaultEngineId;
+  final bool sandboxNetwork;
   final String agentKind;
   final String claudeVersion;
   final String opencodeVersion;
@@ -671,6 +673,7 @@ class WorkNode {
     WorkReasoningEffort? defaultReasoningEffort,
     WorkExecutionTier? defaultExecutionTier,
     String? defaultEngineId,
+    bool? sandboxNetwork,
     String? agentKind,
     String? claudeVersion,
     String? opencodeVersion,
@@ -705,6 +708,7 @@ class WorkNode {
     defaultReasoningEffort: defaultReasoningEffort ?? this.defaultReasoningEffort,
     defaultExecutionTier: defaultExecutionTier ?? this.defaultExecutionTier,
     defaultEngineId: defaultEngineId ?? this.defaultEngineId,
+    sandboxNetwork: sandboxNetwork ?? this.sandboxNetwork,
     agentKind: agentKind ?? this.agentKind,
     claudeVersion: claudeVersion ?? this.claudeVersion,
     opencodeVersion: opencodeVersion ?? this.opencodeVersion,
@@ -755,6 +759,9 @@ class WorkNode {
       ),
       defaultExecutionTier: WorkExecutionTier.fromWire(j['defaultExecutionTier'] ?? j['default_execution_tier']),
       defaultEngineId: resolvedEngineId,
+      sandboxNetwork: (j.containsKey('sandbox_network') || j.containsKey('sandboxNetwork'))
+          ? asBool(j['sandbox_network'] ?? j['sandboxNetwork'], true)
+          : true,
       agentKind: rawAgentKind,
       claudeVersion: asStr(j['claudeVersion'] ?? j['claude_version']),
       opencodeVersion: asStr(j['opencodeVersion'] ?? j['opencode_version']),
@@ -790,6 +797,7 @@ class WorkNode {
     'defaultReasoningEffort': defaultReasoningEffort.wire,
     'defaultExecutionTier': defaultExecutionTier.wire,
     'defaultEngineId': defaultEngineId,
+    'sandbox_network': sandboxNetwork,
     if (agentKind.isNotEmpty) 'agentKind': agentKind,
     if (claudeVersion.isNotEmpty) 'claudeVersion': claudeVersion,
     if (opencodeVersion.isNotEmpty) 'opencodeVersion': opencodeVersion,
@@ -3044,7 +3052,7 @@ class WorkWorkspaceInfo {
     this.defaultEngine = '',
     this.defaultModel = '',
     this.approvalPolicy = '',
-    this.sandboxNetwork = false,
+    this.sandboxNetwork = true,
     this.pinned = false,
     this.branchCount,
     this.hasBranches,
@@ -3104,7 +3112,9 @@ class WorkWorkspaceInfo {
     defaultEngine: asStr(j['default_engine'] ?? j['defaultEngine']),
     defaultModel: asStr(j['default_model'] ?? j['defaultModel']),
     approvalPolicy: asStr(j['approval_policy'] ?? j['approvalPolicy']),
-    sandboxNetwork: asBool(j['sandbox_network'] ?? j['sandboxNetwork']),
+    sandboxNetwork: (j.containsKey('sandbox_network') || j.containsKey('sandboxNetwork'))
+        ? asBool(j['sandbox_network'] ?? j['sandboxNetwork'], true)
+        : true,
     pinned: asBool(j['pinned']),
     branchCount: asIntOrNull(j['branch_count'] ?? j['branchCount']),
     hasBranches: (j.containsKey('has_branches') || j.containsKey('hasBranches'))
@@ -3351,6 +3361,7 @@ class WorkNodeCapabilities {
     this.supportsPreview = true,
     this.supportsOfflineUpload = true,
     this.lowMemoryMode = false,
+    this.sandboxNetwork,
     this.availablePackVersion,
     this.packStatus,
     this.workspaces = const [],
@@ -3375,6 +3386,7 @@ class WorkNodeCapabilities {
   final bool supportsPreview;
   final bool supportsOfflineUpload;
   final bool lowMemoryMode;
+  final bool? sandboxNetwork;
   final String? availablePackVersion;
   final WorkPackStatus? packStatus;
   final List<WorkWorkspaceInfo> workspaces;
@@ -3457,6 +3469,8 @@ class WorkNodeCapabilities {
 
   factory WorkNodeCapabilities.fromJson(Map<String, dynamic> j) {
     final rawPack = asMapOrNull(j['pack_status'] ?? j['packStatus']);
+    final hasSandboxNetwork = j.containsKey('sandbox_network') || j.containsKey('sandboxNetwork');
+    final rawSandboxNetwork = j['sandbox_network'] ?? j['sandboxNetwork'];
     return WorkNodeCapabilities(
       nodeId: asStr(j['node_id'] ?? j['nodeId']),
       nodeName: asStr(j['node_name'] ?? j['nodeName']),
@@ -3480,6 +3494,7 @@ class WorkNodeCapabilities {
       supportsPreview: asBool(j['supports_preview'] ?? j['supportsPreview'], true),
       supportsOfflineUpload: asBool(j['supports_offline_upload'] ?? j['supportsOfflineUpload'], true),
       lowMemoryMode: asBool(j['low_memory_mode'] ?? j['lowMemoryMode']),
+      sandboxNetwork: hasSandboxNetwork && rawSandboxNetwork != null ? asBool(rawSandboxNetwork) : null,
       availablePackVersion: asStrOrNull(j['available_pack_version'] ?? j['availablePackVersion']),
       packStatus: rawPack == null ? null : WorkPackStatus.fromJson(rawPack),
       workspaces: mapList(j['workspaces'], WorkWorkspaceInfo.fromJson),

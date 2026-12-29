@@ -869,11 +869,8 @@ void main() {
     expect(find.byKey(const ValueKey('node-detail-turn-budget-field')), findsNothing);
     expect(find.byKey(const ValueKey('node-detail-daily-budget-field')), findsNothing);
     expect(find.byType(SegmentedButton<WorkExecutionTier>), findsNothing);
-    final enginesTile = find.byKey(const ValueKey('node-detail-coding-engines-tile'));
-    expect(enginesTile, findsOneWidget);
-    expect(find.descendant(of: enginesTile, matching: find.text('Codex CLI · 当前实例')), findsOneWidget);
-    expect(find.descendant(of: enginesTile, matching: find.text('Claude Code')), findsOneWidget);
-    expect(find.descendant(of: enginesTile, matching: find.text('OpenCode')), findsOneWidget);
+    expect(find.byKey(const ValueKey('node-detail-coding-engines-tile')), findsNothing);
+    expect(find.byKey(const ValueKey('node-detail-sandbox-network-switch')), findsOneWidget);
     expect(find.byKey(const ValueKey('node-detail-deploy-claude-btn')), findsOneWidget);
     expect(find.byKey(const ValueKey('node-detail-deploy-opencode-btn')), findsOneWidget);
 
@@ -968,7 +965,7 @@ void main() {
     await tester.pumpWidget(_wrapApp(store: h.store, app: h.app, work: work, child: const WorkPreferencesPage()));
     await tester.pumpAndSettle();
     expect(find.byType(SegmentedButton<WorkExecutionTier>), findsNothing);
-    expect(find.byKey(const ValueKey('work-pref-coding-engines-tile')), findsOneWidget);
+    expect(find.byKey(const ValueKey('work-pref-coding-engines-tile')), findsNothing);
 
     await tester.pumpWidget(_wrapApp(store: h.store, app: h.app, work: work, child: const SettingsPage()));
     await tester.pumpAndSettle();

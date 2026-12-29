@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -86,8 +87,9 @@ class WorkAppState extends ChangeNotifier {
   final Set<String> _nodesWithAccessSecret = <String>{};
   final Map<String, Map<String, bool>> _workspacePinOverrides = {};
   final Map<String, bool> _sessionPinOverrides = {};
+  final Map<String, int> _pendingRemoteReadSeqs = <String, int>{};
 
-  String _clientAppVersion = '2.7.0';
+  String _clientAppVersion = '2.7.1';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -142,37 +144,39 @@ class WorkAppState extends ChangeNotifier {
     return effectiveState.isActive;
   }).toList();
 
-  List<WorkSession> unreadCompletedSessionsForNode(String nodeId) => _sessions.where((s) {
-    if (s.nodeId != nodeId || s.archived) return false;
-    final controller = _controllers[s.id];
-    final effectiveState = controller != null ? controller.sessionState : s.state;
-    final effectiveCompleted = controller != null && controller.session.lastCompletedSeq > s.lastCompletedSeq
-        ? controller.session.lastCompletedSeq
-        : s.lastCompletedSeq;
-    final effectiveRead = controller != null && controller.session.lastReadSeq > s.lastReadSeq
-        ? controller.session.lastReadSeq
-        : s.lastReadSeq;
-    return effectiveCompleted > 0 && effectiveCompleted > effectiveRead && !effectiveState.isActive;
-  }).toList();
-
-  int get unreadCompletedSessionCount {
-    var count = 0;
-    for (final s in _sessions) {
-      if (s.archived) continue;
-      final controller = _controllers[s.id];
-      final effectiveState = controller != null ? controller.sessionState : s.state;
-      final effectiveCompleted = controller != null && controller.session.lastCompletedSeq > s.lastCompletedSeq
-          ? controller.session.lastCompletedSeq
-          : s.lastCompletedSeq;
-      final effectiveRead = controller != null && controller.session.lastReadSeq > s.lastReadSeq
-          ? controller.session.lastReadSeq
-          : s.lastReadSeq;
-      if (effectiveCompleted > 0 && effectiveCompleted > effectiveRead && !effectiveState.isActive) {
-        count++;
-      }
+  /// Returns whether [session] has an unread completed turn.
+  ///
+  /// When [excludeActiveForeground] is true, the active session is treated as
+  /// read while Work mode is open in the foreground.
+  bool isSessionUnread(WorkSession session, {bool excludeActiveForeground = true}) {
+    if (session.archived) return false;
+    final mem = _findSession(session.id) ?? session;
+    if (mem.archived) return false;
+    final ctrl = _controllers[session.id];
+    final state = ctrl != null ? ctrl.sessionState : mem.state;
+    final activeAgents = ctrl != null ? ctrl.activeAgentCount : mem.activeAgentCount;
+    if (state.isActive || activeAgents > 0) return false;
+    if (excludeActiveForeground &&
+        _mode == AppWorkspaceMode.work &&
+        _isAppInForeground &&
+        _activeSessionId == session.id) {
+      return false;
     }
-    return count;
+    final completedSeq = math.max(
+      session.lastCompletedSeq,
+      math.max(mem.lastCompletedSeq, ctrl?.session.lastCompletedSeq ?? 0),
+    );
+    final readSeq = math.max(
+      session.lastReadSeq,
+      math.max(mem.lastReadSeq, math.max(ctrl?.session.lastReadSeq ?? 0, _pendingRemoteReadSeqs[session.id] ?? 0)),
+    );
+    return completedSeq > 0 && completedSeq > readSeq;
   }
+
+  List<WorkSession> unreadCompletedSessionsForNode(String nodeId) =>
+      _sessions.where((s) => s.nodeId == nodeId && isSessionUnread(s)).toList();
+
+  int get unreadCompletedSessionCount => _sessions.where(isSessionUnread).length;
 
   int unreadCompletedCountForNode(String nodeId) => unreadCompletedSessionsForNode(nodeId).length;
 
@@ -346,6 +350,7 @@ class WorkAppState extends ChangeNotifier {
   Future<void> onAppResumed() async {
     _isAppInForeground = true;
     if (_disposed) return;
+    _maybeAutoMarkActiveSessionRead();
     final nodeId = _activeNodeId;
     if (nodeId == null) return;
     final transport = _transports[nodeId];
@@ -361,18 +366,32 @@ class WorkAppState extends ChangeNotifier {
       return;
     }
     await Future.wait([refreshNodeSessions(nodeId), refreshActiveWorkspaces(), refreshActiveSkills()]);
+    _maybeAutoMarkActiveSessionRead();
   }
 
   void setMode(AppWorkspaceMode next) {
     if (_mode == next) return;
     _mode = next;
-    if (next == AppWorkspaceMode.work && _isAppInForeground && _activeSessionId != null) {
-      final s = activeSession;
-      if (s != null && s.lastCompletedSeq > s.lastReadSeq) {
-        unawaited(markSessionRead(s.id));
-      }
+    if (next == AppWorkspaceMode.work) {
+      _maybeAutoMarkActiveSessionRead();
     }
     notifyListeners();
+  }
+
+  void _maybeAutoMarkActiveSessionRead() {
+    if (_disposed || _mode != AppWorkspaceMode.work || !_isAppInForeground) return;
+    final activeId = _activeSessionId;
+    if (activeId == null) return;
+    final active = _findSession(activeId);
+    final activeCtrl = _controllers[activeId];
+    final completedSeq = math.max(active?.lastCompletedSeq ?? 0, activeCtrl?.session.lastCompletedSeq ?? 0);
+    final readSeq = math.max(
+      active?.lastReadSeq ?? 0,
+      math.max(activeCtrl?.session.lastReadSeq ?? 0, _pendingRemoteReadSeqs[activeId] ?? 0),
+    );
+    if (completedSeq > 0 && completedSeq > readSeq) {
+      unawaited(markSessionRead(activeId));
+    }
   }
 
   void toggleMode() => setMode(_mode == AppWorkspaceMode.chat ? AppWorkspaceMode.work : AppWorkspaceMode.chat);
@@ -658,6 +677,37 @@ class WorkAppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Updates node-level sandbox network access optimistically and syncs it to
+  /// the connected remote daemon, reverting locally on non-404/405 failures.
+  Future<void> setNodeSandboxNetwork(String nodeId, bool enabled) async {
+    final previous = _findNode(nodeId);
+    if (previous == null) return;
+    final optimistic = previous.copyWith(sandboxNetwork: enabled);
+    await db.saveWorkNode(optimistic);
+    _upsertNodeInMemory(optimistic);
+    if (!_disposed) notifyListeners();
+
+    final transport = _transports[nodeId];
+    if (transport == null || !transport.isConnected) return;
+
+    try {
+      final confirmed = await transport.updateNodeSandboxNetwork(enabled);
+      if (confirmed != null && confirmed != enabled) {
+        final current = _findNode(nodeId) ?? optimistic;
+        final synced = current.copyWith(sandboxNetwork: confirmed);
+        await db.saveWorkNode(synced);
+        _upsertNodeInMemory(synced);
+        if (!_disposed) notifyListeners();
+      }
+    } catch (_) {
+      final reverted = (_findNode(nodeId) ?? optimistic).copyWith(sandboxNetwork: previous.sandboxNetwork);
+      await db.saveWorkNode(reverted);
+      _upsertNodeInMemory(reverted);
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+  }
+
   /// Removes a node, tears down its transport, deletes its sessions/events/outbox
   /// from SQLite, and removes its secrets from `mewhub.work.secrets.v1`.
   Future<void> removeNode(String nodeId) async {
@@ -691,6 +741,7 @@ class WorkAppState extends ChangeNotifier {
     _syncStatusByNode.remove(nodeId);
     _workspacePinOverrides.remove(nodeId);
     _sessionPinOverrides.removeWhere((id, _) => removedSessionIds.contains(id));
+    _pendingRemoteReadSeqs.removeWhere((id, _) => removedSessionIds.contains(id));
 
     if (_activeNodeId == nodeId) {
       _activeNodeId = _nodes.isEmpty ? null : _nodes.first.id;
@@ -1641,28 +1692,63 @@ class WorkAppState extends ChangeNotifier {
 
   /// Marks [sessionId] read locally immediately and notifies the remote daemon
   /// so read state stays synced across devices.
-  Future<void> markSessionRead(String sessionId, {int? seq}) async {
+  Future<void> markSessionRead(String sessionId, {int? seq, bool force = false}) async {
     final existing = _findSession(sessionId) ?? await db.getWorkSession(sessionId);
     if (existing == null) return;
     final controller = _controllers[sessionId];
     final base = controller?.session ?? existing;
+    final pendingSeq = _pendingRemoteReadSeqs[sessionId] ?? 0;
     var targetSeq = seq ?? 0;
     if (base.lastCompletedSeq > targetSeq) targetSeq = base.lastCompletedSeq;
     if (existing.lastCompletedSeq > targetSeq) targetSeq = existing.lastCompletedSeq;
     if ((controller?.lastSeq ?? 0) > targetSeq) targetSeq = controller!.lastSeq;
+    if (base.lastAckedSeq > targetSeq) targetSeq = base.lastAckedSeq;
+    if (existing.lastAckedSeq > targetSeq) targetSeq = existing.lastAckedSeq;
     if (base.lastReadSeq > targetSeq) targetSeq = base.lastReadSeq;
-    if (targetSeq <= 0 || targetSeq <= base.lastReadSeq) return;
+    if (existing.lastReadSeq > targetSeq) targetSeq = existing.lastReadSeq;
+    if (pendingSeq > targetSeq) targetSeq = pendingSeq;
+    if (targetSeq <= 0) return;
+    if (!force &&
+        targetSeq <= base.lastReadSeq &&
+        targetSeq <= existing.lastReadSeq &&
+        !_pendingRemoteReadSeqs.containsKey(sessionId)) {
+      return;
+    }
 
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final updated = base.copyWith(lastReadSeq: targetSeq, lastReadAtMs: nowMs);
     await db.saveWorkSession(updated);
     _upsertSessionInMemory(updated);
     controller?.mergeRemoteMetadata(updated);
+    _pendingRemoteReadSeqs[sessionId] = math.max(_pendingRemoteReadSeqs[sessionId] ?? 0, targetSeq);
     if (!_disposed) notifyListeners();
 
-    final transport = _transports[existing.nodeId];
-    if (transport != null && transport.isConnected) {
-      unawaited(transport.markSessionRead(sessionId, lastReadSeq: targetSeq).catchError((Object _) {}));
+    unawaited(_flushSinglePendingRead(existing.nodeId, sessionId, targetSeq));
+  }
+
+  Future<void> _flushSinglePendingRead(String nodeId, String sessionId, int targetSeq) async {
+    final transport = _transports[nodeId];
+    if (_disposed || transport == null || !transport.isConnected) return;
+    try {
+      await transport.markSessionRead(sessionId, lastReadSeq: targetSeq);
+      final currentPending = _pendingRemoteReadSeqs[sessionId];
+      if (currentPending != null && currentPending <= targetSeq) {
+        _pendingRemoteReadSeqs.remove(sessionId);
+      }
+    } catch (_) {
+      // Keep in _pendingRemoteReadSeqs so it retries on reconnect or next sync.
+    }
+  }
+
+  Future<void> _flushPendingRemoteReads(String nodeId) async {
+    final transport = _transports[nodeId];
+    if (_disposed || transport == null || !transport.isConnected) return;
+    if (_pendingRemoteReadSeqs.isEmpty) return;
+    for (final entry in _pendingRemoteReadSeqs.entries.toList()) {
+      if (_disposed || !transport.isConnected) return;
+      final session = _findSession(entry.key) ?? await db.getWorkSession(entry.key);
+      if (session == null || session.nodeId != nodeId) continue;
+      await _flushSinglePendingRead(nodeId, entry.key, entry.value);
     }
   }
 
@@ -2292,6 +2378,7 @@ class WorkAppState extends ChangeNotifier {
       codexVersion: nextCodexVersion,
       agentKind: nextAgentKind,
       defaultEngineId: nextDefaultEngineId,
+      sandboxNetwork: caps.sandboxNetwork ?? node.sandboxNetwork,
       claudeVersion: nextClaudeVersion,
       opencodeVersion: nextOpenCodeVersion,
       agentCliVersion: nextAgentCliVersion,
@@ -3296,6 +3383,9 @@ class WorkAppState extends ChangeNotifier {
     final transport = _transports[nodeId];
     if (_disposed || transport == null || !transport.isConnected) return;
 
+    await _flushPendingRemoteReads(nodeId);
+    if (_disposed || !transport.isConnected) return;
+
     final remoteSessions = await transport.listRemoteSessions();
     if (_disposed) return;
 
@@ -3329,6 +3419,7 @@ class WorkAppState extends ChangeNotifier {
       if (remoteIds.contains(local.id)) continue;
       final pending = await db.listWorkOutbox(sessionId: local.id);
       if (pending.isNotEmpty) continue;
+      _pendingRemoteReadSeqs.remove(local.id);
       _controllers.remove(local.id)?.dispose();
       await db.deleteWorkSession(local.id);
       _sessions = _sessions.where((s) => s.id != local.id).toList();
@@ -3340,6 +3431,7 @@ class WorkAppState extends ChangeNotifier {
     }
 
     if (_disposed) return;
+    _maybeAutoMarkActiveSessionRead();
     notifyListeners();
 
     if (switchedActiveSessionId != null) {
@@ -3374,6 +3466,7 @@ class WorkAppState extends ChangeNotifier {
     }
 
     if (_disposed || !transport.isConnected) return;
+    _maybeAutoMarkActiveSessionRead();
     for (final session in _sessions.where((s) => s.nodeId == nodeId)) {
       if (session.id == _activeSessionId || session.state.isActive) {
         final controller = _controllers[session.id];
@@ -3399,12 +3492,12 @@ class WorkAppState extends ChangeNotifier {
     final mergedCompletedAtMs = remote.lastCompletedSeq > localCompletedSeq
         ? remote.lastCompletedAtMs
         : (remote.lastCompletedAtMs > localCompletedAtMs ? remote.lastCompletedAtMs : localCompletedAtMs);
-    final localReadSeq = local?.lastReadSeq ?? 0;
+    final localReadSeq = math.max(local?.lastReadSeq ?? 0, _pendingRemoteReadSeqs[remote.id] ?? 0);
     final localReadAtMs = local?.lastReadAtMs ?? 0;
-    final mergedReadSeq = remote.lastReadSeq > localReadSeq ? remote.lastReadSeq : localReadSeq;
+    final mergedReadSeq = math.max(remote.lastReadSeq, localReadSeq);
     final mergedReadAtMs = remote.lastReadSeq > localReadSeq
         ? remote.lastReadAtMs
-        : (remote.lastReadAtMs > localReadAtMs ? remote.lastReadAtMs : localReadAtMs);
+        : math.max(remote.lastReadAtMs, localReadAtMs);
     final pinOverride = _sessionPinOverrides[remote.id];
     final resolvedPinned = pinOverride ?? remote.pinned;
     if (pinOverride != null && remote.pinned == pinOverride) {
@@ -3763,6 +3856,7 @@ class WorkAppState extends ChangeNotifier {
 
   Future<void> _removeLocalSession(String sessionId) async {
     _sessionPinOverrides.remove(sessionId);
+    _pendingRemoteReadSeqs.remove(sessionId);
     _controllers.remove(sessionId)?.dispose();
     await db.deleteWorkSession(sessionId);
     _sessions = _sessions.where((s) => s.id != sessionId).toList();
@@ -3787,6 +3881,13 @@ class WorkAppState extends ChangeNotifier {
       onModelUsed: (ref) => _rememberNodeModel(session.nodeId, ref),
       onSessionChanged: (updated) {
         _upsertSessionInMemory(updated);
+        if (_mode == AppWorkspaceMode.work &&
+            _isAppInForeground &&
+            _activeSessionId == updated.id &&
+            updated.lastCompletedSeq > 0 &&
+            updated.lastCompletedSeq > math.max(updated.lastReadSeq, _pendingRemoteReadSeqs[updated.id] ?? 0)) {
+          unawaited(markSessionRead(updated.id));
+        }
         notifyListeners();
       },
     );

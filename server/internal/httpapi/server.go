@@ -62,6 +62,7 @@ type workerLaunchSig struct {
 	providerID      string
 	approvalPolicy  string
 	sandboxClass    string
+	sandboxNetwork  bool
 	executionTier   string
 	reasoningEffort string
 	sessionToken    string
@@ -167,7 +168,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.7.0"
+		opts.PackVersion = "2.7.1"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -616,6 +617,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 
 	s.cfgMu.Lock()
 	wsCopy := append([]config.WorkspaceConfig(nil), s.cfg.Workspaces...)
+	sandboxNet := s.cfg.EffectiveSandboxNetwork()
 	s.cfgMu.Unlock()
 
 	enrichCtx, enrichCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
@@ -680,6 +682,7 @@ func (s *Server) CapabilitiesPayload() map[string]any {
 		"pack_status":             packSt,
 		"low_memory_mode":         s.cfg.LowMemoryMode,
 		"default_approval_policy": s.cfg.DefaultApprovalPolicy,
+		"sandbox_network":         sandboxNet,
 		"engines":                 s.engines.ListCapabilities(),
 		"workspaces":              enrichedWS,
 		"draining":                s.draining.Load(),
@@ -697,6 +700,8 @@ func (s *Server) registerRoutes() {
 
 	// Authenticated routes (Bearer + X-MewHub-DPoP).
 	s.mux.HandleFunc("GET /api/v1/node/capabilities", s.requireAuth(s.handleCapabilities))
+	s.mux.HandleFunc("PUT /api/v1/node/config", s.requireAuth(s.handleUpdateNodeConfig))
+	s.mux.HandleFunc("PATCH /api/v1/node/config", s.requireAuth(s.handleUpdateNodeConfig))
 	s.mux.HandleFunc("GET /api/v1/node/metrics", s.requireAuth(s.handleNodeMetrics))
 	s.mux.HandleFunc("GET /api/v1/capabilities", s.requireAuth(s.handleCapabilities))
 	s.mux.HandleFunc("GET /api/v1/devices", s.requireAuth(s.handleListDevices))
@@ -1560,11 +1565,16 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	}
 	normalizedEffort := engine.MapCodexReasoningEffort(rawEffort)
 	sandboxClass := engine.NormalizeCodexSandboxMode(effectivePolicy, "")
+	s.cfgMu.Lock()
+	cfgSandboxNet := s.cfg.EffectiveSandboxNetwork()
+	s.cfgMu.Unlock()
+	sandboxNet := cfgSandboxNet || sandbox.IsFullBypassPolicy(effectivePolicy)
 
 	wantSig := workerLaunchSig{
 		providerID:      providerID,
 		approvalPolicy:  effectivePolicy,
 		sandboxClass:    sandboxClass,
+		sandboxNetwork:  sandboxNet,
 		executionTier:   effectiveTier,
 		reasoningEffort: normalizedEffort,
 	}
@@ -1575,6 +1585,7 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	sameProvider := providerID == "" || prevSig.providerID == "" || prevSig.providerID == providerID
 	sameConfig := prevSig.approvalPolicy == wantSig.approvalPolicy &&
 		prevSig.sandboxClass == wantSig.sandboxClass &&
+		prevSig.sandboxNetwork == wantSig.sandboxNetwork &&
 		prevSig.executionTier == wantSig.executionTier &&
 		prevSig.reasoningEffort == wantSig.reasoningEffort
 	tokenValid := true
@@ -1667,7 +1678,6 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 			}
 		}
 	}
-	sandboxNet := ws.SandboxNetwork || sandbox.IsFullBypassPolicy(effectivePolicy)
 	if s.proxyAddr != "" && !webExplicitlyDisabled {
 		if _, dup := seenMCPIDs["mewhub_web"]; !dup {
 			mcps = append(mcps, engine.MCPProxyTarget{
@@ -2149,6 +2159,7 @@ func (s *Server) startTurnReserved(ctx context.Context, turnID, sessionID, promp
 			s.lastTurnCheckpoint[sessionID] = cp.TurnID
 			s.workMu.Unlock()
 			s.recordTurnCheckpoint(sessionID, turnID, cp.TurnID)
+			s.recordSessionBaseTree(sessionID, cp.TurnID, cp.TreeOID)
 			_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventCheckpointCreated, map[string]any{
 				"checkpoint_id": cp.TurnID,
 				"turn_id":       cp.TurnID,
@@ -2958,15 +2969,15 @@ func (s *Server) handleEngineApprovalRequest(req engine.ApprovalNotice) {
 	s.publishSessionUpdated(req.SessionID)
 }
 
-func (s *Server) refreshWorkspaceDiffStats(sessionID string) (*workspace.GitDiffResult, string, int) {
+func (s *Server) refreshWorkspaceDiffStats(sessionID, turnID string) (sessionDiff *workspace.GitDiffResult, turnDiff *workspace.GitDiffResult, branch string, prevFiles int) {
 	sess, err := s.store.GetSession(sessionID)
 	if err != nil {
-		return nil, "", 0
+		return nil, nil, "", 0
 	}
-	prevFiles := sess.FilesChanged
+	prevFiles = sess.FilesChanged
 	ws, err := s.resolveWorkspace(sess.WorkspaceID)
 	if err != nil {
-		return nil, "", prevFiles
+		return nil, nil, "", prevFiles
 	}
 	workPath := ws.Path
 	if sess.WorktreePath != "" {
@@ -2976,14 +2987,42 @@ func (s *Server) refreshWorkspaceDiffStats(sessionID string) (*workspace.GitDiff
 	defer cancel()
 	st, stErr := workspace.GitStatus(ctx, workPath)
 	if stErr != nil || !st.IsGitRepo {
-		return nil, "", prevFiles
+		return nil, nil, "", prevFiles
 	}
-	diffRes, dErr := workspace.GitDiff(ctx, workPath, "")
-	if dErr != nil {
-		return nil, st.Branch, prevFiles
+	branch = st.Branch
+	meta := parseSessionMeta(sess.MetaJSON)
+	sessionBaseRef := strings.TrimSpace(meta.SessionBaseTreeOID)
+	if sessionBaseRef == "" && strings.TrimSpace(meta.SessionBaseCheckpoint) != "" {
+		sessionBaseRef = workspace.ShadowRefPrefix + strings.TrimSpace(meta.SessionBaseCheckpoint)
 	}
-	_ = s.store.UpdateSessionDiffStats(sessionID, diffRes.FilesChanged, diffRes.TotalAdditions, diffRes.TotalDeletions, st.Branch)
-	return diffRes, st.Branch, prevFiles
+	if sessionBaseRef == "" {
+		sessionDiff = &workspace.GitDiffResult{Files: []workspace.DiffFile{}}
+	} else {
+		var dErr error
+		sessionDiff, dErr = workspace.DiffTreeToWorkingTree(ctx, workPath, sessionBaseRef)
+		if dErr != nil {
+			return nil, nil, st.Branch, prevFiles
+		}
+	}
+	_ = s.store.UpdateSessionDiffStats(sessionID, sessionDiff.FilesChanged, sessionDiff.TotalAdditions, sessionDiff.TotalDeletions, st.Branch)
+
+	if turnID != "" {
+		cpID := strings.TrimSpace(meta.TurnCheckpoints[turnID])
+		if cpID == "" {
+			s.workMu.Lock()
+			cpID = strings.TrimSpace(s.lastTurnCheckpoint[sessionID])
+			s.workMu.Unlock()
+		}
+		if cpID != "" {
+			if td, tdErr := workspace.DiffTreeToWorkingTree(ctx, workPath, workspace.ShadowRefPrefix+cpID); tdErr == nil {
+				turnDiff = td
+			}
+		}
+	}
+	if turnDiff == nil {
+		turnDiff = sessionDiff
+	}
+	return sessionDiff, turnDiff, st.Branch, prevFiles
 }
 
 func (s *Server) refreshAndEmitWorkspaceDiff(sessionID, turnID string) {
@@ -2991,24 +3030,43 @@ func (s *Server) refreshAndEmitWorkspaceDiff(sessionID, turnID string) {
 }
 
 func (s *Server) refreshAndEmitWorkspaceDiffOpt(sessionID, turnID string, skipIfCleanAndPreviouslyClean bool) {
-	diffRes, _, prevFiles := s.refreshWorkspaceDiffStats(sessionID)
-	if diffRes == nil {
+	_ = skipIfCleanAndPreviouslyClean
+	sessionDiff, turnDiff, _, prevFiles := s.refreshWorkspaceDiffStats(sessionID, turnID)
+	if sessionDiff == nil {
 		return
 	}
-	if skipIfCleanAndPreviouslyClean && diffRes.FilesChanged == 0 && prevFiles == 0 {
+	emitted := sessionDiff
+	if turnID != "" && turnDiff != nil {
+		emitted = turnDiff
+	}
+	if emitted.FilesChanged == 0 {
+		if sessionDiff.FilesChanged == 0 && prevFiles > 0 {
+			_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventFileDiffUpdated, map[string]any{
+				"files":           []workspace.DiffFile{},
+				"files_changed":   0,
+				"total_additions": 0,
+				"total_deletions": 0,
+				"_auto_refreshed": true,
+				"_replace_all":    true,
+			})
+		}
 		return
 	}
-	files := diffRes.Files
+	files := emitted.Files
 	if files == nil {
 		files = []workspace.DiffFile{}
 	}
-	_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventFileDiffUpdated, map[string]any{
+	payload := map[string]any{
 		"files":           files,
-		"files_changed":   diffRes.FilesChanged,
-		"total_additions": diffRes.TotalAdditions,
-		"total_deletions": diffRes.TotalDeletions,
+		"files_changed":   sessionDiff.FilesChanged,
+		"total_additions": sessionDiff.TotalAdditions,
+		"total_deletions": sessionDiff.TotalDeletions,
 		"_auto_refreshed": true,
-	})
+	}
+	if turnID == "" {
+		payload["_replace_all"] = true
+	}
+	_, _ = s.hub.Publish(sessionID, turnID, "", protocol.EventFileDiffUpdated, payload)
 }
 
 func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
@@ -3068,18 +3126,32 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 
 	if ev.Type == protocol.EventFileDiffUpdated {
 		if refreshed, _ := ev.Payload["_auto_refreshed"].(bool); !refreshed {
-			if diffRes, _, _ := s.refreshWorkspaceDiffStats(sessionID); diffRes != nil {
+			sessionDiff, turnDiff, _, prevFiles := s.refreshWorkspaceDiffStats(sessionID, ev.TurnID)
+			if sessionDiff != nil {
+				emitted := turnDiff
+				if emitted == nil {
+					emitted = sessionDiff
+				}
+				if emitted.FilesChanged == 0 {
+					if sessionDiff.FilesChanged == 0 && prevFiles > 0 {
+						_, _ = s.hub.Publish(sessionID, ev.TurnID, "", protocol.EventFileDiffUpdated, map[string]any{
+							"files":           []workspace.DiffFile{},
+							"files_changed":   0,
+							"total_additions": 0,
+							"total_deletions": 0,
+							"_auto_refreshed": true,
+							"_replace_all":    true,
+						})
+					}
+					return
+				}
 				if ev.Payload == nil {
 					ev.Payload = map[string]any{}
 				}
-				if diffRes.FilesChanged > 0 {
-					ev.Payload["files"] = diffRes.Files
-				} else {
-					ev.Payload["files"] = []workspace.DiffFile{}
-				}
-				ev.Payload["files_changed"] = diffRes.FilesChanged
-				ev.Payload["total_additions"] = diffRes.TotalAdditions
-				ev.Payload["total_deletions"] = diffRes.TotalDeletions
+				ev.Payload["files"] = emitted.Files
+				ev.Payload["files_changed"] = sessionDiff.FilesChanged
+				ev.Payload["total_additions"] = sessionDiff.TotalAdditions
+				ev.Payload["total_deletions"] = sessionDiff.TotalDeletions
 			}
 		}
 	}
@@ -3448,10 +3520,12 @@ func writeError(w http.ResponseWriter, status int, msg string) {
 }
 
 type sessionMeta struct {
-	ForkFromThreadID  string            `json:"fork_from_thread_id,omitempty"`
-	ForkFromSessionID string            `json:"fork_from_session_id,omitempty"`
-	TurnCheckpoints   map[string]string `json:"turn_checkpoints,omitempty"`
-	ApprovalRules     []string          `json:"approval_rules,omitempty"`
+	ForkFromThreadID      string            `json:"fork_from_thread_id,omitempty"`
+	ForkFromSessionID     string            `json:"fork_from_session_id,omitempty"`
+	TurnCheckpoints       map[string]string `json:"turn_checkpoints,omitempty"`
+	SessionBaseTreeOID    string            `json:"session_base_tree_oid,omitempty"`
+	SessionBaseCheckpoint string            `json:"session_base_checkpoint,omitempty"`
+	ApprovalRules         []string          `json:"approval_rules,omitempty"`
 }
 
 func parseSessionMeta(raw string) sessionMeta {
@@ -3472,6 +3546,28 @@ func isPlaceholderThreadID(tid string) bool {
 }
 
 const maxTrackedTurnCheckpoints = 200
+
+func (s *Server) recordSessionBaseTree(sessionID, checkpointID, treeOID string) {
+	checkpointID = strings.TrimSpace(checkpointID)
+	treeOID = strings.TrimSpace(treeOID)
+	if s.store == nil || sessionID == "" || (checkpointID == "" && treeOID == "") {
+		return
+	}
+	sess, err := s.store.GetSession(sessionID)
+	if err != nil || sess == nil {
+		return
+	}
+	meta := parseSessionMeta(sess.MetaJSON)
+	if meta.SessionBaseTreeOID != "" {
+		return
+	}
+	meta.SessionBaseTreeOID = treeOID
+	meta.SessionBaseCheckpoint = checkpointID
+	if encoded, err := json.Marshal(meta); err == nil {
+		str := string(encoded)
+		_, _ = s.store.UpdateSessionFields(sessionID, protocol.SessionUpdate{MetaJSON: &str})
+	}
+}
 
 func (s *Server) recordTurnCheckpoint(sessionID, turnID, checkpointID string) {
 	turnID = strings.TrimSpace(turnID)

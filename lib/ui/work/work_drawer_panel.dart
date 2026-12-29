@@ -51,7 +51,6 @@ class _FolderGroup {
 
   bool get isGitRepo => workspace?.isGitRepo ?? false;
   String get gitBranch => workspace?.gitBranch ?? '';
-  int get dirtyCount => workspace?.dirtyCount ?? 0;
 
   DateTime? get latestUpdate => sessions.isEmpty ? null : sessions.first.updatedAt;
 }
@@ -329,14 +328,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     return (projects: [for (final item in indexed) item.group], scratchSessions: scratch);
   }
 
-  bool _isSessionUnread(WorkAppState work, WorkSession session) {
-    final controller = work.controllerForSession(session.id);
-    final live = controller?.session ?? session;
-    final state = controller != null ? controller.sessionState : live.state;
-    final activeAgents = controller != null ? controller.activeAgentCount : live.activeAgentCount;
-    final isRunning = state.isActive || activeAgents > 0;
-    return !isRunning && live.hasUnreadCompletion;
-  }
+  bool _isSessionUnread(WorkAppState work, WorkSession session) => work.isSessionUnread(session);
 
   Future<void> _folderMenu(BuildContext anchorContext, WorkAppState work, _FolderGroup folder) async {
     FocusManager.instance.primaryFocus?.unfocus();
@@ -346,7 +338,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final activeNodeId = work.activeNodeId ?? '';
     final isPinned = activeNodeId.isNotEmpty && work.isWorkspacePinned(activeNodeId, folder.id, workspace: ws);
     final unreadSessions = folder.sessions.where((s) => _isSessionUnread(work, s)).toList();
-    final hasUnread = unreadSessions.isNotEmpty;
     final markProjectReadAction = CompactPopoverAction(
       key: const ValueKey('work-ws-action-mark-read'),
       value: _WorkWorkspaceMenuAction.markProjectRead,
@@ -358,15 +349,14 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
       value: _WorkWorkspaceMenuAction.pin,
       icon: isPinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
       label: isPinned ? t('取消置顶', 'Unpin') : t('置顶项目', 'Pin project'),
-      dividerBefore: hasUnread,
     );
     setState(() => _workspaceMenuOpenId = folder.id);
     _WorkWorkspaceMenuAction? action;
     try {
       final actions = ws != null
           ? [
-              if (hasUnread) markProjectReadAction,
               pinAction,
+              markProjectReadAction,
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-new'),
                 value: _WorkWorkspaceMenuAction.newTask,
@@ -408,8 +398,8 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
               ),
             ]
           : [
-              if (hasUnread) markProjectReadAction,
               pinAction,
+              markProjectReadAction,
               CompactPopoverAction(
                 key: const ValueKey('work-ws-action-new'),
                 value: _WorkWorkspaceMenuAction.newTask,
@@ -452,16 +442,18 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     if (!mounted || action == null) return;
     switch (action) {
       case _WorkWorkspaceMenuAction.markProjectRead:
-        for (final s in unreadSessions) {
+        for (final s in folder.sessions) {
           final c = work.controllerForSession(s.id);
           final live = c?.session ?? s;
           final seq = math.max(live.lastCompletedSeq, live.lastAckedSeq);
-          await work.markSessionRead(s.id, seq: seq > 0 ? seq : null);
+          await work.markSessionRead(s.id, seq: seq > 0 ? seq : null, force: true);
         }
         if (mounted) {
           toast(
             context,
-            t('已将本项目内 ${unreadSessions.length} 条对话标为已读', 'Marked ${unreadSessions.length} conversations as read'),
+            unreadSessions.isNotEmpty
+                ? t('已将本项目内 ${unreadSessions.length} 条对话标为已读', 'Marked ${unreadSessions.length} conversations as read')
+                : t('本项目内对话已全部标为已读', 'All project conversations marked as read'),
           );
         }
       case _WorkWorkspaceMenuAction.pin:
@@ -511,7 +503,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     unawaited(HapticFeedback.mediumImpact());
     final anchorRect = anchorRectOf(anchorContext);
     final unreadScratch = allScratch.where((s) => _isSessionUnread(work, s)).toList();
-    final hasUnread = unreadScratch.isNotEmpty;
     setState(() => _scratchMenuOpen = true);
     _WorkScratchMenuAction? action;
     try {
@@ -522,7 +513,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         alignRight: true,
         menuKey: const ValueKey('work-scratch-popover'),
         actions: [
-          if (hasUnread)
+          if (allScratch.isNotEmpty)
             CompactPopoverAction(
               key: const ValueKey('work-scratch-action-mark-read'),
               value: _WorkScratchMenuAction.markAllRead,
@@ -534,7 +525,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
             value: _WorkScratchMenuAction.storage,
             icon: Icons.storage_rounded,
             label: t('存储与缓存', 'Storage & cache'),
-            dividerBefore: hasUnread,
+            dividerBefore: allScratch.isNotEmpty,
           ),
           if (allScratch.isNotEmpty)
             CompactPopoverAction(
@@ -555,16 +546,18 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     if (!mounted || action == null) return;
     switch (action) {
       case _WorkScratchMenuAction.markAllRead:
-        for (final s in unreadScratch) {
+        for (final s in allScratch) {
           final c = work.controllerForSession(s.id);
           final live = c?.session ?? s;
           final seq = math.max(live.lastCompletedSeq, live.lastAckedSeq);
-          await work.markSessionRead(s.id, seq: seq > 0 ? seq : null);
+          await work.markSessionRead(s.id, seq: seq > 0 ? seq : null, force: true);
         }
         if (mounted) {
           toast(
             context,
-            t('已将 ${unreadScratch.length} 条对话标为已读', 'Marked ${unreadScratch.length} conversations as read'),
+            unreadScratch.isNotEmpty
+                ? t('已将 ${unreadScratch.length} 条对话标为已读', 'Marked ${unreadScratch.length} conversations as read')
+                : t('全部对话已标为已读', 'All conversations marked as read'),
           );
         }
       case _WorkScratchMenuAction.storage:
@@ -781,7 +774,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     unawaited(HapticFeedback.mediumImpact());
     final anchorRect = anchorRectOf(anchorContext);
     final controller = work.controllerForSession(session.id);
-    final isUnread = _isSessionUnread(work, session);
     setState(() => _menuOpenId = session.id);
     _WorkSessionMenuAction? action;
     try {
@@ -792,19 +784,17 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         alignRight: alignRight,
         menuKey: const ValueKey('work-session-popover'),
         actions: [
-          if (isUnread)
-            CompactPopoverAction(
-              key: const ValueKey('work-action-mark-read'),
-              value: _WorkSessionMenuAction.markRead,
-              icon: Icons.mark_chat_read_outlined,
-              label: t('已读', 'Mark as read'),
-            ),
           CompactPopoverAction(
             key: const ValueKey('work-action-pin'),
             value: _WorkSessionMenuAction.pin,
             icon: session.pinned ? Icons.push_pin_outlined : Icons.push_pin_rounded,
             label: session.pinned ? MewL10n.unpinAction : MewL10n.pinAction,
-            dividerBefore: isUnread,
+          ),
+          CompactPopoverAction(
+            key: const ValueKey('work-action-mark-read'),
+            value: _WorkSessionMenuAction.markRead,
+            icon: Icons.mark_chat_read_outlined,
+            label: t('标为已读', 'Mark as read'),
           ),
           CompactPopoverAction(
             key: const ValueKey('work-action-rename'),
@@ -844,7 +834,10 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
       case _WorkSessionMenuAction.markRead:
         final live = (work.controllerForSession(session.id) ?? controller)?.session ?? session;
         final seq = math.max(live.lastCompletedSeq, live.lastAckedSeq);
-        await work.markSessionRead(session.id, seq: seq > 0 ? seq : null);
+        await work.markSessionRead(session.id, seq: seq > 0 ? seq : null, force: true);
+        if (mounted) {
+          toast(context, t('已标为已读', 'Marked as read'));
+        }
       case _WorkSessionMenuAction.pin:
         await work.togglePinSession(session.id);
       case _WorkSessionMenuAction.rename:
@@ -1002,7 +995,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
                     minimumSize: const Size(0, 34),
                   ),
-                  onPressed: () => unawaited(_createSession(work)),
+                  onPressed: () => unawaited(_createSession(work, workspacePath: '_none')),
                   icon: const Icon(Icons.add_task_rounded, size: 16),
                   label: Text(
                     activeNode == null ? t('连接云电脑', 'Connect') : t('新建工作', 'New work'),
@@ -1496,7 +1489,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
       final isRunning = state.isActive || activeAgents > 0;
       if (isRunning) {
         runningCount++;
-      } else if ((controller != null ? controller.session.hasUnreadCompletion : session.hasUnreadCompletion)) {
+      } else if (work.isSessionUnread(session)) {
         unreadCompletedCount++;
       }
     }
@@ -1661,14 +1654,6 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
                                         key: ValueKey('work-folder-pin-badge-${folder.id}'),
                                         size: 12,
                                         color: scheme.primary,
-                                      ),
-                                    ],
-                                    if (folder.dirtyCount > 0) ...[
-                                      const SizedBox(width: 5),
-                                      Container(
-                                        width: 6,
-                                        height: 6,
-                                        decoration: BoxDecoration(color: mew.warning, shape: BoxShape.circle),
                                       ),
                                     ],
                                     if (pendingApprovals > 0) ...[
@@ -1993,8 +1978,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final effectiveState = controller != null ? controller.sessionState : session.state;
     final activeAgents = controller != null ? controller.activeAgentCount : session.activeAgentCount;
     final isRunning = effectiveState.isActive || activeAgents > 0;
-    final hasUnreadCompletion =
-        !isRunning && (controller != null ? controller.session.hasUnreadCompletion : session.hasUnreadCompletion);
+    final hasUnreadCompletion = work.isSessionUnread(session);
     final additions = controller != null && (controller.totalAdditions > 0 || controller.totalDeletions > 0)
         ? controller.totalAdditions
         : session.additions;

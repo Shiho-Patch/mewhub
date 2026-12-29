@@ -301,6 +301,7 @@ class WorkTransportClient {
         latencyMs: sw.elapsedMilliseconds,
         availablePackVersion: caps.availablePackVersion,
         defaultEngineId: resolvedDefaultEngineId,
+        sandboxNetwork: caps.sandboxNetwork ?? true,
         agentKind: resolvedAgentKind,
         claudeVersion: resolvedClaudeVersion,
         opencodeVersion: resolvedOpenCodeVersion,
@@ -687,6 +688,21 @@ class WorkTransportClient {
   Future<WorkNodeCapabilities> fetchCapabilities() async {
     final data = await _requestJson('GET', '/api/v1/node/capabilities');
     return WorkNodeCapabilities.fromJson(asMap(data));
+  }
+
+  /// Updates node-level sandbox network access via `PUT /api/v1/node/config`.
+  ///
+  /// Returns the server-confirmed value, or `null` when an older daemon
+  /// responds with HTTP 404 or 405.
+  Future<bool?> updateNodeSandboxNetwork(bool enabled) async {
+    try {
+      final data = await _requestJson('PUT', '/api/v1/node/config', body: {'sandbox_network': enabled});
+      final res = asMap(data);
+      return asBool(res['sandbox_network'] ?? res['sandboxNetwork'], enabled);
+    } on ApiException catch (e) {
+      if (e.status == 404 || e.status == 405) return null;
+      rethrow;
+    }
   }
 
   Future<WorkSyncResponse> syncSnapshot(WorkEnvelopeV1 envelope) async {

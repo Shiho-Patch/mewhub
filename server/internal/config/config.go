@@ -21,16 +21,16 @@ const (
 	// LowMemoryThresholdBytes is 2 GiB; hosts below this automatically enable LowMemoryProfile.
 	LowMemoryThresholdBytes uint64 = 2 * 1024 * 1024 * 1024
 
-	DefaultListenAddr     = "0.0.0.0"
-	DefaultListenPort     = 8443
-	AgentKindCodex            = "codex"
-	AgentKindClaude           = "claude"
-	AgentKindOpenCode         = "opencode"
-	DefaultCodexListenPort    = 8443
-	DefaultClaudeListenPort   = 8445
-	DefaultOpenCodeListenPort = 8447
-	DefaultVaultMode      = "machine_sealed"
-	DefaultApprovalPolicy = "ask"
+	DefaultListenAddr              = "0.0.0.0"
+	DefaultListenPort              = 8443
+	AgentKindCodex                 = "codex"
+	AgentKindClaude                = "claude"
+	AgentKindOpenCode              = "opencode"
+	DefaultCodexListenPort         = 8443
+	DefaultClaudeListenPort        = 8445
+	DefaultOpenCodeListenPort      = 8447
+	DefaultVaultMode               = "machine_sealed"
+	DefaultApprovalPolicy          = "ask"
 	DefaultUpdateChannel           = "stable"
 	DefaultAutoUpdateCheck         = true
 	DefaultAutoUpdateApply         = false
@@ -315,30 +315,31 @@ type MemoryProfile struct {
 
 // ServerConfig is the persistent configuration for mewhubd.
 type ServerConfig struct {
-	NodeID                string            `json:"node_id"`
-	NodeName              string            `json:"node_name"`
-	AgentKind             string            `json:"agent_kind,omitempty"`
-	DefaultEngine         string            `json:"default_engine,omitempty"`
-	ListenAddr            string            `json:"listen_addr"`
-	ListenPort            int               `json:"listen_port"`
-	Domain                string            `json:"domain,omitempty"`
-	PublicIP              string            `json:"public_ip,omitempty"`
-	BehindProxy           bool              `json:"behind_proxy,omitempty"`
-	CustomCertFile        string            `json:"custom_cert_file,omitempty"`
-	CustomKeyFile         string            `json:"custom_key_file,omitempty"`
-	ACMEEnabled           bool              `json:"acme_enabled,omitempty"`
-	ACMEEmail             string            `json:"acme_email,omitempty"`
-	AccessSecretHash      string            `json:"access_secret_hash"`
-	NodeEd25519Priv       string            `json:"node_ed25519_priv"`
-	NodeEd25519Pub        string            `json:"node_ed25519_pub"`
-	NodeX25519Priv        string            `json:"node_x25519_priv"`
-	NodeX25519Pub         string            `json:"node_x25519_pub"`
-	VaultMode             string            `json:"vault_mode"`
-	DefaultApprovalPolicy string            `json:"default_approval_policy"`
-	LowMemoryMode         bool              `json:"low_memory_mode"`
-	MaxConcurrentTurns    int               `json:"max_concurrent_turns"`
-	ApprovalTimeoutSec    int               `json:"approval_timeout_sec"`
-	IdleSleepSec          int               `json:"idle_sleep_sec"`
+	NodeID                  string            `json:"node_id"`
+	NodeName                string            `json:"node_name"`
+	AgentKind               string            `json:"agent_kind,omitempty"`
+	DefaultEngine           string            `json:"default_engine,omitempty"`
+	ListenAddr              string            `json:"listen_addr"`
+	ListenPort              int               `json:"listen_port"`
+	Domain                  string            `json:"domain,omitempty"`
+	PublicIP                string            `json:"public_ip,omitempty"`
+	BehindProxy             bool              `json:"behind_proxy,omitempty"`
+	CustomCertFile          string            `json:"custom_cert_file,omitempty"`
+	CustomKeyFile           string            `json:"custom_key_file,omitempty"`
+	ACMEEnabled             bool              `json:"acme_enabled,omitempty"`
+	ACMEEmail               string            `json:"acme_email,omitempty"`
+	AccessSecretHash        string            `json:"access_secret_hash"`
+	NodeEd25519Priv         string            `json:"node_ed25519_priv"`
+	NodeEd25519Pub          string            `json:"node_ed25519_pub"`
+	NodeX25519Priv          string            `json:"node_x25519_priv"`
+	NodeX25519Pub           string            `json:"node_x25519_pub"`
+	VaultMode               string            `json:"vault_mode"`
+	DefaultApprovalPolicy   string            `json:"default_approval_policy"`
+	SandboxNetwork          *bool             `json:"sandbox_network,omitempty"`
+	LowMemoryMode           bool              `json:"low_memory_mode"`
+	MaxConcurrentTurns      int               `json:"max_concurrent_turns"`
+	ApprovalTimeoutSec      int               `json:"approval_timeout_sec"`
+	IdleSleepSec            int               `json:"idle_sleep_sec"`
 	UpdateChannel           string            `json:"update_channel"`
 	AutoUpdateCheck         bool              `json:"auto_update_check"`
 	AutoUpdateApply         bool              `json:"auto_update_apply"`
@@ -350,18 +351,28 @@ type ServerConfig struct {
 	Workspaces              []WorkspaceConfig `json:"workspaces,omitempty"`
 }
 
+// EffectiveSandboxNetwork returns the node-level sandbox network setting, defaulting to true when unset.
+func (c *ServerConfig) EffectiveSandboxNetwork() bool {
+	if c == nil || c.SandboxNetwork == nil {
+		return true
+	}
+	return *c.SandboxNetwork
+}
+
 // DefaultConfig creates a sensible default ServerConfig and applies automatic memory profiling.
 func DefaultConfig() *ServerConfig {
 	hostname, _ := os.Hostname()
 	if hostname == "" {
 		hostname = "mewhub-node"
 	}
+	defaultSandboxNet := true
 	cfg := &ServerConfig{
 		NodeName:                hostname,
 		ListenAddr:              DefaultListenAddr,
 		ListenPort:              DefaultListenPort,
 		VaultMode:               DefaultVaultMode,
 		DefaultApprovalPolicy:   DefaultApprovalPolicy,
+		SandboxNetwork:          &defaultSandboxNet,
 		MaxConcurrentTurns:      3,
 		ApprovalTimeoutSec:      DefaultApprovalSec,
 		IdleSleepSec:            DefaultIdleSleepSec,

@@ -24,14 +24,14 @@ import (
 
 const (
 	defaultWebMCPProtocolVersion = "2025-11-25"
-	builtinWebMCPVersion         = "2.7.0"
+	builtinWebMCPVersion         = "2.7.1"
 	defaultWebSearchResults      = 5
 	maxWebSearchResults          = 10
 	defaultWebFetchMaxChars      = 12000
 	maxWebFetchMaxChars          = 40000
 	minWebFetchMaxChars          = 200
 	maxWebFetchBodyBytes         = 4 << 20
-	webMCPUserAgent              = "MewHubWebMCP/2.7.0"
+	webMCPUserAgent              = "MewHubWebMCP/2.7.1"
 
 	defaultDuckDuckGoEndpoint     = "https://html.duckduckgo.com/html/"
 	defaultDuckDuckGoLiteEndpoint = "https://lite.duckduckgo.com/lite/"
@@ -1631,13 +1631,13 @@ func searchCrossref(ctx context.Context, client *http.Client, endpoint, mailto, 
 	var doc struct {
 		Message struct {
 			Items []struct {
-				Title           []string `json:"title"`
-				ContainerTitle  []string `json:"container-title"`
-				DOI             string   `json:"DOI"`
-				URL             string   `json:"URL"`
-				Abstract        string   `json:"abstract"`
-				IsReferencedBy  int      `json:"is-referenced-by-count"`
-				Author          []struct {
+				Title          []string `json:"title"`
+				ContainerTitle []string `json:"container-title"`
+				DOI            string   `json:"DOI"`
+				URL            string   `json:"URL"`
+				Abstract       string   `json:"abstract"`
+				IsReferencedBy int      `json:"is-referenced-by-count"`
+				Author         []struct {
 					Given  string `json:"given"`
 					Family string `json:"family"`
 				} `json:"author"`

@@ -448,7 +448,7 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
           child: file == null
               ? EmptyState(
                   icon: Icons.difference_outlined,
-                  title: t('暂无代码变更', 'No diffs yet'),
+                  title: t('暂无项目变更', 'No project changes'),
                   subtitle: t(
                     '当远端代理修改代码后，这里会实时展示语法高亮 Diff，并支持点击代码行批注返工。',
                     'Code diffs appear here as the agent edits files.',

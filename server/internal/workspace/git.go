@@ -587,6 +587,85 @@ func CreateShadowCheckpoint(ctx context.Context, root, turnID string) (*ShadowCh
 	}, nil
 }
 
+// DiffTreeToWorkingTree diffs baseTreeRef against the current working tree (tracked + untracked,
+// honoring .gitignore) using an isolated temporary GIT_INDEX_FILE so .git/index is never modified.
+func DiffTreeToWorkingTree(ctx context.Context, root, baseTreeRef string) (*GitDiffResult, error) {
+	baseTreeRef = strings.TrimSpace(baseTreeRef)
+	if baseTreeRef == "" {
+		return nil, errors.New("base tree ref is required")
+	}
+	baseTreeOut, err := runGit(ctx, root, nil, nil, "rev-parse", "--verify", baseTreeRef+"^{tree}")
+	if err != nil {
+		return nil, fmt.Errorf("resolve base tree %s: %w", baseTreeRef, err)
+	}
+	baseTreeOID := strings.TrimSpace(baseTreeOut)
+
+	gitDirOut, err := runGit(ctx, root, nil, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return nil, fmt.Errorf("not a git repository: %w", err)
+	}
+	gitDir := strings.TrimSpace(gitDirOut)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(root, gitDir)
+	}
+
+	tmpFile, err := os.CreateTemp("", "mewhub-diff-idx-*")
+	if err != nil {
+		return nil, fmt.Errorf("create temp git index: %w", err)
+	}
+	tmpIdxPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer os.Remove(tmpIdxPath)
+
+	realIdx := filepath.Join(gitDir, "index")
+	if src, err := os.Open(realIdx); err == nil {
+		dst, derr := os.OpenFile(tmpIdxPath, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if derr == nil {
+			_, _ = io.Copy(dst, src)
+			_ = dst.Close()
+		}
+		_ = src.Close()
+	} else {
+		_ = os.Remove(tmpIdxPath)
+	}
+
+	env := []string{"GIT_INDEX_FILE=" + tmpIdxPath}
+	if _, err := runGit(ctx, root, env, nil, "add", "-A"); err != nil {
+		return nil, fmt.Errorf("diff tree git add -A: %w", err)
+	}
+	curTreeOut, err := runGit(ctx, root, env, nil, "write-tree")
+	if err != nil {
+		return nil, fmt.Errorf("diff tree git write-tree: %w", err)
+	}
+	curTreeOID := strings.TrimSpace(curTreeOut)
+
+	if curTreeOID == baseTreeOID {
+		return &GitDiffResult{
+			Files:          []DiffFile{},
+			RawDiff:        "",
+			FilesChanged:   0,
+			TotalAdditions: 0,
+			TotalDeletions: 0,
+		}, nil
+	}
+
+	raw, err := runGit(ctx, root, nil, nil, "diff", "--no-color", "--unified=3", baseTreeOID, curTreeOID)
+	if err != nil {
+		return nil, err
+	}
+	files := ParseUnifiedDiff(raw)
+	res := &GitDiffResult{
+		Files:        files,
+		RawDiff:      raw,
+		FilesChanged: len(files),
+	}
+	for _, f := range files {
+		res.TotalAdditions += f.Additions
+		res.TotalDeletions += f.Deletions
+	}
+	return res, nil
+}
+
 // ListShadowCheckpoints lists all refs/mewhub/turns/* checkpoints in the repo.
 func ListShadowCheckpoints(ctx context.Context, root string) ([]ShadowCheckpoint, error) {
 	out, err := runGit(ctx, root, nil, nil, "for-each-ref", "--format=%(refname) %(objectname)", ShadowRefPrefix)

@@ -104,6 +104,39 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request, _ *a
 	writeJSON(w, http.StatusOK, s.CapabilitiesPayload())
 }
 
+func (s *Server) handleUpdateNodeConfig(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	var req struct {
+		SandboxNetwork *bool `json:"sandbox_network"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+
+	s.cfgMu.Lock()
+	prevSandboxNet := s.cfg.SandboxNetwork
+	if req.SandboxNetwork != nil {
+		v := *req.SandboxNetwork
+		s.cfg.SandboxNetwork = &v
+	}
+	if s.cfgPath != "" {
+		if err := config.Save(s.cfgPath, s.cfg); err != nil {
+			s.cfg.SandboxNetwork = prevSandboxNet
+			s.cfgMu.Unlock()
+			writeError(w, http.StatusInternalServerError, fmt.Sprintf("save config: %v", err))
+			return
+		}
+	}
+	sandboxNet := s.cfg.EffectiveSandboxNetwork()
+	s.cfgMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":              true,
+		"sandbox_network": sandboxNet,
+		"capabilities":    s.CapabilitiesPayload(),
+	})
+}
+
 func (s *Server) handleListDevices(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
 	devs, err := s.auth.ListDevices()
 	if err != nil {
@@ -3135,7 +3168,7 @@ func (s *Server) revertSession(ctx context.Context, sessionID, beforeTurnID stri
 			return nil, err
 		}
 		filesReverted = true
-		s.refreshAndEmitWorkspaceDiff(sessionID, checkpointID)
+		s.refreshAndEmitWorkspaceDiff(sessionID, "")
 	}
 
 	if !nativeReverted && filesReverted {
@@ -3331,11 +3364,14 @@ func (s *Server) runSessionShell(ctx context.Context, sessionID, command string,
 	if workPath != "" {
 		cmd.Dir = workPath
 	}
+	s.cfgMu.Lock()
+	cfgSandboxNet := s.cfg.EffectiveSandboxNetwork()
+	s.cfgMu.Unlock()
 	// Sanitized environment without upstream API keys or session tokens.
 	cmd.Env = engine.BuildSubprocessEnv(engine.LaunchConfig{
 		WorkspacePath:  workPath,
 		ApprovalPolicy: sess.ApprovalPolicy,
-		SandboxNetwork: ws.SandboxNetwork,
+		SandboxNetwork: cfgSandboxNet,
 	})
 	sandbox.ConfigureProcessGroup(cmd)
 

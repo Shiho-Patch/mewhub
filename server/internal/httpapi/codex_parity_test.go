@@ -276,6 +276,7 @@ func TestHTTPAPICodexFullParityEndpointsAndRPCs(t *testing.T) {
 	srv.workerSigs[sid] = workerLaunchSig{
 		approvalPolicy:  "ask",
 		sandboxClass:    engine.NormalizeCodexSandboxMode("ask", ""),
+		sandboxNetwork:  true,
 		executionTier:   "standard",
 		reasoningEffort: engine.MapCodexReasoningEffort("high"),
 	}

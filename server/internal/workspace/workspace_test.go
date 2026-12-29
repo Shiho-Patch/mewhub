@@ -449,3 +449,110 @@ func TestGitStatusCheckpointsAndRevertHunkStagedUntracked(t *testing.T) {
 		t.Fatalf("expected untracked.txt removed by RevertHunk, err=%v", err)
 	}
 }
+
+func TestDiffTreeToWorkingTree(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+	git("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("ignored.log\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("line1\nline2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "remove.txt"), []byte("bye\n"), 0o644)
+	git("add", ".gitignore", "tracked.txt", "remove.txt")
+	git("commit", "-m", "init")
+
+	// Pre-existing dirty tracked file + untracked file + ignored file before checkpoint.
+	_ = os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("line1\nline2-dirty\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "pre_untracked.txt"), []byte("preexisting\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "ignored.log"), []byte("noise\n"), 0o644)
+
+	idxPath := filepath.Join(repo, ".git", "index")
+	idxBefore, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatalf("read .git/index before: %v", err)
+	}
+
+	cp, err := CreateShadowCheckpoint(ctx, repo, "trn_base")
+	if err != nil {
+		t.Fatalf("CreateShadowCheckpoint: %v", err)
+	}
+
+	// (a) Unchanged working tree relative to checkpoint yields 0 changed files.
+	diff0, err := DiffTreeToWorkingTree(ctx, repo, cp.TreeOID)
+	if err != nil {
+		t.Fatalf("DiffTreeToWorkingTree(base): %v", err)
+	}
+	if diff0.FilesChanged != 0 || len(diff0.Files) != 0 || diff0.TotalAdditions != 0 || diff0.TotalDeletions != 0 {
+		t.Fatalf("expected 0 changes against baseline checkpoint, got %+v", diff0)
+	}
+	// Ignored file mutation should still yield 0 changes.
+	_ = os.WriteFile(filepath.Join(repo, "ignored.log"), []byte("noise2\n"), 0o644)
+	diffIgnored, err := DiffTreeToWorkingTree(ctx, repo, cp.RefName)
+	if err != nil {
+		t.Fatalf("DiffTreeToWorkingTree(ref): %v", err)
+	}
+	if diffIgnored.FilesChanged != 0 {
+		t.Fatalf("expected ignored file change to be ignored, got %+v", diffIgnored)
+	}
+
+	// (b) Modifying an already-dirty file shows ONLY the new delta relative to checkpoint.
+	_ = os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("line1\nline2-dirty\nline3-new\n"), 0o644)
+	diffDelta, err := DiffTreeToWorkingTree(ctx, repo, cp.TreeOID)
+	if err != nil {
+		t.Fatalf("DiffTreeToWorkingTree(delta): %v", err)
+	}
+	if diffDelta.FilesChanged != 1 || diffDelta.Files[0].Path != "tracked.txt" {
+		t.Fatalf("expected only tracked.txt changed, got %+v", diffDelta)
+	}
+	if diffDelta.TotalAdditions != 1 || diffDelta.TotalDeletions != 0 {
+		t.Fatalf("expected only +1/-0 delta vs dirty baseline, got +%d/-%d raw=%s", diffDelta.TotalAdditions, diffDelta.TotalDeletions, diffDelta.RawDiff)
+	}
+
+	// (c) Creating a new file and deleting a file after checkpoint shows only those files (plus tracked.txt delta).
+	_ = os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("line1\nline2-dirty\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, "created.txt"), []byte("alpha\nbeta\n"), 0o644)
+	if err := os.Remove(filepath.Join(repo, "remove.txt")); err != nil {
+		t.Fatal(err)
+	}
+	diffAddDel, err := DiffTreeToWorkingTree(ctx, repo, cp.TreeOID)
+	if err != nil {
+		t.Fatalf("DiffTreeToWorkingTree(add+del): %v", err)
+	}
+	if diffAddDel.FilesChanged != 2 {
+		t.Fatalf("expected 2 files changed (created.txt, remove.txt), got %+v", diffAddDel)
+	}
+	gotByPath := map[string]DiffFile{}
+	for _, f := range diffAddDel.Files {
+		gotByPath[f.Path] = f
+	}
+	if gotByPath["created.txt"].Status != "added" || gotByPath["created.txt"].Additions != 2 {
+		t.Fatalf("unexpected created.txt diff: %+v", gotByPath["created.txt"])
+	}
+	if gotByPath["remove.txt"].Status != "deleted" || gotByPath["remove.txt"].Deletions != 1 {
+		t.Fatalf("unexpected remove.txt diff: %+v", gotByPath["remove.txt"])
+	}
+
+	// (d) .git/index must remain byte-for-byte untouched.
+	idxAfter, err := os.ReadFile(idxPath)
+	if err != nil {
+		t.Fatalf("read .git/index after: %v", err)
+	}
+	if string(idxBefore) != string(idxAfter) {
+		t.Fatalf(".git/index was modified by DiffTreeToWorkingTree")
+	}
+}

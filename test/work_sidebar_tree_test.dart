@@ -667,7 +667,8 @@ void main() {
     expect(find.byKey(const ValueKey('edit-project-path')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-browse-dir')), findsOneWidget);
     expect(find.byKey(const ValueKey('edit-project-create-if-missing')), findsOneWidget);
-    expect(find.byKey(const ValueKey('edit-project-engine')), findsOneWidget);
+    expect(find.byKey(const ValueKey('edit-project-engine')), findsNothing);
+    expect(find.byKey(const ValueKey('edit-project-sandbox-network')), findsNothing);
     expect(find.byKey(const ValueKey('edit-project-policy')), findsOneWidget);
 
     await tester.enterText(find.byKey(const ValueKey('edit-project-name')), 'MewHub Core');
@@ -684,7 +685,7 @@ void main() {
     expect(call.path, '/srv/mewhub-core');
     expect(call.createIfMissing, isTrue);
     expect(call.moveFiles, isFalse);
-    expect(call.defaultEngine, 'codex-appserver');
+    expect(call.defaultEngine, isNull);
     expect(call.approvalPolicy, 'ask');
     expect(tester.takeException(), isNull);
   });

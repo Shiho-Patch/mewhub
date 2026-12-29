@@ -81,6 +81,14 @@ class _V23FakeTransport extends Fake implements WorkTransportClient {
   @override
   Future<void> markSessionRead(String sessionId, {int? lastReadSeq}) async {}
 
+  final List<bool> sandboxNetworkUpdates = [];
+
+  @override
+  Future<bool?> updateNodeSandboxNetwork(bool enabled) async {
+    sandboxNetworkUpdates.add(enabled);
+    return enabled;
+  }
+
   @override
   Future<void> deleteWorkspace(String workspaceId, {bool deleteFiles = false, bool deleteSessions = false}) async {}
 
@@ -124,7 +132,20 @@ class _V23FakeWorkState extends WorkAppState {
   >
   updateWorkspaceCalls = [];
   final List<({String workspaceKey, String? name, String? path, bool createIfMissing})> adoptCalls = [];
+  final List<({String nodeId, bool enabled})> setSandboxNetworkCalls = [];
   final List<String> unarchivedIds = [];
+
+  @override
+  Future<void> setNodeSandboxNetwork(String nodeId, bool enabled) async {
+    setSandboxNetworkCalls.add((nodeId: nodeId, enabled: enabled));
+    final idx = _nodes.indexWhere((n) => n.id == nodeId);
+    if (idx >= 0) {
+      _nodes[idx] = _nodes[idx].copyWith(sandboxNetwork: enabled);
+      notifyListeners();
+    }
+    await fakeTransport?.updateNodeSandboxNetwork(enabled);
+  }
+
   WorkRemoteDirListing dirListing = const WorkRemoteDirListing(
     currentPath: '/home/mew/workspaces',
     parentPath: '/home/mew',
@@ -1633,69 +1654,89 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('showEditProjectSheet renders edit-project-sandbox-network switch and passes sandboxNetwork', (
-      tester,
-    ) async {
-      final h = await tester.runAsync(_createHarness);
-      final node = WorkNode(id: 'node-1', name: 'Tokyo VPS', address: 'tokyo.example.com');
-      const ws = WorkWorkspaceInfo(
-        id: 'ws-net',
-        name: 'NetProj',
-        path: '/home/mew/workspaces/net',
-        sandboxNetwork: false,
-      );
-      final work = _V23FakeWorkState(store: h!.store, db: h.db, nodes: [node], workspaces: const [ws]);
-      addTearDown(() async {
-        work.dispose();
-        await tester.runAsync(() async {
-          h.app.dispose();
-          h.store.dispose();
-          await h.db.close();
-          if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+    testWidgets(
+      'showEditProjectSheet omits sandbox network switch; WorkNodeDetailPage exposes node-level switch defaulting to true',
+      (tester) async {
+        final h = await tester.runAsync(_createHarness);
+        final transport = _V23FakeTransport();
+        final node = WorkNode(id: 'node-1', name: 'Tokyo VPS', address: 'tokyo.example.com');
+        expect(node.sandboxNetwork, isTrue);
+        const ws = WorkWorkspaceInfo(
+          id: 'ws-net',
+          name: 'NetProj',
+          path: '/home/mew/workspaces/net',
+          sandboxNetwork: false,
+        );
+        final work = _V23FakeWorkState(
+          store: h!.store,
+          db: h.db,
+          nodes: [node],
+          workspaces: const [ws],
+          fakeTransport: transport,
+        );
+        addTearDown(() async {
+          work.dispose();
+          await tester.runAsync(() async {
+            h.app.dispose();
+            h.store.dispose();
+            await h.db.close();
+            if (await h.tmpDir.exists()) await h.tmpDir.delete(recursive: true);
+          });
         });
-      });
 
-      tester.view.physicalSize = const Size(1280, 900);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
+        tester.view.physicalSize = const Size(1280, 1400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.reset);
 
-      await tester.pumpWidget(
-        _wrap(
-          store: h.store,
-          app: h.app,
-          work: work,
-          child: Builder(
-            builder: (ctx) => Scaffold(
-              body: Center(
-                child: FilledButton(onPressed: () => showEditProjectSheet(ctx, work, ws), child: const Text('EDIT')),
+        await tester.pumpWidget(
+          _wrap(
+            store: h.store,
+            app: h.app,
+            work: work,
+            child: Builder(
+              builder: (ctx) => Scaffold(
+                body: Center(
+                  child: FilledButton(onPressed: () => showEditProjectSheet(ctx, work, ws), child: const Text('EDIT')),
+                ),
               ),
             ),
           ),
-        ),
-      );
-      await _frames(tester);
+        );
+        await _frames(tester);
 
-      await tester.tap(find.text('EDIT'));
-      await _frames(tester);
+        await tester.tap(find.text('EDIT'));
+        await _frames(tester);
+        expect(find.byKey(const ValueKey('edit-project-sandbox-network')), findsNothing);
+        expect(find.byKey(const ValueKey('edit-project-engine')), findsNothing);
+        expect(find.byKey(const ValueKey('edit-project-policy')), findsOneWidget);
 
-      final toggle = find.byKey(const ValueKey('edit-project-sandbox-network'));
-      expect(toggle, findsOneWidget);
-      await tester.ensureVisible(toggle);
-      await _frames(tester);
-      expect(tester.widget<SwitchListTile>(toggle).value, isFalse);
+        // Close dialog before mounting WorkNodeDetailPage so Scrollable.first resolves to the page list.
+        await tester.tapAt(const Offset(10, 10));
+        await _frames(tester);
 
-      await tester.tap(toggle);
-      await _frames(tester);
-      expect(tester.widget<SwitchListTile>(toggle).value, isTrue);
+        await tester.pumpWidget(
+          _wrap(
+            store: h.store,
+            app: h.app,
+            work: work,
+            child: const WorkNodeDetailPage(nodeId: 'node-1'),
+          ),
+        );
+        await _frames(tester);
 
-      final submit = find.byKey(const ValueKey('edit-project-submit'));
-      await tester.ensureVisible(submit);
-      await tester.tap(submit);
-      await _frames(tester);
+        final nodeSwitch = find.byKey(const ValueKey('node-detail-sandbox-network-switch'));
+        await tester.scrollUntilVisible(nodeSwitch, 300, scrollable: find.byType(Scrollable).first);
+        await _frames(tester);
+        expect(nodeSwitch, findsOneWidget);
+        expect(tester.widget<SwitchListTile>(nodeSwitch).value, isTrue);
 
-      expect(work.updateWorkspaceCalls, hasLength(1));
-      expect(work.updateWorkspaceCalls.single.sandboxNetwork, isTrue);
-      expect(tester.takeException(), isNull);
-    });
+        await tester.tap(nodeSwitch);
+        await _frames(tester);
+        expect(tester.widget<SwitchListTile>(nodeSwitch).value, isFalse);
+        expect(work.setSandboxNetworkCalls, [(nodeId: 'node-1', enabled: false)]);
+        expect(transport.sandboxNetworkUpdates, [false]);
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

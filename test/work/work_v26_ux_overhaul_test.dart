@@ -484,7 +484,7 @@ void main() {
 
           expect(find.byKey(const ValueKey('work-diff-running-diff-fin-1')), findsNothing);
           expect(find.byKey(const ValueKey('work-diff-summary-diff-fin-1')), findsOneWidget);
-          expect(find.text('代码变更'), findsOneWidget);
+          expect(find.text('项目变更'), findsOneWidget);
           expect(find.text('已完成'), findsOneWidget);
           expect(find.text('7 个文件'), findsOneWidget);
           expect(find.text('10 处修改'), findsOneWidget);
@@ -521,6 +521,26 @@ void main() {
         }
       },
     );
+
+    testWidgets('Empty WorkDiffSummaryCard renders nothing in running and completed states', (tester) async {
+      const emptyEntry = DiffSummaryEntry(id: 'diff-empty', turnId: 't-empty', seq: 1, tsMs: 1000, files: []);
+      for (final running in [true, false]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: MewTheme.light(0),
+            home: Scaffold(
+              body: WorkDiffSummaryCard(entry: emptyEntry, isRunning: running, onReviewDiff: (_, _) {}),
+            ),
+          ),
+        );
+        await _frames(tester, 4);
+        expect(find.byKey(const ValueKey('work-diff-running-diff-empty')), findsNothing);
+        expect(find.byKey(const ValueKey('work-diff-summary-diff-empty')), findsNothing);
+        expect(find.text('项目变更'), findsNothing);
+        expect(find.text('代码变更'), findsNothing);
+        expect(tester.takeException(), isNull);
+      }
+    });
 
     testWidgets(
       'WorkPage consolidates multiple file.diff_updated events into one bottom-of-segment card across running -> completed',

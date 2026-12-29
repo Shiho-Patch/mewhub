@@ -2527,7 +2527,7 @@ class _WorkPageState extends State<WorkPage> {
           Expanded(
             child: showHydrating
                 ? _HydratingHistoryCard(nodeName: activeNode.name)
-                : blocks.isEmpty
+                : blocks.isEmpty && !isRunning
                 ? MewReadableColumn(
                     maxWidth: kReadableWorkMaxWidth,
                     alignment: Alignment.center,
@@ -2555,6 +2555,18 @@ class _WorkPageState extends State<WorkPage> {
                         blocks: blocks,
                         hasPermanentInspector: hasPermanentInspector,
                       ),
+                      if (isRunning)
+                        SliverToBoxAdapter(
+                          child: _wrapReadableSliverChild(
+                            WorkLiveStatusIndicator(
+                              key: const ValueKey('work-live-status-indicator'),
+                              sessionState: sessionState,
+                              entries: entries,
+                              agents: controller?.agents ?? const <WorkAgentInfo>[],
+                              startedAt: controller?.activeTurnStartedAt,
+                            ),
+                          ),
+                        ),
                       const SliverPadding(padding: EdgeInsets.only(bottom: 14)),
                     ],
                   ),

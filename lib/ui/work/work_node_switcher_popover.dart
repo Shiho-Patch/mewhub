@@ -443,60 +443,6 @@ class _WorkNodePopoverCard extends StatelessWidget {
                     ),
                   Divider(height: 1, thickness: 0.7, color: mew.cardBorder.withValues(alpha: 0.85)),
                   Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          t('引擎', 'Engines'),
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            fontSize: 10.2,
-                            fontWeight: FontWeight.w600,
-                            color: scheme.onSurfaceVariant.withValues(alpha: 0.8),
-                          ),
-                        ),
-                        for (final engine in kWorkBuiltInCodingEngines)
-                          Builder(
-                            builder: (context) {
-                              final accent = workDeployAgentColor(context, WorkDeployAgent.fromEngineId(engine.id));
-                              return Container(
-                                key: ValueKey('work-node-popover-engine-${engine.id}'),
-                                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                                decoration: BoxDecoration(
-                                  color: accent.withValues(alpha: dark ? 0.22 : 0.11),
-                                  borderRadius: MewRadius.rPill,
-                                  border: Border.all(color: accent.withValues(alpha: dark ? 0.44 : 0.30), width: 0.7),
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Container(
-                                      width: 5.5,
-                                      height: 5.5,
-                                      decoration: BoxDecoration(color: mew.success, shape: BoxShape.circle),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      engine.shortName,
-                                      style: theme.textTheme.labelSmall?.copyWith(
-                                        fontSize: 10.2,
-                                        fontWeight: FontWeight.w700,
-                                        color: accent,
-                                        height: 1.2,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              );
-                            },
-                          ),
-                      ],
-                    ),
-                  ),
-                  Divider(height: 1, thickness: 0.7, color: mew.cardBorder.withValues(alpha: 0.85)),
-                  Padding(
                     padding: const EdgeInsets.all(6),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,

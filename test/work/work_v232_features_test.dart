@@ -137,7 +137,7 @@ class _DrawerFakeWorkState extends WorkAppState {
   Future<List<WorkSession>> refreshAllConnectedSessions() async => List.unmodifiable(_sessions);
 
   @override
-  Future<void> markSessionRead(String sessionId, {int? seq}) async {
+  Future<void> markSessionRead(String sessionId, {int? seq, bool force = false}) async {
     markReadCalls.add((sessionId: sessionId, seq: seq));
     final idx = _sessions.indexWhere((s) => s.id == sessionId);
     if (idx >= 0) {
@@ -397,9 +397,7 @@ void main() {
   });
 
   group('v2.3.2 sidebar unread mark-as-read & banner removal', () {
-    testWidgets('conversation long-press menu shows 已读 above 置顶 only when unread and calls markSessionRead', (
-      tester,
-    ) async {
+    testWidgets('conversation long-press menu always shows 标为已读 below 置顶 and calls markSessionRead', (tester) async {
       final h = await tester.runAsync(_createHarness);
       final node = WorkNode(id: 'node-r1', name: 'Read VPS', address: 'read.example.com');
       final work = _DrawerFakeWorkState(
@@ -463,33 +461,35 @@ void main() {
         await _frames(tester);
       }
 
-      // Unread session shows 已读 above 置顶.
+      // Unread session shows 标为已读 below 置顶.
       await tester.longPress(find.text('Unread Done Task'));
       await _frames(tester);
       final markReadBtn = find.byKey(const ValueKey('work-action-mark-read'));
       final pinBtn = find.byKey(const ValueKey('work-action-pin'));
       expect(markReadBtn, findsOneWidget);
       expect(pinBtn, findsOneWidget);
-      expect(find.text('已读'), findsOneWidget);
+      expect(find.text('标为已读'), findsOneWidget);
       expect(find.text('置顶'), findsOneWidget);
-      expect(tester.getRect(markReadBtn).bottom, lessThanOrEqualTo(tester.getRect(pinBtn).top + 1.0));
+      expect(tester.getRect(pinBtn).bottom, lessThanOrEqualTo(tester.getRect(markReadBtn).top + 1.0));
 
       await tester.tap(markReadBtn);
       await _frames(tester);
       expect(work.markReadCalls, [(sessionId: 's-unread', seq: 12)]);
 
-      // Already read session omits 已读.
+      // Already read session still shows 标为已读 and dispatches markSessionRead cleanly.
       await tester.longPress(find.text('Already Read Task'));
       await _frames(tester);
-      expect(find.byKey(const ValueKey('work-action-mark-read')), findsNothing);
+      final readMarkBtn = find.byKey(const ValueKey('work-action-mark-read'));
+      expect(readMarkBtn, findsOneWidget);
       expect(find.byKey(const ValueKey('work-action-pin')), findsOneWidget);
-      await tester.tapAt(const Offset(900, 100));
+      await tester.tap(readMarkBtn);
       await _frames(tester);
+      expect(work.markReadCalls.last, (sessionId: 's-read', seq: 10));
 
-      // Running session omits 已读.
+      // Running session also keeps 标为已读 visible.
       await tester.longPress(find.text('Active Running Task'));
       await _frames(tester);
-      expect(find.byKey(const ValueKey('work-action-mark-read')), findsNothing);
+      expect(find.byKey(const ValueKey('work-action-mark-read')), findsOneWidget);
       expect(find.byKey(const ValueKey('work-action-pin')), findsOneWidget);
       await tester.tapAt(const Offset(900, 100));
       await _frames(tester);
@@ -497,7 +497,7 @@ void main() {
     });
 
     testWidgets(
-      'project menu shows 此项目内已读 only when unread sessions exist, marks all unread read, and sidebar hides unread banner while keeping N 未读 pill',
+      'project menu always shows 此项目内已读, marks project sessions read, and sidebar hides unread banner while keeping N 未读 pill',
       (tester) async {
         final h = await tester.runAsync(_createHarness);
         final node = WorkNode(id: 'node-p1', name: 'Proj VPS', address: 'proj.example.com');
@@ -575,15 +575,18 @@ void main() {
         expect(find.byKey(const ValueKey('work-folder-unread-ws-unread')), findsOneWidget);
         expect(find.text('2 未读'), findsOneWidget);
 
-        // Clean project menu omits 此项目内已读.
+        // Clean project menu still shows 此项目内已读 and works cleanly.
         await tester.tap(find.byKey(const ValueKey('work-folder-menu-ws-clean')));
         await _frames(tester);
-        expect(find.byKey(const ValueKey('work-ws-action-mark-read')), findsNothing);
+        final cleanMarkBtn = find.byKey(const ValueKey('work-ws-action-mark-read'));
+        expect(cleanMarkBtn, findsOneWidget);
         expect(find.byKey(const ValueKey('work-ws-action-new')), findsOneWidget);
-        await tester.tapAt(const Offset(900, 100));
+        await tester.tap(cleanMarkBtn);
         await _frames(tester);
+        expect(work.markReadCalls, [(sessionId: 'c-1', seq: 3)]);
+        work.markReadCalls.clear();
 
-        // Unread project menu shows 此项目内已读 above 新建任务 and marks both unread sessions read.
+        // Unread project menu shows 此项目内已读 below 置顶项目 and above 新建任务, clearing all unread sessions.
         await tester.tap(find.byKey(const ValueKey('work-folder-menu-ws-unread')));
         await _frames(tester);
         final markProjBtn = find.byKey(const ValueKey('work-ws-action-mark-read'));
@@ -594,7 +597,10 @@ void main() {
 
         await tester.tap(markProjBtn);
         await _frames(tester);
-        expect(work.markReadCalls, unorderedEquals([(sessionId: 'u-1', seq: 7), (sessionId: 'u-2', seq: 9)]));
+        expect(
+          work.markReadCalls,
+          unorderedEquals([(sessionId: 'u-1', seq: 7), (sessionId: 'u-2', seq: 9), (sessionId: 'r-1', seq: 5)]),
+        );
         expect(find.byKey(const ValueKey('work-folder-unread-ws-unread')), findsNothing);
         expect(tester.takeException(), isNull);
       },

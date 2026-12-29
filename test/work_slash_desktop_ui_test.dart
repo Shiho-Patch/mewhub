@@ -324,7 +324,7 @@ void main() {
       }
     });
 
-    testWidgets('WorkNodeSwitcherPopover lists node engine pill and built-in engines footer', (tester) async {
+    testWidgets('WorkNodeSwitcherPopover omits redundant built-in engines pill strip', (tester) async {
       await tester.runAsync(() async {
         await work.saveNode(
           WorkNode(id: 'node-eng', name: 'Dev Box', address: '127.0.0.1', defaultEngineId: 'codex-appserver'),
@@ -352,10 +352,10 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('open-switcher')));
       await _frames(tester, 8);
 
-      expect(find.byKey(const ValueKey('work-node-popover-engine-codex-appserver')), findsOneWidget);
-      expect(find.byKey(const ValueKey('work-node-popover-engine-claude-code')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-node-popover-engine-codex-appserver')), findsNothing);
+      expect(find.byKey(const ValueKey('work-node-popover-engine-claude-code')), findsNothing);
+      expect(find.byKey(const ValueKey('work-node-popover-engine-opencode')), findsNothing);
       expect(find.text('Codex CLI'), findsWidgets);
-      expect(find.text('Claude Code'), findsOneWidget);
       expect(find.text('即将支持'), findsNothing);
       expect(find.text('Soon'), findsNothing);
       expect(tester.takeException(), isNull);

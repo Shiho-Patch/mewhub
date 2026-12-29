@@ -981,3 +981,196 @@ func TestWave3_AgentCompletedAtInvariant(t *testing.T) {
 	}
 }
 
+func TestSessionScopedDiffIgnoresPreexistingDirtyRepo(t *testing.T) {
+	codexAd := &wave2Adapter{id: engine.EngineCodexAppServer}
+	env := newQueueTestEnv(t, codexAd)
+	defer env.cleanup()
+
+	ws, err := env.srv.resolveWorkspace("ws_q")
+	if err != nil {
+		t.Fatalf("resolveWorkspace: %v", err)
+	}
+	repo := ws.Path
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "base.txt")
+	git("commit", "-m", "init")
+
+	// Make repo dirty (modified tracked file + untracked file) BEFORE the session begins.
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("initial\npreexisting-dirty\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "preexisting.txt"), []byte("dirty untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := env.srv.createSessionWithOpts("ws_q", "Diff Scope", engine.EngineCodexAppServer, "", "ask", "high", "standard", false)
+	if err != nil {
+		t.Fatalf("createSessionWithOpts: %v", err)
+	}
+
+	listDiffEvents := func() []protocol.EventEnvelope {
+		t.Helper()
+		evs, err := env.store.ListEventsAfter(sess.SessionID, 0, 200)
+		if err != nil {
+			t.Fatalf("ListEventsAfter: %v", err)
+		}
+		var out []protocol.EventEnvelope
+		for _, e := range evs {
+			if e.Type == protocol.EventFileDiffUpdated {
+				out = append(out, e)
+			}
+		}
+		return out
+	}
+
+	// Turn 1: no edits -> 0 file.diff_updated events and session FilesChanged == 0.
+	r1 := env.doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"hi"}`))
+	t1 := decodeJSONBody(t, r1)["turn_id"].(string)
+	codexAd.mu.Lock()
+	w := codexAd.workers[0]
+	codexAd.mu.Unlock()
+	w.cb.OnEvent(engine.Event{TurnID: t1, Type: protocol.EventTurnCompleted})
+
+	if diffEvs := listDiffEvents(); len(diffEvs) != 0 {
+		t.Fatalf("Turn 1 (0 edits): expected 0 file.diff_updated events, got %d: %+v", len(diffEvs), diffEvs)
+	}
+	cur, err := env.store.GetSession(sess.SessionID)
+	if err != nil || cur.FilesChanged != 0 {
+		t.Fatalf("Turn 1 (0 edits): expected FilesChanged=0, got %+v err=%v", cur, err)
+	}
+
+	// Turn 2: create new.txt -> emits file.diff_updated with ONLY new.txt and session FilesChanged == 1.
+	r2 := env.doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"create new.txt"}`))
+	t2 := decodeJSONBody(t, r2)["turn_id"].(string)
+	if err := os.WriteFile(filepath.Join(repo, "new.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.cb.OnEvent(engine.Event{TurnID: t2, Type: protocol.EventTurnCompleted})
+
+	diffEvs := listDiffEvents()
+	if len(diffEvs) != 1 {
+		t.Fatalf("Turn 2: expected 1 file.diff_updated event, got %d: %+v", len(diffEvs), diffEvs)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(diffEvs[0].Payload, &payload); err != nil {
+		t.Fatalf("unmarshal diff payload: %v", err)
+	}
+	files, _ := payload["files"].([]any)
+	if len(files) != 1 {
+		t.Fatalf("Turn 2: expected exactly 1 file in diff event, got %#v", payload)
+	}
+	firstFile, _ := files[0].(map[string]any)
+	if firstFile["path"] != "new.txt" {
+		t.Fatalf("Turn 2: expected ONLY new.txt, got %#v", firstFile)
+	}
+	if fc, _ := payload["files_changed"].(float64); int(fc) != 1 {
+		t.Fatalf("Turn 2: expected files_changed=1, got %#v", payload["files_changed"])
+	}
+	if _, hasReplaceAll := payload["_replace_all"]; hasReplaceAll {
+		t.Fatalf("Turn 2: expected turn-scoped event without _replace_all, got %#v", payload)
+	}
+	cur, err = env.store.GetSession(sess.SessionID)
+	if err != nil || cur.FilesChanged != 1 {
+		t.Fatalf("Turn 2: expected session FilesChanged=1, got %+v err=%v", cur, err)
+	}
+
+	// Turn 3: 0 edits -> emits 0 new file.diff_updated events while session FilesChanged stays 1.
+	r3 := env.doAuthed(http.MethodPost, "/api/v1/sessions/"+sess.SessionID+"/turns", []byte(`{"prompt":"thanks"}`))
+	t3 := decodeJSONBody(t, r3)["turn_id"].(string)
+	w.cb.OnEvent(engine.Event{TurnID: t3, Type: protocol.EventTurnCompleted})
+
+	if diffEvs = listDiffEvents(); len(diffEvs) != 1 {
+		t.Fatalf("Turn 3 (0 edits): expected no new file.diff_updated events (still 1), got %d: %+v", len(diffEvs), diffEvs)
+	}
+	cur, err = env.store.GetSession(sess.SessionID)
+	if err != nil || cur.FilesChanged != 1 {
+		t.Fatalf("Turn 3 (0 edits): expected session FilesChanged to stay 1, got %+v err=%v", cur, err)
+	}
+}
+
+func TestNodeSandboxNetworkDefaultTrueAndToggle(t *testing.T) {
+	codexAd := &wave2Adapter{id: engine.EngineCodexAppServer}
+	env := newQueueTestEnv(t, codexAd)
+	defer env.cleanup()
+
+	// 1. Fresh config reports capabilities["sandbox_network"] == true.
+	capResp := env.doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
+	caps := decodeJSONBody(t, capResp)
+	if capResp.StatusCode != http.StatusOK || caps["sandbox_network"] != true {
+		t.Fatalf("expected initial capabilities sandbox_network=true, status=%d caps=%#v", capResp.StatusCode, caps)
+	}
+
+	// 2. First ensureWorker receives SandboxNetwork: true.
+	sess, err := env.srv.createSessionWithOpts("ws_q", "Net Toggle", engine.EngineCodexAppServer, "", "ask", "high", "standard", false)
+	if err != nil {
+		t.Fatalf("createSessionWithOpts: %v", err)
+	}
+	if _, err := env.srv.ensureWorker(context.Background(), sess, "", "", "", ""); err != nil {
+		t.Fatalf("ensureWorker initial: %v", err)
+	}
+	if codexAd.count() != 1 || !codexAd.workers[0].cfg.SandboxNetwork {
+		t.Fatalf("expected worker 0 with SandboxNetwork=true, count=%d cfg=%+v", codexAd.count(), codexAd.workers[0].cfg)
+	}
+
+	// 3. PUT /api/v1/node/config with {"sandbox_network": false} persists to config.json, updates capabilities, and forces relaunch.
+	putFalse := env.doAuthed(http.MethodPut, "/api/v1/node/config", []byte(`{"sandbox_network":false}`))
+	bodyFalse := decodeJSONBody(t, putFalse)
+	if putFalse.StatusCode != http.StatusOK || bodyFalse["ok"] != true || bodyFalse["sandbox_network"] != false {
+		t.Fatalf("PUT sandbox_network=false unexpected response: status=%d body=%#v", putFalse.StatusCode, bodyFalse)
+	}
+	if nestedCaps, ok := bodyFalse["capabilities"].(map[string]any); !ok || nestedCaps["sandbox_network"] != false {
+		t.Fatalf("expected response capabilities sandbox_network=false, got %#v", bodyFalse["capabilities"])
+	}
+	reloaded, err := config.Load(env.srv.cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if reloaded.SandboxNetwork == nil || *reloaded.SandboxNetwork || reloaded.EffectiveSandboxNetwork() {
+		t.Fatalf("expected persisted config.json sandbox_network=false, got ptr=%v eff=%v", reloaded.SandboxNetwork, reloaded.EffectiveSandboxNetwork())
+	}
+	capAfterFalse := decodeJSONBody(t, env.doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil))
+	if capAfterFalse["sandbox_network"] != false {
+		t.Fatalf("expected capabilities sandbox_network=false after toggle, got %#v", capAfterFalse["sandbox_network"])
+	}
+
+	if _, err := env.srv.ensureWorker(context.Background(), sess, "", "", "", ""); err != nil {
+		t.Fatalf("ensureWorker after false: %v", err)
+	}
+	if codexAd.count() != 2 || codexAd.workers[1].cfg.SandboxNetwork {
+		t.Fatalf("expected worker relaunch (count=2) with SandboxNetwork=false, count=%d cfg=%+v", codexAd.count(), codexAd.workers[1].cfg)
+	}
+
+	// 4. Toggle back to true -> persists and relaunches worker with SandboxNetwork: true.
+	patchTrue := env.doAuthed(http.MethodPatch, "/api/v1/node/config", []byte(`{"sandbox_network":true}`))
+	bodyTrue := decodeJSONBody(t, patchTrue)
+	if patchTrue.StatusCode != http.StatusOK || bodyTrue["ok"] != true || bodyTrue["sandbox_network"] != true {
+		t.Fatalf("PATCH sandbox_network=true unexpected response: status=%d body=%#v", patchTrue.StatusCode, bodyTrue)
+	}
+	reloadedTrue, err := config.Load(env.srv.cfgPath)
+	if err != nil || !reloadedTrue.EffectiveSandboxNetwork() {
+		t.Fatalf("expected persisted config.json sandbox_network=true, got err=%v eff=%v", err, reloadedTrue.EffectiveSandboxNetwork())
+	}
+	if _, err := env.srv.ensureWorker(context.Background(), sess, "", "", "", ""); err != nil {
+		t.Fatalf("ensureWorker after true: %v", err)
+	}
+	if codexAd.count() != 3 || !codexAd.workers[2].cfg.SandboxNetwork {
+		t.Fatalf("expected worker relaunch (count=3) with SandboxNetwork=true, count=%d cfg=%+v", codexAd.count(), codexAd.workers[2].cfg)
+	}
+}

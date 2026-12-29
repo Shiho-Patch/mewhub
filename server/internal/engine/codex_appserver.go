@@ -81,14 +81,14 @@ func (a *CodexAppServerAdapter) StartWorker(ctx context.Context, cfg LaunchConfi
 	}
 
 	w := &codexAppServerWorker{
-		cfg:                cfg,
-		cb:                 cb,
-		activePolicy:       NormalizeApprovalPolicy(cfg.ApprovalPolicy),
-		pendingCalls:       make(map[int64]chan rpcResponseMsg),
-		pendingApproval:    make(map[string]*activeApproval),
-		pendingTurns:       make(map[string]*pendingTurnMeta),
-		turnIDToSynthetic:  make(map[string]string),
-		pendingFileChanges: make(map[string]map[string]any),
+		cfg:                   cfg,
+		cb:                    cb,
+		activePolicy:          NormalizeApprovalPolicy(cfg.ApprovalPolicy),
+		pendingCalls:          make(map[int64]chan rpcResponseMsg),
+		pendingApproval:       make(map[string]*activeApproval),
+		pendingTurns:          make(map[string]*pendingTurnMeta),
+		turnIDToSynthetic:     make(map[string]string),
+		pendingFileChanges:    make(map[string]map[string]any),
 		seenCollabAgents:      make(map[string]struct{}),
 		completedCollabAgents: make(map[string]bool),
 		threadToAgentID:       make(map[string]string),
@@ -205,9 +205,9 @@ type codexAppServerWorker struct {
 	pendingTurnError      map[string]string
 	emittedFatalErr       map[string]string
 	lastActivity          time.Time
-	nextReqID            atomic.Int64
-	stopIdleCh           chan struct{}
-	stopIdleOnce         sync.Once
+	nextReqID             atomic.Int64
+	stopIdleCh            chan struct{}
+	stopIdleOnce          sync.Once
 
 	callsMu      sync.Mutex
 	pendingCalls map[int64]chan rpcResponseMsg
@@ -338,7 +338,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.7.0",
+			"version": "2.7.1",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -3581,4 +3581,3 @@ func normalizeCodexTokenUsage(p map[string]any, prev codexTokenTotals) (map[stri
 	payload["reasoning_tokens"] = eff.reasoningTokens
 	return payload, nextTotal, true
 }
-

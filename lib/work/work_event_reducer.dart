@@ -1503,11 +1503,22 @@ class WorkEventReducerAccumulator {
       case 'file.diff':
         final hasFilesList = p['files'] is List;
         final isSummaryOnly = !hasFilesList && p['path'] == null;
+        final replaceAll = asBool(p['_replace_all']);
+        final autoRefreshed = asBool(p['_auto_refreshed']);
         final files = <WorkDiffFile>[];
         if (hasFilesList) {
           files.addAll(mapList(p['files'], WorkDiffFile.fromJson));
         } else if (p['path'] != null) {
           files.add(WorkDiffFile.fromJson(p));
+        }
+        if (replaceAll || (autoRefreshed && hasFilesList && files.isEmpty)) {
+          _diffsByPath.clear();
+          _diffsDirty = true;
+          if (files.isEmpty) {
+            _explicitFilesChanged = 0;
+            _explicitAdditions = 0;
+            _explicitDeletions = 0;
+          }
         }
         for (final file in files) {
           _diffsByPath[file.path] = file;

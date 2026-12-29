@@ -187,27 +187,6 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                   ),
                 ),
               ),
-              ListTile(
-                key: const ValueKey('work-pref-coding-engines-tile'),
-                leading: const IconBadge(Icons.memory_rounded),
-                title: Text(t('内置编程引擎', 'Coding Engine')),
-                subtitle: Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final engine in kWorkBuiltInCodingEngines)
-                        MewPillBadge(
-                          label: engine.comingSoon ? '${engine.shortName} · ${t('即将支持', 'Soon')}' : engine.shortName,
-                          icon: engine.available ? Icons.check_circle_outline_rounded : Icons.schedule_rounded,
-                          color: engine.available ? scheme.primary : scheme.onSurfaceVariant,
-                          compact: true,
-                        ),
-                    ],
-                  ),
-                ),
-              ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
                 child: Column(

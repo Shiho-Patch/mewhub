@@ -68,8 +68,8 @@ Future<bool> showRenameProjectDialog(BuildContext context, WorkAppState work, Wo
 }
 
 /// Opens the sheet/dialog for editing an existing project workspace's name,
-/// remote path (with directory browser & optional file migration), default
-/// coding engine, and default approval policy.
+/// remote path (with directory browser & optional file migration), and default
+/// approval policy.
 Future<void> showEditProjectSheet(BuildContext context, WorkAppState work, WorkWorkspaceInfo ws) =>
     _presentAdaptiveSheet<void>(
       context,
@@ -993,9 +993,7 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
   bool _createIfMissing = true;
   bool _moveFiles = false;
   bool _lastPathChanged = false;
-  late String _defaultEngine;
   late String _approvalPolicy;
-  late bool _sandboxNetwork;
   bool _submitting = false;
 
   bool get _pathChanged => _normalizeRemotePath(_pathCtrl.text) != _normalizeRemotePath(widget.workspace.path);
@@ -1007,11 +1005,7 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
     _nameCtrl = TextEditingController(text: ws.name);
     _pathCtrl = TextEditingController(text: ws.path);
     _pathCtrl.addListener(_onPathChanged);
-    _defaultEngine = ws.defaultEngine.trim().isNotEmpty
-        ? ws.defaultEngine.trim()
-        : (widget.work.activeNode?.codingEngine.id ?? WorkCodingEngine.codex.id);
     _approvalPolicy = WorkApprovalPolicy.fromWire(ws.approvalPolicy, WorkApprovalPolicy.ask).wire;
-    _sandboxNetwork = ws.sandboxNetwork;
   }
 
   void _onPathChanged() {
@@ -1047,24 +1041,6 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
     );
     if (!mounted || picked == null || picked.trim().isEmpty) return;
     _pathCtrl.text = picked.trim();
-  }
-
-  List<MewDropdownOption<String>> _engineOptions() {
-    final options = <MewDropdownOption<String>>[
-      for (final engine in kWorkBuiltInCodingEngines)
-        MewDropdownOption<String>(
-          value: engine.id,
-          label: engine.displayName,
-          subtitle: t(engine.descZh, engine.descEn),
-          icon: engine.id == WorkCodingEngine.codex.id ? Icons.terminal_rounded : Icons.auto_awesome_outlined,
-        ),
-    ];
-    if (!options.any((o) => o.value == _defaultEngine)) {
-      options.add(
-        MewDropdownOption<String>(value: _defaultEngine, label: _defaultEngine, icon: Icons.extension_outlined),
-      );
-    }
-    return options;
   }
 
   List<MewDropdownOption<String>> _policyOptions() => [
@@ -1118,9 +1094,7 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
         path: normalizedPath,
         moveFiles: shouldMove,
         createIfMissing: !shouldMove && _createIfMissing,
-        defaultEngine: _defaultEngine,
         approvalPolicy: _approvalPolicy,
-        sandboxNetwork: _sandboxNetwork,
       );
       await widget.work.refreshActiveWorkspaces();
       if (!mounted) return;
@@ -1314,16 +1288,6 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
                     ),
                     const SizedBox(height: 8),
                     MewDropdownField<String>(
-                      key: const ValueKey('edit-project-engine'),
-                      labelText: t('默认编程引擎', 'Default coding engine'),
-                      leadingIcon: Icons.memory_rounded,
-                      value: _defaultEngine,
-                      options: _engineOptions(),
-                      enabled: !_submitting,
-                      onChanged: (v) => setState(() => _defaultEngine = v),
-                    ),
-                    const SizedBox(height: 10),
-                    MewDropdownField<String>(
                       key: const ValueKey('edit-project-policy'),
                       labelText: t('默认审批策略', 'Default approval policy'),
                       leadingIcon: Icons.shield_outlined,
@@ -1331,15 +1295,6 @@ class _EditProjectSheetState extends State<_EditProjectSheet> {
                       options: _policyOptions(),
                       enabled: !_submitting,
                       onChanged: (v) => setState(() => _approvalPolicy = v),
-                    ),
-                    const SizedBox(height: 6),
-                    SwitchListTile(
-                      key: const ValueKey('edit-project-sandbox-network'),
-                      dense: true,
-                      contentPadding: EdgeInsets.zero,
-                      title: Text(t('允许沙盒联网与实时网页搜索', 'Allow sandbox network & live web search')),
-                      value: _sandboxNetwork,
-                      onChanged: _submitting ? null : (v) => setState(() => _sandboxNetwork = v),
                     ),
                     const SizedBox(height: 14),
                     FilledButton.icon(
