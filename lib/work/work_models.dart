@@ -2988,6 +2988,9 @@ class WorkWorkspaceInfo {
     this.defaultModel = '',
     this.approvalPolicy = '',
     this.sandboxNetwork = false,
+    this.pinned = false,
+    this.branchCount,
+    this.hasBranches,
   });
 
   final String id;
@@ -3000,6 +3003,39 @@ class WorkWorkspaceInfo {
   final String defaultModel;
   final String approvalPolicy;
   final bool sandboxNetwork;
+  final bool pinned;
+  final int? branchCount;
+  final bool? hasBranches;
+
+  WorkWorkspaceInfo copyWith({
+    String? id,
+    String? name,
+    String? path,
+    String? gitBranch,
+    bool? isGitRepo,
+    int? dirtyCount,
+    String? defaultEngine,
+    String? defaultModel,
+    String? approvalPolicy,
+    bool? sandboxNetwork,
+    bool? pinned,
+    Object? branchCount = _keep,
+    Object? hasBranches = _keep,
+  }) => WorkWorkspaceInfo(
+    id: id ?? this.id,
+    name: name ?? this.name,
+    path: path ?? this.path,
+    gitBranch: gitBranch ?? this.gitBranch,
+    isGitRepo: isGitRepo ?? this.isGitRepo,
+    dirtyCount: dirtyCount ?? this.dirtyCount,
+    defaultEngine: defaultEngine ?? this.defaultEngine,
+    defaultModel: defaultModel ?? this.defaultModel,
+    approvalPolicy: approvalPolicy ?? this.approvalPolicy,
+    sandboxNetwork: sandboxNetwork ?? this.sandboxNetwork,
+    pinned: pinned ?? this.pinned,
+    branchCount: identical(branchCount, _keep) ? this.branchCount : branchCount as int?,
+    hasBranches: identical(hasBranches, _keep) ? this.hasBranches : hasBranches as bool?,
+  );
 
   factory WorkWorkspaceInfo.fromJson(Map<String, dynamic> j) => WorkWorkspaceInfo(
     id: asStr(j['id'], asStr(j['path'])),
@@ -3012,7 +3048,28 @@ class WorkWorkspaceInfo {
     defaultModel: asStr(j['default_model'] ?? j['defaultModel']),
     approvalPolicy: asStr(j['approval_policy'] ?? j['approvalPolicy']),
     sandboxNetwork: asBool(j['sandbox_network'] ?? j['sandboxNetwork']),
+    pinned: asBool(j['pinned']),
+    branchCount: asIntOrNull(j['branch_count'] ?? j['branchCount']),
+    hasBranches: (j.containsKey('has_branches') || j.containsKey('hasBranches'))
+        ? asBool(j['has_branches'] ?? j['hasBranches'])
+        : null,
   );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
+    'path': path,
+    'git_branch': gitBranch,
+    'is_git_repo': isGitRepo,
+    'dirty_count': dirtyCount,
+    'default_engine': defaultEngine,
+    'default_model': defaultModel,
+    'approval_policy': approvalPolicy,
+    'sandbox_network': sandboxNetwork,
+    'pinned': pinned,
+    if (branchCount != null) 'branch_count': branchCount,
+    if (hasBranches != null) 'has_branches': hasBranches,
+  };
 }
 
 /// Metadata returned after uploading an attachment to a remote work session.

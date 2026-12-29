@@ -301,6 +301,7 @@ type WorkspaceConfig struct {
 	DefaultModel   string `json:"default_model,omitempty"`
 	ApprovalPolicy string `json:"approval_policy,omitempty"`
 	SandboxNetwork bool   `json:"sandbox_network,omitempty"`
+	Pinned         bool   `json:"pinned,omitempty"`
 }
 
 // MemoryProfile defines resource limits derived from system memory.

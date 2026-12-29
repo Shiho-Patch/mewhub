@@ -323,7 +323,22 @@ func (s *Server) handleWorkspaceGitCheckout(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, s.scrubErrorText(err.Error(), ""))
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "branch": req.Branch})
+	actualBranch := strings.TrimSpace(req.Branch)
+	if st, stErr := workspace.GitStatus(r.Context(), ws.Path); stErr == nil && st != nil && strings.TrimSpace(st.Branch) != "" {
+		actualBranch = strings.TrimSpace(st.Branch)
+	}
+	if s.store != nil {
+		if updatedIDs, uErr := s.store.UpdateWorkspaceSessionsGitBranch(ws.ID, ws.Path, actualBranch); uErr == nil {
+			for _, sid := range updatedIDs {
+				s.publishSessionUpdated(sid)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"branch":    actualBranch,
+		"workspace": enrichWorkspace(r.Context(), ws),
+	})
 }
 
 func (s *Server) handleWorkspaceGitSync(w http.ResponseWriter, r *http.Request, _ *auth.Device) {

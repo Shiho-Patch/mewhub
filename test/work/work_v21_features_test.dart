@@ -455,11 +455,10 @@ void main() {
         expect(find.byType(SidebarTodayUsage), findsNothing);
         expect(find.byKey(const ValueKey('sidebar-quick-node-switcher')), findsOneWidget);
         expect(find.byKey(const ValueKey('work-drawer-new-project')), findsOneWidget);
-        expect(find.byKey(const ValueKey('work-folder-_none')), findsOneWidget);
-        expect(find.text('无项目'), findsWidgets);
-        // Phone (360px) folders start collapsed; expand _none to reveal Node 1 task.
-        await tester.tap(find.byKey(const ValueKey('work-folder-_none')));
-        await _frames(tester, 10);
+        expect(find.byKey(const ValueKey('work-folder-_none')), findsNothing);
+        expect(find.byKey(const ValueKey('work-sidebar-projects-header')), findsOneWidget);
+        expect(find.byKey(const ValueKey('work-sidebar-conversations-header')), findsOneWidget);
+        // Flat scratch conversations appear directly under Conversations without an enclosing folder.
         expect(find.text('Node 1 Task'), findsOneWidget);
         expect(find.text('Node 2 Hidden Task'), findsNothing);
 

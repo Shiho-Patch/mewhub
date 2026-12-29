@@ -251,6 +251,7 @@ class WorkPreferences {
     this.globalWebhook = const WorkWebhookSettings(),
     this.syncedProvidersByNode = const {},
     this.syncedMcpByNode = const {},
+    this.pinnedWorkspacesByNode = const {},
     this.syncSearchByNode = const {},
     this.syncPromptsByNode = const {},
     this.preferredMirrorPrefix = '',
@@ -272,6 +273,7 @@ class WorkPreferences {
   final WorkWebhookSettings globalWebhook;
   final Map<String, List<String>> syncedProvidersByNode;
   final Map<String, List<String>> syncedMcpByNode;
+  final Map<String, List<String>> pinnedWorkspacesByNode;
   final Map<String, bool> syncSearchByNode;
   final Map<String, bool> syncPromptsByNode;
   final String preferredMirrorPrefix;
@@ -285,6 +287,7 @@ class WorkPreferences {
 
   List<String> syncedProvidersFor(String nodeId) => syncedProvidersByNode[nodeId] ?? const [];
   List<String> syncedMcpFor(String nodeId) => syncedMcpByNode[nodeId] ?? const [];
+  List<String> pinnedWorkspacesFor(String nodeId) => pinnedWorkspacesByNode[nodeId] ?? const [];
   bool syncSearchFor(String nodeId) => syncSearchByNode[nodeId] ?? false;
   bool syncPromptsFor(String nodeId) => syncPromptsByNode[nodeId] ?? false;
 
@@ -294,6 +297,7 @@ class WorkPreferences {
     WorkWebhookSettings? globalWebhook,
     Map<String, List<String>>? syncedProvidersByNode,
     Map<String, List<String>>? syncedMcpByNode,
+    Map<String, List<String>>? pinnedWorkspacesByNode,
     Map<String, bool>? syncSearchByNode,
     Map<String, bool>? syncPromptsByNode,
     String? preferredMirrorPrefix,
@@ -310,6 +314,7 @@ class WorkPreferences {
     globalWebhook: globalWebhook ?? this.globalWebhook,
     syncedProvidersByNode: syncedProvidersByNode ?? this.syncedProvidersByNode,
     syncedMcpByNode: syncedMcpByNode ?? this.syncedMcpByNode,
+    pinnedWorkspacesByNode: pinnedWorkspacesByNode ?? this.pinnedWorkspacesByNode,
     syncSearchByNode: syncSearchByNode ?? this.syncSearchByNode,
     syncPromptsByNode: syncPromptsByNode ?? this.syncPromptsByNode,
     preferredMirrorPrefix: preferredMirrorPrefix ?? this.preferredMirrorPrefix,
@@ -333,6 +338,7 @@ class WorkPreferences {
       globalWebhook: WorkWebhookSettings.fromJson(asMap(j['globalWebhook'])),
       syncedProvidersByNode: _parseStringListMap(j['syncedProvidersByNode']),
       syncedMcpByNode: _parseStringListMap(j['syncedMcpByNode']),
+      pinnedWorkspacesByNode: _parseStringListMap(j['pinnedWorkspacesByNode']),
       syncSearchByNode: _parseBoolMap(j['syncSearchByNode']),
       syncPromptsByNode: _parseBoolMap(j['syncPromptsByNode']),
       preferredMirrorPrefix: asStr(j['preferredMirrorPrefix']),
@@ -352,6 +358,7 @@ class WorkPreferences {
     'globalWebhook': globalWebhook.toJson(withSecrets: withSecrets),
     'syncedProvidersByNode': syncedProvidersByNode,
     'syncedMcpByNode': syncedMcpByNode,
+    'pinnedWorkspacesByNode': pinnedWorkspacesByNode,
     'syncSearchByNode': syncSearchByNode,
     'syncPromptsByNode': syncPromptsByNode,
     'preferredMirrorPrefix': preferredMirrorPrefix,

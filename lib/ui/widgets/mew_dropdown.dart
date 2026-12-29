@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
@@ -17,6 +18,12 @@ Rect _mewAnchorRectOf(BuildContext context) {
   final size = MediaQuery.sizeOf(context);
   return Rect.fromCenter(center: Offset(size.width / 2, size.height / 2), width: 48, height: 48);
 }
+
+bool _rectMovedMoreThan(Rect a, Rect b, double threshold) =>
+    (a.left - b.left).abs() > threshold ||
+    (a.top - b.top).abs() > threshold ||
+    (a.right - b.right).abs() > threshold ||
+    (a.bottom - b.bottom).abs() > threshold;
 
 EdgeInsets _safeInsetsFor(MediaQueryData media) => EdgeInsets.fromLTRB(
   media.padding.left + 10,
@@ -69,12 +76,13 @@ class MewDropdownOption<T> {
 /// Shows an anchored floating popover matching MewHub's elevated popover visual
 /// language. Automatically flips upward near the bottom edge, clamps within the
 /// viewport safe area, unfocuses any active text field, tracks anchor movement
-/// as the software keyboard dismisses when [anchorContext] is supplied, and
-/// honors reduce motion.
+/// as the software keyboard dismisses when [anchorContext] or [anchorLink] is
+/// supplied, and honors reduce motion.
 Future<T?> showMewDropdownPopover<T>(
   BuildContext context, {
   required Rect anchorRect,
   BuildContext? anchorContext,
+  LayerLink? anchorLink,
   required List<MewDropdownOption<T>> options,
   T? selectedValue,
   String? title,
@@ -97,6 +105,7 @@ Future<T?> showMewDropdownPopover<T>(
   final spaceBelow = math.max(0.0, media.size.height - safeInsets.bottom - anchorRect.bottom - gap);
   final targetHeight = math.min(maxHeight, _estimateMewDropdownHeight(options: options, title: title, footer: footer));
   final openUpward = spaceBelow < targetHeight && spaceAbove > spaceBelow;
+  final useCompositor = anchorLink != null && anchorLink.leaderSize != null;
 
   return showGeneralDialog<T>(
     context: context,
@@ -104,9 +113,13 @@ Future<T?> showMewDropdownPopover<T>(
     barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
     barrierColor: Colors.black.withValues(alpha: dark ? 0.30 : 0.10),
     transitionDuration: disableAnim ? Duration.zero : MewMotion.fast,
-    pageBuilder: (dialogContext, _, _) => _MewDropdownScaffold<T>(
+    pageBuilder: (dialogContext, animation, _) => _MewDropdownScaffold<T>(
       anchorRect: anchorRect,
       anchorContext: anchorContext,
+      anchorLink: anchorLink,
+      useCompositor: useCompositor,
+      animation: animation,
+      disableAnim: disableAnim,
       maxHeight: maxHeight,
       options: options,
       selectedValue: selectedValue,
@@ -117,7 +130,8 @@ Future<T?> showMewDropdownPopover<T>(
       menuKey: menuKey,
     ),
     transitionBuilder: (dialogContext, animation, _, child) {
-      if (disableAnim) return child;
+      // Keep compositor follower outside route transforms so LayerLink coordinates stay exact.
+      if (disableAnim || useCompositor) return child;
       final progress = animation.drive(CurveTween(curve: MewMotion.decelerate));
       final slideStart = openUpward ? 6.0 : -6.0;
       return FadeTransition(
@@ -143,6 +157,10 @@ class _MewDropdownScaffold<T> extends StatefulWidget {
   const _MewDropdownScaffold({
     required this.anchorRect,
     required this.anchorContext,
+    required this.anchorLink,
+    required this.useCompositor,
+    required this.animation,
+    required this.disableAnim,
     required this.maxHeight,
     required this.options,
     required this.selectedValue,
@@ -155,6 +173,10 @@ class _MewDropdownScaffold<T> extends StatefulWidget {
 
   final Rect anchorRect;
   final BuildContext? anchorContext;
+  final LayerLink? anchorLink;
+  final bool useCompositor;
+  final Animation<double> animation;
+  final bool disableAnim;
   final double maxHeight;
   final List<MewDropdownOption<T>> options;
   final T? selectedValue;
@@ -168,13 +190,22 @@ class _MewDropdownScaffold<T> extends StatefulWidget {
   State<_MewDropdownScaffold<T>> createState() => _MewDropdownScaffoldState<T>();
 }
 
-class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with WidgetsBindingObserver {
+class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  static const int _maxStableFrames = 8;
+  static const Duration _maxSettleDuration = Duration(milliseconds: 750);
+  static const double _moveEpsilon = 0.25;
+
   Rect? _liveAnchorRect;
   double _initialViewInsetsBottom = 0;
   double _initialViewportHeight = 0;
   double _lastViewInsetsBottom = 0;
   bool _capturedInitialMetrics = false;
   bool _postFrameScheduled = false;
+  Ticker? _settleTicker;
+  int _stableFrameCount = 0;
+  Duration _burstStartElapsed = Duration.zero;
+  bool _resetBurstStart = false;
 
   @override
   void initState() {
@@ -191,12 +222,14 @@ class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with W
       _initialViewInsetsBottom = media.viewInsets.bottom;
       _initialViewportHeight = media.size.height;
       _lastViewInsetsBottom = media.viewInsets.bottom;
-      if (widget.anchorContext != null) {
+      if (_initialViewInsetsBottom > 0 || widget.anchorContext != null) {
         _schedulePostFrameMeasure();
+        _startSettleBurst();
       }
     } else if (media.viewInsets.bottom != _lastViewInsetsBottom) {
       _lastViewInsetsBottom = media.viewInsets.bottom;
       _schedulePostFrameMeasure();
+      _startSettleBurst();
     }
   }
 
@@ -204,12 +237,61 @@ class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with W
   void didChangeMetrics() {
     super.didChangeMetrics();
     _schedulePostFrameMeasure();
+    _startSettleBurst();
   }
 
   @override
   void dispose() {
+    _settleTicker?.dispose();
+    _settleTicker = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _startSettleBurst() {
+    if (!mounted) return;
+    _stableFrameCount = 0;
+    _resetBurstStart = true;
+    final ticker = _settleTicker ??= createTicker(_onSettleTick);
+    if (!ticker.isActive) {
+      ticker.start();
+    }
+  }
+
+  void _stopSettleTicker() {
+    final ticker = _settleTicker;
+    if (ticker != null && ticker.isActive) {
+      ticker.stop();
+    }
+  }
+
+  void _onSettleTick(Duration elapsed) {
+    if (!mounted) {
+      _stopSettleTicker();
+      return;
+    }
+    if (_resetBurstStart) {
+      _resetBurstStart = false;
+      _burstStartElapsed = elapsed;
+    }
+    final burstElapsed = elapsed - _burstStartElapsed;
+    final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
+    final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
+    final currentAnchor = _liveAnchorRect ?? widget.anchorRect;
+    final anchorMoved = measured != null && _rectMovedMoreThan(measured, currentAnchor, _moveEpsilon);
+    final insetsMoved = (currentInsetsBottom - _lastViewInsetsBottom).abs() > _moveEpsilon;
+    if (anchorMoved || insetsMoved) {
+      _stableFrameCount = 0;
+      setState(() {
+        if (measured != null) _liveAnchorRect = measured;
+        _lastViewInsetsBottom = currentInsetsBottom;
+      });
+    } else {
+      _stableFrameCount++;
+    }
+    if (_stableFrameCount >= _maxStableFrames || burstElapsed >= _maxSettleDuration) {
+      _stopSettleTicker();
+    }
   }
 
   Rect? _measureAnchorContext() {
@@ -230,8 +312,9 @@ class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with W
       if (!mounted) return;
       final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
       final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
-      final anchorChanged = measured != null && measured != (_liveAnchorRect ?? widget.anchorRect);
-      final insetsChanged = currentInsetsBottom != _lastViewInsetsBottom;
+      final anchorChanged =
+          measured != null && _rectMovedMoreThan(measured, _liveAnchorRect ?? widget.anchorRect, _moveEpsilon);
+      final insetsChanged = (currentInsetsBottom - _lastViewInsetsBottom).abs() > _moveEpsilon;
       if (anchorChanged || insetsChanged) {
         setState(() {
           if (measured != null) _liveAnchorRect = measured;
@@ -287,6 +370,66 @@ class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with W
     final width = rawWidth.clamp(minWidth, safeWidth);
     final clampedMaxHeight = math.max(0.0, math.min(widget.maxHeight, availableVerticalSpace));
 
+    final card = _MewDropdownCard<T>(
+      key: widget.menuKey,
+      width: width,
+      maxHeight: clampedMaxHeight,
+      options: widget.options,
+      selectedValue: widget.selectedValue,
+      title: widget.title,
+      footer: widget.footer,
+    );
+
+    if (widget.useCompositor && widget.anchorLink != null) {
+      final minX = safeInsets.left;
+      final maxX = math.max(minX, media.size.width - safeInsets.right - width);
+      final preferredX = widget.alignRight ? effectiveAnchor.right - width : effectiveAnchor.left;
+      final clampedX = preferredX.clamp(minX, maxX);
+      final clampedHorizontalOffset = clampedX - effectiveAnchor.left;
+
+      Widget animatedCard = card;
+      if (!widget.disableAnim) {
+        final progress = widget.animation.drive(CurveTween(curve: MewMotion.decelerate));
+        final slideStart = openUpward ? 6.0 : -6.0;
+        animatedCard = FadeTransition(
+          opacity: progress,
+          child: AnimatedBuilder(
+            animation: progress,
+            builder: (context, inner) => Transform.translate(
+              offset: Offset(0, (1.0 - progress.value) * slideStart),
+              child: Transform.scale(
+                alignment: Alignment(widget.alignRight ? 0.72 : -0.72, openUpward ? 1.0 : -1.0),
+                scale: 0.93 + 0.07 * progress.value,
+                child: inner,
+              ),
+            ),
+            child: card,
+          ),
+        );
+      }
+
+      return Material(
+        type: MaterialType.transparency,
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: CompositedTransformFollower(
+                  link: widget.anchorLink!,
+                  showWhenUnlinked: false,
+                  targetAnchor: openUpward ? Alignment.topLeft : Alignment.bottomLeft,
+                  followerAnchor: openUpward ? Alignment.bottomLeft : Alignment.topLeft,
+                  offset: Offset(clampedHorizontalOffset, openUpward ? -gap : gap),
+                  child: animatedCard,
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Material(
       type: MaterialType.transparency,
       child: CustomSingleChildLayout(
@@ -297,15 +440,7 @@ class _MewDropdownScaffoldState<T> extends State<_MewDropdownScaffold<T>> with W
           maxPopoverHeight: clampedMaxHeight,
           alignRight: widget.alignRight,
         ),
-        child: _MewDropdownCard<T>(
-          key: widget.menuKey,
-          width: width,
-          maxHeight: clampedMaxHeight,
-          options: widget.options,
-          selectedValue: widget.selectedValue,
-          title: widget.title,
-          footer: widget.footer,
-        ),
+        child: card,
       ),
     );
   }
@@ -623,6 +758,7 @@ class MewDropdownButton<T> extends StatefulWidget {
     this.title,
     this.maxPopoverWidth,
     this.enabled = true,
+    this.alignRight = true,
     this.footer,
   });
 
@@ -636,6 +772,7 @@ class MewDropdownButton<T> extends StatefulWidget {
   final String? title;
   final double? maxPopoverWidth;
   final bool enabled;
+  final bool alignRight;
   final Widget? footer;
 
   @override
@@ -643,6 +780,7 @@ class MewDropdownButton<T> extends StatefulWidget {
 }
 
 class _MewDropdownButtonState<T> extends State<MewDropdownButton<T>> {
+  final LayerLink _triggerLayerLink = LayerLink();
   bool _open = false;
   bool _pressed = false;
 
@@ -667,11 +805,12 @@ class _MewDropdownButtonState<T> extends State<MewDropdownButton<T>> {
         context,
         anchorRect: rect,
         anchorContext: context,
+        anchorLink: _triggerLayerLink,
         options: widget.options,
         selectedValue: widget.value,
         title: widget.title,
         preferredWidth: widget.maxPopoverWidth,
-        alignRight: true,
+        alignRight: widget.alignRight,
         footer: widget.footer,
       );
     } finally {
@@ -704,59 +843,62 @@ class _MewDropdownButtonState<T> extends State<MewDropdownButton<T>> {
         ? effectiveAccent.withValues(alpha: dark ? 0.65 : 0.55)
         : mew.cardBorder.withValues(alpha: dark ? 0.92 : 0.95);
 
-    return ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: maxTriggerWidth),
-      child: Opacity(
-        opacity: _interactive ? 1.0 : 0.52,
-        child: AnimatedScale(
-          scale: _pressed ? 0.965 : 1.0,
-          duration: MewMotion.duration(context, MewMotion.instant),
-          curve: MewMotion.decelerate,
-          child: Semantics(
-            button: true,
-            enabled: _interactive,
-            label: widget.title ?? label,
-            child: Material(
-              color: bg,
-              shape: RoundedRectangleBorder(
-                borderRadius: MewRadius.rPill,
-                side: BorderSide(color: borderColor, width: _open ? 1.15 : 0.9),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                borderRadius: MewRadius.rPill,
-                onTap: _interactive ? () => unawaited(_handleTap()) : null,
-                onHighlightChanged: (v) {
-                  if (_interactive && _pressed != v) setState(() => _pressed = v);
-                },
-                child: Padding(
-                  padding: widget.compact
-                      ? const EdgeInsets.fromLTRB(11, 5, 5, 5)
-                      : const EdgeInsets.fromLTRB(13, 7, 7, 7),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (icon != null) ...[
-                        Icon(icon, size: widget.compact ? 14.5 : 16, color: effectiveAccent),
-                        const SizedBox(width: 6),
-                      ],
-                      Flexible(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: theme.textTheme.labelLarge?.copyWith(
-                            fontSize: widget.compact ? 12.6 : 13.4,
-                            fontWeight: FontWeight.w600,
-                            color: _interactive ? scheme.onSurface : scheme.onSurfaceVariant,
-                            height: 1.2,
-                            fontFeatures: const [FontFeature.tabularFigures()],
+    return CompositedTransformTarget(
+      link: _triggerLayerLink,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxTriggerWidth),
+        child: Opacity(
+          opacity: _interactive ? 1.0 : 0.52,
+          child: AnimatedScale(
+            scale: _pressed ? 0.965 : 1.0,
+            duration: MewMotion.duration(context, MewMotion.instant),
+            curve: MewMotion.decelerate,
+            child: Semantics(
+              button: true,
+              enabled: _interactive,
+              label: widget.title ?? label,
+              child: Material(
+                color: bg,
+                shape: RoundedRectangleBorder(
+                  borderRadius: MewRadius.rPill,
+                  side: BorderSide(color: borderColor, width: _open ? 1.15 : 0.9),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  borderRadius: MewRadius.rPill,
+                  onTap: _interactive ? () => unawaited(_handleTap()) : null,
+                  onHighlightChanged: (v) {
+                    if (_interactive && _pressed != v) setState(() => _pressed = v);
+                  },
+                  child: Padding(
+                    padding: widget.compact
+                        ? const EdgeInsets.fromLTRB(11, 5, 5, 5)
+                        : const EdgeInsets.fromLTRB(13, 7, 7, 7),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (icon != null) ...[
+                          Icon(icon, size: widget.compact ? 14.5 : 16, color: effectiveAccent),
+                          const SizedBox(width: 6),
+                        ],
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              fontSize: widget.compact ? 12.6 : 13.4,
+                              fontWeight: FontWeight.w600,
+                              color: _interactive ? scheme.onSurface : scheme.onSurfaceVariant,
+                              height: 1.2,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
                           ),
                         ),
-                      ),
-                      const SizedBox(width: 6),
-                      _ChevronPill(open: _open, accent: effectiveAccent, compact: widget.compact),
-                    ],
+                        const SizedBox(width: 6),
+                        _ChevronPill(open: _open, accent: effectiveAccent, compact: widget.compact),
+                      ],
+                    ),
                   ),
                 ),
               ),

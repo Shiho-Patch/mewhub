@@ -207,6 +207,7 @@ class _V23FakeWorkState extends WorkAppState {
     String? defaultModel,
     String? approvalPolicy,
     bool? sandboxNetwork,
+    bool? pinned,
   }) async {
     updateWorkspaceCalls.add((
       workspaceId: workspaceId,
@@ -216,6 +217,7 @@ class _V23FakeWorkState extends WorkAppState {
       createIfMissing: createIfMissing,
       sandboxNetwork: sandboxNetwork,
     ));
+    final prev = _workspaces.where((ws) => ws.id == workspaceId).firstOrNull;
     final updated = WorkWorkspaceInfo(
       id: workspaceId,
       name: name ?? workspaceId,
@@ -224,6 +226,7 @@ class _V23FakeWorkState extends WorkAppState {
       defaultModel: defaultModel ?? '',
       approvalPolicy: approvalPolicy ?? '',
       sandboxNetwork: sandboxNetwork ?? false,
+      pinned: pinned ?? prev?.pinned ?? false,
     );
     _workspaces = [for (final ws in _workspaces) ws.id == workspaceId ? updated : ws];
     notifyListeners();
@@ -1193,7 +1196,10 @@ void main() {
       await _frames(tester);
 
       expect(find.byKey(const ValueKey('work-folder-ws_default')), findsOneWidget);
-      expect(find.byKey(const ValueKey('work-folder-_none')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-folder-_none')), findsNothing);
+      expect(find.byKey(const ValueKey('work-sidebar-conversations-header')), findsOneWidget);
+      expect(find.text('Scratch 1'), findsOneWidget);
+      expect(find.text('Scratch 2'), findsOneWidget);
       expect(find.byKey(const ValueKey('work-folder-/srv/primary')), findsNothing);
       expect(find.byKey(const ValueKey('work-folder-/srv/mewhub/data/scratch')), findsNothing);
       expect(find.text('No Project'), findsNothing);

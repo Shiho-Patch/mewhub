@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../theme.dart';
@@ -34,6 +35,12 @@ Rect anchorRectOf(BuildContext context) {
   final size = MediaQuery.sizeOf(context);
   return Rect.fromCenter(center: Offset(size.width / 2, size.height / 2), width: 48, height: 48);
 }
+
+bool _rectMovedMoreThan(Rect a, Rect b, double threshold) =>
+    (a.left - b.left).abs() > threshold ||
+    (a.top - b.top).abs() > threshold ||
+    (a.right - b.right).abs() > threshold ||
+    (a.bottom - b.bottom).abs() > threshold;
 
 EdgeInsets _safeInsetsFor(MediaQueryData media) => EdgeInsets.fromLTRB(
   media.padding.left + 10,
@@ -118,13 +125,22 @@ class _AnchoredPopoverScaffold<T> extends StatefulWidget {
   State<_AnchoredPopoverScaffold<T>> createState() => _AnchoredPopoverScaffoldState<T>();
 }
 
-class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>> with WidgetsBindingObserver {
+class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>>
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
+  static const int _maxStableFrames = 8;
+  static const Duration _maxSettleDuration = Duration(milliseconds: 750);
+  static const double _moveEpsilon = 0.25;
+
   Rect? _liveAnchorRect;
   double _initialViewInsetsBottom = 0;
   double _initialViewportHeight = 0;
   double _lastViewInsetsBottom = 0;
   bool _capturedInitialMetrics = false;
   bool _postFrameScheduled = false;
+  Ticker? _settleTicker;
+  int _stableFrameCount = 0;
+  Duration _burstStartElapsed = Duration.zero;
+  bool _resetBurstStart = false;
 
   @override
   void initState() {
@@ -141,12 +157,14 @@ class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>
       _initialViewInsetsBottom = media.viewInsets.bottom;
       _initialViewportHeight = media.size.height;
       _lastViewInsetsBottom = media.viewInsets.bottom;
-      if (widget.anchorContext != null) {
+      if (_initialViewInsetsBottom > 0 || widget.anchorContext != null) {
         _schedulePostFrameMeasure();
+        _startSettleBurst();
       }
     } else if (media.viewInsets.bottom != _lastViewInsetsBottom) {
       _lastViewInsetsBottom = media.viewInsets.bottom;
       _schedulePostFrameMeasure();
+      _startSettleBurst();
     }
   }
 
@@ -154,12 +172,61 @@ class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>
   void didChangeMetrics() {
     super.didChangeMetrics();
     _schedulePostFrameMeasure();
+    _startSettleBurst();
   }
 
   @override
   void dispose() {
+    _settleTicker?.dispose();
+    _settleTicker = null;
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  void _startSettleBurst() {
+    if (!mounted) return;
+    _stableFrameCount = 0;
+    _resetBurstStart = true;
+    final ticker = _settleTicker ??= createTicker(_onSettleTick);
+    if (!ticker.isActive) {
+      ticker.start();
+    }
+  }
+
+  void _stopSettleTicker() {
+    final ticker = _settleTicker;
+    if (ticker != null && ticker.isActive) {
+      ticker.stop();
+    }
+  }
+
+  void _onSettleTick(Duration elapsed) {
+    if (!mounted) {
+      _stopSettleTicker();
+      return;
+    }
+    if (_resetBurstStart) {
+      _resetBurstStart = false;
+      _burstStartElapsed = elapsed;
+    }
+    final burstElapsed = elapsed - _burstStartElapsed;
+    final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
+    final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
+    final currentAnchor = _liveAnchorRect ?? widget.anchorRect;
+    final anchorMoved = measured != null && _rectMovedMoreThan(measured, currentAnchor, _moveEpsilon);
+    final insetsMoved = (currentInsetsBottom - _lastViewInsetsBottom).abs() > _moveEpsilon;
+    if (anchorMoved || insetsMoved) {
+      _stableFrameCount = 0;
+      setState(() {
+        if (measured != null) _liveAnchorRect = measured;
+        _lastViewInsetsBottom = currentInsetsBottom;
+      });
+    } else {
+      _stableFrameCount++;
+    }
+    if (_stableFrameCount >= _maxStableFrames || burstElapsed >= _maxSettleDuration) {
+      _stopSettleTicker();
+    }
   }
 
   Rect? _measureAnchorContext() {
@@ -180,8 +247,9 @@ class _AnchoredPopoverScaffoldState<T> extends State<_AnchoredPopoverScaffold<T>
       if (!mounted) return;
       final currentInsetsBottom = MediaQuery.of(context).viewInsets.bottom;
       final measured = widget.anchorContext != null ? _measureAnchorContext() : null;
-      final anchorChanged = measured != null && measured != (_liveAnchorRect ?? widget.anchorRect);
-      final insetsChanged = currentInsetsBottom != _lastViewInsetsBottom;
+      final anchorChanged =
+          measured != null && _rectMovedMoreThan(measured, _liveAnchorRect ?? widget.anchorRect, _moveEpsilon);
+      final insetsChanged = (currentInsetsBottom - _lastViewInsetsBottom).abs() > _moveEpsilon;
       if (anchorChanged || insetsChanged) {
         setState(() {
           if (measured != null) _liveAnchorRect = measured;

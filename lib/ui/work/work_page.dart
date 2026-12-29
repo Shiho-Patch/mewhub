@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
 import 'package:file_picker/file_picker.dart';
@@ -77,11 +78,18 @@ class _WorkPageState extends State<WorkPage> {
   WorkTimelineEntry? _cachedLastEntry;
   List<WorkAgentInfo> _cachedAgentsSnapshot = const [];
   String? _cachedTimelineSessionId;
+  bool _cachedIsSessionRunning = false;
   List<_TimelineBlock> _cachedBlocks = const [];
   List<WorkComposerAttachment> _pendingAttachments = const [];
   List<String> _workspaceFiles = const [];
   String? _workspaceFilesCacheKey;
   bool _loadingWorkspaceFiles = false;
+  String _branchesCacheKey = '';
+  String _loadingBranchesKey = '';
+  String _scheduledBranchesKey = '';
+  List<WorkGitBranch> _cachedBranches = const [];
+  bool _branchesLoaded = false;
+  bool _branchSwitching = false;
   int _attachmentSeq = 0;
 
   @override
@@ -110,6 +118,7 @@ class _WorkPageState extends State<WorkPage> {
       _cachedLastEntry = null;
       _cachedAgentsSnapshot = const [];
       _cachedTimelineSessionId = null;
+      _cachedIsSessionRunning = false;
       _cachedBlocks = const [];
       _pendingAttachments = const [];
       final nextKey = _currentWorkspaceCacheKey(controller);
@@ -444,6 +453,122 @@ class _WorkPageState extends State<WorkPage> {
       // Non-fatal: leave cache unset so next mention can retry later.
     } finally {
       _loadingWorkspaceFiles = false;
+    }
+  }
+
+  Future<void> _loadWorkspaceBranches(
+    WorkAppState work,
+    String nodeId,
+    String workspaceKey, {
+    bool force = false,
+  }) async {
+    final trimmedKey = workspaceKey.trim();
+    if (trimmedKey.isEmpty || _isNoProjectPath(trimmedKey)) return;
+    final cacheKey = '$nodeId|$trimmedKey';
+    if (!force && (_loadingBranchesKey == cacheKey || (_branchesCacheKey == cacheKey && _branchesLoaded))) {
+      return;
+    }
+    final transport = work.transportForNode(nodeId);
+    if (transport == null || !transport.isConnected) return;
+
+    _loadingBranchesKey = cacheKey;
+    if (_branchesCacheKey != cacheKey) {
+      _branchesCacheKey = cacheKey;
+      _cachedBranches = const [];
+      _branchesLoaded = false;
+    }
+    try {
+      final branches = await work.fetchWorkspaceBranches(trimmedKey, nodeId: nodeId);
+      if (!mounted || _branchesCacheKey != cacheKey) return;
+      setState(() {
+        _cachedBranches = branches;
+        _branchesLoaded = true;
+      });
+    } finally {
+      if (_loadingBranchesKey == cacheKey) {
+        _loadingBranchesKey = '';
+      }
+    }
+  }
+
+  Future<void> _switchComposerWorkspace(WorkAppState work, WorkNode activeNode, String targetWorkspaceId) async {
+    final currentSession = work.activeSessionController?.session ?? work.activeSession;
+    final currentPath = currentSession?.workspacePath ?? activeNode.defaultWorkspace;
+    final currentIsNoProject = _isNoProjectPath(currentPath);
+    final targetIsNoProject = _isNoProjectPath(targetWorkspaceId);
+    if (currentIsNoProject && targetIsNoProject) return;
+    if (!currentIsNoProject && !targetIsNoProject) {
+      final currentWs = _findActiveWorkspace(work.activeWorkspaces, currentPath);
+      final currentKey = currentWs != null && currentWs.id.isNotEmpty ? currentWs.id : currentPath;
+      if (_normalizeWorkspaceKey(targetWorkspaceId) == _normalizeWorkspaceKey(currentKey) ||
+          _normalizeWorkspaceKey(targetWorkspaceId) == _normalizeWorkspaceKey(currentPath)) {
+        return;
+      }
+    }
+
+    _dismissFocus();
+    try {
+      final nextCtrl = await work.switchActiveSessionWorkspace(targetWorkspaceId, nodeId: activeNode.id);
+      if (!mounted) return;
+      setState(() {
+        _branchesCacheKey = '';
+        _loadingBranchesKey = '';
+        _scheduledBranchesKey = '';
+        _cachedBranches = const [];
+        _branchesLoaded = false;
+        _workspaceFilesCacheKey = null;
+        _workspaceFiles = const [];
+      });
+      final nextPath = nextCtrl.session.workspacePath;
+      if (!_isNoProjectPath(nextPath)) {
+        final nextWs = _findActiveWorkspace(work.activeWorkspaces, nextPath);
+        final nextKey = nextWs != null && nextWs.id.isNotEmpty ? nextWs.id : nextPath;
+        unawaited(_loadWorkspaceBranches(work, activeNode.id, nextKey, force: true));
+        unawaited(_requestWorkspaceFiles(work, activeNode, nextPath));
+      }
+    } catch (e) {
+      if (mounted) toast(context, '$e', error: true);
+    }
+  }
+
+  Future<void> _switchComposerBranch(WorkAppState work, WorkNode activeNode, String workspaceKey, String branch) async {
+    final target = branch.trim();
+    if (target.isEmpty || _branchSwitching) return;
+    setState(() => _branchSwitching = true);
+    try {
+      final resolved = await work.checkoutWorkspaceBranch(workspaceKey, branch: target, nodeId: activeNode.id);
+      if (!mounted) return;
+      final label = resolved.trim().isNotEmpty ? resolved.trim() : target;
+      toast(context, t('已切换到分支 $label', 'Switched to branch $label'));
+      await _loadWorkspaceBranches(work, activeNode.id, workspaceKey, force: true);
+    } catch (e) {
+      if (mounted) toast(context, t('切换分支失败：$e', 'Failed to switch branch: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _branchSwitching = false);
+    }
+  }
+
+  Future<void> _promptCreateComposerBranch(WorkAppState work, WorkNode activeNode, String workspaceKey) async {
+    if (_branchSwitching) return;
+    final raw = await promptText(context, t('新建并切换分支', 'Create new branch'), hint: 'feat/my-change');
+    final branch = raw?.trim() ?? '';
+    if (branch.isEmpty || !mounted) return;
+    setState(() => _branchSwitching = true);
+    try {
+      final resolved = await work.checkoutWorkspaceBranch(
+        workspaceKey,
+        branch: branch,
+        create: true,
+        nodeId: activeNode.id,
+      );
+      if (!mounted) return;
+      final label = resolved.trim().isNotEmpty ? resolved.trim() : branch;
+      toast(context, t('已创建并切换到分支 $label', 'Created and switched to branch $label'));
+      await _loadWorkspaceBranches(work, activeNode.id, workspaceKey, force: true);
+    } catch (e) {
+      if (mounted) toast(context, t('创建分支失败：$e', 'Failed to create branch: $e'), error: true);
+    } finally {
+      if (mounted) setState(() => _branchSwitching = false);
     }
   }
 
@@ -2037,6 +2162,7 @@ class _WorkPageState extends State<WorkPage> {
             pendingApprovals: pendingApprovals,
             outbox: outbox,
             diffs: diffs,
+            activeWs: activeWs,
             workspacePath: workspacePath,
             isNoProject: isNoProject,
             isGitWorkspace: isGitWorkspace,
@@ -2152,6 +2278,7 @@ class _WorkPageState extends State<WorkPage> {
     required List<WorkApprovalRequest> pendingApprovals,
     required List<WorkOutboxItem> outbox,
     required List<WorkDiffFile> diffs,
+    required WorkWorkspaceInfo? activeWs,
     required String workspacePath,
     required bool isNoProject,
     required bool isGitWorkspace,
@@ -2179,10 +2306,51 @@ class _WorkPageState extends State<WorkPage> {
     final showVersionBanner =
         !showLiveUpdate && assessment.hasMismatch && !work.isVersionNoticeDismissed(activeNode.id, noticeKey);
     final effectiveWid = isNoProject ? '.' : workspacePath;
+    final workspaceKey = activeWs != null && activeWs.id.isNotEmpty ? activeWs.id : workspacePath;
+    final branchCacheKey = '${activeNode.id}|$workspaceKey';
+    final hasKnownZeroBranches =
+        activeWs?.hasBranches == false || (activeWs?.branchCount != null && activeWs!.branchCount == 0);
+    final cacheMatches = _branchesCacheKey == branchCacheKey;
+    final resolvedBranches = cacheMatches ? _cachedBranches : const <WorkGitBranch>[];
+    final confirmedNoBranches = hasKnownZeroBranches || (cacheMatches && _branchesLoaded && resolvedBranches.isEmpty);
+    final detectedCurrent = resolvedBranches.where((b) => b.current).firstOrNull?.name.trim() ?? '';
+    final fallbackBranch = gitBranch.trim().isNotEmpty ? gitBranch.trim() : (activeWs?.gitBranch.trim() ?? '');
+    final currentBranchName = detectedCurrent.isNotEmpty
+        ? detectedCurrent
+        : (fallbackBranch.isNotEmpty
+              ? fallbackBranch
+              : (resolvedBranches.isNotEmpty ? resolvedBranches.first.name.trim() : ''));
+    final showBranchSelector = !isNoProject && isGitWorkspace && !confirmedNoBranches && currentBranchName.isNotEmpty;
+    final composerBranches = resolvedBranches.isNotEmpty
+        ? resolvedBranches
+        : (showBranchSelector
+              ? <WorkGitBranch>[WorkGitBranch(name: currentBranchName, current: true)]
+              : const <WorkGitBranch>[]);
+    if (!isNoProject &&
+        isGitWorkspace &&
+        isOnline &&
+        !hasKnownZeroBranches &&
+        _scheduledBranchesKey != branchCacheKey &&
+        (!cacheMatches || (!_branchesLoaded && _loadingBranchesKey != branchCacheKey))) {
+      _scheduledBranchesKey = branchCacheKey;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scheduledBranchesKey == branchCacheKey) {
+          _scheduledBranchesKey = '';
+        }
+        if (mounted) {
+          unawaited(_loadWorkspaceBranches(work, activeNode.id, workspaceKey));
+        }
+      });
+    }
+    final activeSession = controller?.session ?? work.activeSession;
+    final selectedWorkspaceLabel = isNoProject
+        ? t('无项目', 'No Project')
+        : _formatWorkspaceLabel(workspacePath, activeWs?.name ?? activeSession?.workspaceName ?? '');
     final blocks = _getMemoizedTimelineBlocks(
       entries,
       controller?.agents ?? const <WorkAgentInfo>[],
       currentSessionId: controller?.session.id,
+      isSessionRunning: isRunning,
     );
 
     return GestureDetector(
@@ -2351,6 +2519,21 @@ class _WorkPageState extends State<WorkPage> {
               onRequestWorkspaceFiles: () =>
                   unawaited(_requestWorkspaceFiles(work, activeNode, isNoProject ? '.' : workspacePath)),
               availableSkills: work.activeSkills,
+              showWorkspaceBar: true,
+              selectedWorkspaceId: isNoProject ? '_none' : workspaceKey,
+              selectedWorkspaceLabel: selectedWorkspaceLabel,
+              isNoProject: isNoProject,
+              availableWorkspaces: work.activeWorkspaces,
+              isWorkspacePinned: (ws) =>
+                  work.isWorkspacePinned(activeNode.id, ws.id.isNotEmpty ? ws.id : ws.path, workspace: ws),
+              onSelectWorkspace: (wsId) => _switchComposerWorkspace(work, activeNode, wsId),
+              onCreateWorkspace: () => unawaited(showCreateProjectSheet(context, work)),
+              showBranchSelector: showBranchSelector,
+              selectedBranch: currentBranchName,
+              availableBranches: composerBranches,
+              branchSwitching: _branchSwitching,
+              onSelectBranch: (branch) => _switchComposerBranch(work, activeNode, workspaceKey, branch),
+              onCreateBranch: () => unawaited(_promptCreateComposerBranch(work, activeNode, workspaceKey)),
             ),
           ),
         ],
@@ -2362,6 +2545,7 @@ class _WorkPageState extends State<WorkPage> {
     List<WorkTimelineEntry> entries,
     List<WorkAgentInfo> agents, {
     String? currentSessionId,
+    required bool isSessionRunning,
   }) {
     final lastEntry = entries.isEmpty ? null : entries.last;
     final agentsMatch = _agentsSnapshotMatches(agents, _cachedAgentsSnapshot);
@@ -2369,15 +2553,22 @@ class _WorkPageState extends State<WorkPage> {
         entries.length == _cachedRawEntriesLength &&
         identical(lastEntry, _cachedLastEntry) &&
         _cachedTimelineSessionId == currentSessionId &&
+        _cachedIsSessionRunning == isSessionRunning &&
         agentsMatch) {
       return _cachedBlocks;
     }
-    final nextBlocks = _groupTimelineEntries(entries, agents, currentSessionId: currentSessionId);
+    final nextBlocks = _groupTimelineEntries(
+      entries,
+      agents,
+      currentSessionId: currentSessionId,
+      isSessionRunning: isSessionRunning,
+    );
     _cachedRawEntries = entries;
     _cachedRawEntriesLength = entries.length;
     _cachedLastEntry = lastEntry;
     _cachedAgentsSnapshot = List<WorkAgentInfo>.unmodifiable(agents);
     _cachedTimelineSessionId = currentSessionId;
+    _cachedIsSessionRunning = isSessionRunning;
     _cachedBlocks = nextBlocks;
     return nextBlocks;
   }
@@ -2400,6 +2591,7 @@ class _WorkPageState extends State<WorkPage> {
     return switch (block) {
       _AgentGroupTimelineBlock() => true,
       _ActivityGroupTimelineBlock() => true,
+      _DiffSummaryTimelineBlock() => false,
       _EntryTimelineBlock(:final entry) => switch (entry) {
         ToolCallEntry() => true,
         ExplorationGroupEntry() => true,
@@ -2502,6 +2694,18 @@ class _WorkPageState extends State<WorkPage> {
       onToggleExpanded: () => _toggleExpandedBlock(block.id),
       onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
     ),
+    _DiffSummaryTimelineBlock(:final entry, :final isRunning, :final editCount, :final changeCount) =>
+      WorkDiffSummaryCard(
+        entry: entry,
+        isRunning: isRunning,
+        editCount: editCount,
+        changeCount: changeCount,
+        onReviewDiff: (files, path) => unawaited(
+          _openDiffReviewer(work, controller, files, path, hasPermanentInspector, isGitWorkspace: isGitWorkspace),
+        ),
+        onRollbackCheckpoint: (cpId) => unawaited(_rollbackCheckpoint(work, controller, cpId)),
+        onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
+      ),
     _EntryTimelineBlock(:final entry) => switch (entry) {
       ToolCallEntry(:final call) => WorkShellCard(
         call: call,
@@ -2634,6 +2838,31 @@ class _WorkPageState extends State<WorkPage> {
             hideHeader: true,
             onToggleExpanded: () => _toggleExpandedBlock(block.id),
             onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
+          ),
+        );
+      case _DiffSummaryTimelineBlock(:final entry, :final isRunning, :final editCount, :final changeCount):
+        return SliverToBoxAdapter(
+          child: RepaintBoundary(
+            child: _wrapReadableSliverChild(
+              WorkDiffSummaryCard(
+                entry: entry,
+                isRunning: isRunning,
+                editCount: editCount,
+                changeCount: changeCount,
+                onReviewDiff: (files, path) => unawaited(
+                  _openDiffReviewer(
+                    work,
+                    controller,
+                    files,
+                    path,
+                    hasPermanentInspector,
+                    isGitWorkspace: isGitWorkspace,
+                  ),
+                ),
+                onRollbackCheckpoint: (cpId) => unawaited(_rollbackCheckpoint(work, controller, cpId)),
+                onDownloadFile: (path) => _downloadRemoteFile(context, work, activeNode.id, effectiveWid, path),
+              ),
+            ),
           ),
         );
       case _EntryTimelineBlock(:final entry):
@@ -3851,6 +4080,21 @@ final class _ActivityGroupTimelineBlock extends _TimelineBlock {
   final List<WorkTimelineEntry> entries;
 }
 
+final class _DiffSummaryTimelineBlock extends _TimelineBlock {
+  const _DiffSummaryTimelineBlock({
+    required this.groupId,
+    required this.entry,
+    required this.isRunning,
+    required this.editCount,
+    required this.changeCount,
+  }) : super('diff:$groupId');
+  final String groupId;
+  final DiffSummaryEntry entry;
+  final bool isRunning;
+  final int editCount;
+  final int changeCount;
+}
+
 bool _isGroupableActivityEntry(WorkTimelineEntry entry) => switch (entry) {
   ToolCallEntry() => true,
   ExplorationGroupEntry() => true,
@@ -3862,6 +4106,7 @@ List<_TimelineBlock> _groupTimelineEntries(
   List<WorkTimelineEntry> entries,
   List<WorkAgentInfo> liveAgents, {
   String? currentSessionId,
+  required bool isSessionRunning,
 }) {
   if (entries.isEmpty) return const [];
   final liveById = <String, WorkAgentInfo>{
@@ -3921,6 +4166,9 @@ List<_TimelineBlock> _groupTimelineEntries(
 
     var activityStartIdx = -1;
     final activityRun = <WorkTimelineEntry>[];
+    final diffEntries = <DiffSummaryEntry>[];
+    var fileEditToolCount = 0;
+
     void flushActivityRun() {
       if (activityRun.isEmpty) return;
       if (activityRun.length >= 2) {
@@ -3939,6 +4187,14 @@ List<_TimelineBlock> _groupTimelineEntries(
 
     for (var i = 0; i < segment.length; i++) {
       final entry = segment[i];
+      if (entry is DiffSummaryEntry) {
+        diffEntries.add(entry);
+        continue;
+      }
+      if (entry is ToolCallEntry &&
+          (entry.call.kind == 'file_edit' || entry.call.kind == 'write_file' || entry.call.kind == 'patch')) {
+        fileEditToolCount++;
+      }
       if (entry is AgentActivityEntry) {
         if (i == firstAgentPos && firstAgentEntry != null && sortedAgents.isNotEmpty) {
           flushActivityRun();
@@ -3958,6 +4214,62 @@ List<_TimelineBlock> _groupTimelineEntries(
       blocks.add(_EntryTimelineBlock(entry));
     }
     flushActivityRun();
+
+    if (diffEntries.isNotEmpty) {
+      final mergedByPath = <String, WorkDiffFile>{};
+      String? latestCheckpointId;
+      WorkBlastRadius? latestBlastRadius;
+      for (final diffEntry in diffEntries) {
+        final cp = diffEntry.checkpointId?.trim() ?? '';
+        if (cp.isNotEmpty) latestCheckpointId = cp;
+        if (diffEntry.blastRadius != null) latestBlastRadius = diffEntry.blastRadius;
+        for (final file in diffEntry.files) {
+          final existing = mergedByPath[file.path];
+          if (existing == null) {
+            mergedByPath[file.path] = file;
+          } else {
+            mergedByPath[file.path] = WorkDiffFile(
+              path: file.path,
+              status: file.status,
+              oldPath: file.oldPath ?? existing.oldPath,
+              additions: file.additions,
+              deletions: file.deletions,
+              binary: file.binary,
+              hunks: file.hunks.isNotEmpty ? file.hunks : existing.hunks,
+              rawDiff: file.rawDiff.isNotEmpty ? file.rawDiff : existing.rawDiff,
+            );
+          }
+        }
+      }
+      final mergedFiles = mergedByPath.values.toList(growable: false);
+      if (mergedFiles.isNotEmpty) {
+        final lastDiff = diffEntries.last;
+        final editCount = math.max(diffEntries.length, fileEditToolCount);
+        final changeCount = mergedFiles.fold<int>(
+          0,
+          (sum, f) => sum + (f.hunks.isNotEmpty ? f.hunks.length : ((f.additions + f.deletions) > 0 ? 1 : 0)),
+        );
+        final segmentRunning = isLastSegment && isSessionRunning;
+        final groupId = 'seg-$segIndex-diff';
+        blocks.add(
+          _DiffSummaryTimelineBlock(
+            groupId: groupId,
+            entry: DiffSummaryEntry(
+              id: lastDiff.id.isNotEmpty ? lastDiff.id : groupId,
+              turnId: lastDiff.turnId,
+              seq: lastDiff.seq,
+              tsMs: lastDiff.tsMs,
+              files: mergedFiles,
+              checkpointId: latestCheckpointId,
+              blastRadius: latestBlastRadius,
+            ),
+            isRunning: segmentRunning,
+            editCount: editCount,
+            changeCount: changeCount,
+          ),
+        );
+      }
+    }
   }
   return blocks;
 }

@@ -237,6 +237,7 @@ type SessionUpdate struct {
 	ExecutionTier   *string
 	Pinned          *bool
 	Archived        *bool
+	WorkspaceID     *string
 	WorkspaceName   *string
 	WorkspacePath   *string
 	GitBranch       *string
@@ -428,6 +429,10 @@ func (s *Store) UpdateSessionFields(sessionID string, opts SessionUpdate) (*Sess
 			args = append(args, SessionStateArchived, SessionStateIdle)
 		}
 	}
+	if opts.WorkspaceID != nil {
+		setClauses = append(setClauses, "workspace_id = ?")
+		args = append(args, *opts.WorkspaceID)
+	}
 	if opts.WorkspaceName != nil {
 		setClauses = append(setClauses, "workspace_name = ?")
 		args = append(args, *opts.WorkspaceName)
@@ -478,6 +483,65 @@ func (s *Store) UpdateWorkspaceSessionsMatching(workspaceID, oldPath, newName, n
 		workspaceID, newName, newPath, workspaceID, workspaceID, oldPath, oldPath,
 	)
 	return err
+}
+
+// UpdateWorkspaceSessionsGitBranch updates git_branch on non-worktree sessions matching
+// workspaceID or non-empty workspacePath when their branch differs, returning updated session IDs.
+func (s *Store) UpdateWorkspaceSessionsGitBranch(workspaceID, workspacePath, branch string) ([]string, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	workspacePath = strings.TrimSpace(workspacePath)
+	if workspaceID == "" && workspacePath == "" {
+		return []string{}, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT session_id FROM sessions
+		 WHERE worktree_path = ''
+		   AND ((? != '' AND workspace_id = ?) OR (? != '' AND workspace_path = ?))
+		   AND git_branch != ?`,
+		workspaceID, workspaceID, workspacePath, workspacePath, branch,
+	)
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, sid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(ids) == 0 {
+		_ = tx.Commit()
+		return ids, nil
+	}
+
+	if _, err := tx.Exec(
+		`UPDATE sessions SET git_branch = ?
+		 WHERE worktree_path = ''
+		   AND ((? != '' AND workspace_id = ?) OR (? != '' AND workspace_path = ?))
+		   AND git_branch != ?`,
+		branch, workspaceID, workspaceID, workspacePath, workspacePath, branch,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // AdoptWorkspaceSessions reassigns all sessions matching oldKey (by workspace_id or workspace_path)

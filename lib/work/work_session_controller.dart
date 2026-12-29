@@ -247,10 +247,13 @@ class WorkSessionController extends ChangeNotifier {
     if (pendingPolicy != null && remote.approvalPolicy == pendingPolicy) {
       _approvalPolicyOverride = null;
     }
+    final nextWorkspaceName = (remote.isNoProject || remote.workspacePath != _session.workspacePath)
+        ? remote.workspaceName
+        : (remote.workspaceName.isNotEmpty ? remote.workspaceName : _session.workspaceName);
     final changed =
         _session.title != remote.title ||
         _session.workspacePath != remote.workspacePath ||
-        _session.workspaceName != remote.workspaceName ||
+        _session.workspaceName != nextWorkspaceName ||
         _session.gitBranch != remote.gitBranch ||
         _session.modelRef != remote.modelRef ||
         _session.approvalPolicy != nextApprovalPolicy ||
@@ -274,7 +277,7 @@ class WorkSessionController extends ChangeNotifier {
     }
     _session = _session.copyWith(
       workspacePath: remote.workspacePath,
-      workspaceName: remote.workspaceName.isNotEmpty ? remote.workspaceName : _session.workspaceName,
+      workspaceName: nextWorkspaceName,
       gitBranch: remote.gitBranch,
       title: remote.title,
       modelRef: remote.modelRef,

@@ -129,6 +129,7 @@ class _RecordingWorkState extends WorkAppState {
     String? defaultModel,
     String? approvalPolicy,
     bool? sandboxNetwork,
+    bool? pinned,
   }) async {
     updateWorkspaceCalls.add((
       workspaceId: workspaceId,
@@ -141,6 +142,7 @@ class _RecordingWorkState extends WorkAppState {
       approvalPolicy: approvalPolicy,
       sandboxNetwork: sandboxNetwork,
     ));
+    final prev = _workspaces.where((ws) => ws.id == workspaceId).firstOrNull;
     final updated = WorkWorkspaceInfo(
       id: workspaceId,
       name: name ?? workspaceId,
@@ -149,6 +151,7 @@ class _RecordingWorkState extends WorkAppState {
       defaultModel: defaultModel ?? '',
       approvalPolicy: approvalPolicy ?? '',
       sandboxNetwork: sandboxNetwork ?? false,
+      pinned: pinned ?? prev?.pinned ?? false,
     );
     _workspaces = [for (final ws in _workspaces) ws.id == workspaceId ? updated : ws];
     notifyListeners();
@@ -399,9 +402,11 @@ void main() {
       expect(find.byKey(const ValueKey('sidebar-quick-node-engine-badge')), findsOneWidget);
       expect(find.text('Codex CLI'), findsWidgets);
 
-      // Collapsed visual state: closed folder icon & tasks hidden.
+      // Collapsed visual state: closed folder icon & tasks hidden; no _none folder box.
       expect(find.byKey(const ValueKey('work-folder-ws-main')), findsOneWidget);
-      expect(find.byKey(const ValueKey('work-folder-_none')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-folder-_none')), findsNothing);
+      expect(find.byKey(const ValueKey('work-sidebar-projects-header')), findsOneWidget);
+      expect(find.byKey(const ValueKey('work-sidebar-conversations-header')), findsOneWidget);
       expect(find.byIcon(Icons.folder_rounded), findsOneWidget);
       expect(find.byIcon(Icons.folder_open_rounded), findsNothing);
       expect(find.text('alpha Task 1'), findsNothing);

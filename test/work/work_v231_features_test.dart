@@ -1052,13 +1052,12 @@ void main() {
         await _frames(tester, 12);
         expect(find.byKey(const ValueKey('chat-drawer-new-chat')), findsOneWidget);
 
-        // Toggle 工作, expand No Project folder if collapsed, and tap Existing Work Task -> switches mode to work.
+        // Toggle 工作; scratch task renders directly under Conversations without work-folder-_none.
         await tester.tap(find.byKey(const ValueKey('sidebar-mode-work')));
         await _frames(tester, 10);
-        if (find.text('Existing Work Task').evaluate().isEmpty) {
-          await tester.tap(find.byKey(const ValueKey('work-folder-_none')));
-          await _frames(tester, 10);
-        }
+        expect(find.byKey(const ValueKey('work-folder-_none')), findsNothing);
+        expect(find.byKey(const ValueKey('work-sidebar-conversations-header')), findsOneWidget);
+        expect(find.text('Existing Work Task'), findsOneWidget);
         await tester.tap(find.text('Existing Work Task'));
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 120)));
         await _frames(tester, 16);

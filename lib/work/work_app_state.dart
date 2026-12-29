@@ -83,8 +83,10 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, Future<void>> _syncingSessionsByNode = {};
   final Map<String, Future<void>> _connectingByNode = {};
   final Set<String> _nodesWithAccessSecret = <String>{};
+  final Map<String, Map<String, bool>> _workspacePinOverrides = {};
+  final Map<String, bool> _sessionPinOverrides = {};
 
-  String _clientAppVersion = '2.5.0';
+  String _clientAppVersion = '2.6.0';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -684,6 +686,7 @@ class WorkAppState extends ChangeNotifier {
     _lastUpgradeOutcomeByNode.remove(nodeId);
     _conflictsByNode.remove(nodeId);
     _syncStatusByNode.remove(nodeId);
+    _sessionPinOverrides.removeWhere((id, _) => removedSessionIds.contains(id));
 
     if (_activeNodeId == nodeId) {
       _activeNodeId = _nodes.isEmpty ? null : _nodes.first.id;
@@ -915,10 +918,303 @@ class WorkAppState extends ChangeNotifier {
     try {
       final list = await transport.listWorkspaces();
       if (_disposed || _activeNodeId != nodeId) return _activeWorkspaces;
-      _activeWorkspaces = list;
+      _activeWorkspaces = list.map((ws) => _mergeWorkspacePinState(nodeId, ws)).toList();
       notifyListeners();
     } catch (_) {}
     return _activeWorkspaces;
+  }
+
+  /// Returns whether [workspaceKey] is pinned on [nodeId], honoring in-flight
+  /// overrides, server-provided [WorkWorkspaceInfo.pinned], and local fallback pins.
+  bool isWorkspacePinned(String nodeId, String workspaceKey, {WorkWorkspaceInfo? workspace}) {
+    final resolvedWs = workspace ?? (nodeId == _activeNodeId ? _findActiveWorkspaceByKey(workspaceKey) : null);
+    final candidates = _workspacePinCandidates(workspaceKey, resolvedWs);
+    final overrides = _workspacePinOverrides[nodeId];
+    if (overrides != null) {
+      for (final c in candidates) {
+        final override = overrides[c];
+        if (override != null) return override;
+      }
+    }
+    if (resolvedWs != null && resolvedWs.pinned) return true;
+    return _isInPinnedWorkspaceList(store.value.work.pinnedWorkspacesFor(nodeId), candidates);
+  }
+
+  /// Toggles the pinned status of [workspaceKey] locally immediately and syncs
+  /// registered workspaces to the connected node.
+  Future<void> togglePinWorkspace(String workspaceKey, {String? nodeId}) async {
+    final targetNodeId = nodeId ?? _activeNodeId;
+    if (targetNodeId == null) return;
+    final trimmed = workspaceKey.trim();
+    if (trimmed.isEmpty) return;
+
+    final ws = targetNodeId == _activeNodeId ? _findActiveWorkspaceByKey(trimmed) : null;
+    final candidates = _workspacePinCandidates(trimmed, ws);
+    final canonicalKey = _canonicalWorkspacePinKey(trimmed, ws);
+    if (canonicalKey.isEmpty) return;
+
+    final nextPinned = !isWorkspacePinned(targetNodeId, trimmed, workspace: ws);
+    final nodeOverrides = _workspacePinOverrides.putIfAbsent(targetNodeId, () => <String, bool>{});
+    for (final c in candidates) {
+      nodeOverrides[c] = nextPinned;
+    }
+
+    store.update((s) {
+      final currentMap = Map<String, List<String>>.from(s.work.pinnedWorkspacesByNode);
+      final currentList = [...(currentMap[targetNodeId] ?? const <String>[])];
+      final candidateSet = candidates.toSet();
+      currentList.removeWhere((item) => candidateSet.contains(_normalizeWorkspacePath(item)));
+      if (nextPinned) {
+        currentList.add(canonicalKey);
+      }
+      if (currentList.isEmpty) {
+        currentMap.remove(targetNodeId);
+      } else {
+        currentMap[targetNodeId] = currentList;
+      }
+      return s.copyWith(work: s.work.copyWith(pinnedWorkspacesByNode: currentMap));
+    });
+
+    if (targetNodeId == _activeNodeId && ws != null) {
+      final nextWorkspaces = [..._activeWorkspaces];
+      final idx = nextWorkspaces.indexWhere((w) => w.id == ws.id);
+      if (idx >= 0) {
+        nextWorkspaces[idx] = ws.copyWith(pinned: nextPinned);
+        _activeWorkspaces = nextWorkspaces;
+      }
+    }
+    if (!_disposed) notifyListeners();
+
+    if (ws != null) {
+      final transport = _transports[targetNodeId];
+      if (transport != null && transport.isConnected) {
+        try {
+          final updated = await transport.updateWorkspace(ws.id, pinned: nextPinned);
+          if (_disposed) return;
+          if (updated.pinned == nextPinned) {
+            final activeOverrides = _workspacePinOverrides[targetNodeId];
+            if (activeOverrides != null) {
+              for (final c in candidates) {
+                activeOverrides.remove(c);
+              }
+              if (activeOverrides.isEmpty) _workspacePinOverrides.remove(targetNodeId);
+            }
+          }
+          if (targetNodeId == _activeNodeId) {
+            final merged = _mergeWorkspacePinState(targetNodeId, updated);
+            final nextWorkspaces = [..._activeWorkspaces];
+            final idx = nextWorkspaces.indexWhere((w) => w.id == ws.id || w.id == updated.id);
+            if (idx >= 0) {
+              nextWorkspaces[idx] = merged;
+              _activeWorkspaces = nextWorkspaces;
+              notifyListeners();
+            }
+          }
+        } catch (_) {}
+      }
+    }
+  }
+
+  /// Switches the active empty session to [targetWorkspaceId] in place when
+  /// possible, or creates a new session in [targetWorkspaceId] otherwise.
+  Future<WorkSessionController> switchActiveSessionWorkspace(String targetWorkspaceId, {String? nodeId}) async {
+    final targetNodeId = nodeId ?? _activeNodeId;
+    if (targetNodeId == null) {
+      throw StateError('No remote Work node configured');
+    }
+    final trimmedTarget = targetWorkspaceId.trim();
+    final normalizedTarget = trimmedTarget.isEmpty ? '_none' : trimmedTarget;
+    final isNoProjectTarget = normalizedTarget == '_none';
+    final targetWs = (targetNodeId == _activeNodeId && !isNoProjectTarget)
+        ? _findActiveWorkspaceByKey(normalizedTarget)
+        : null;
+
+    final session = activeSession;
+    final controller = activeSessionController;
+    final isEmptySession =
+        session != null &&
+        session.nodeId == targetNodeId &&
+        (controller == null || (controller.entries.isEmpty && !controller.isRunning && controller.lastSeq == 0)) &&
+        session.lastAckedSeq == 0 &&
+        !session.state.isActive;
+
+    if (!isEmptySession) {
+      return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
+    }
+
+    final expectedPath = isNoProjectTarget
+        ? '_none'
+        : (targetWs?.id.isNotEmpty == true ? targetWs!.id : normalizedTarget);
+    final expectedName = isNoProjectTarget ? '' : (targetWs?.name ?? '');
+    final expectedBranch = isNoProjectTarget ? '' : (targetWs?.gitBranch ?? '');
+
+    final transport = _transports[targetNodeId];
+    if (transport != null && transport.isConnected) {
+      WorkSession? remote;
+      try {
+        remote = await transport.updateRemoteSession(session.id, workspaceId: normalizedTarget);
+      } catch (_) {
+        return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
+      }
+      final matched =
+          remote != null &&
+          (isNoProjectTarget
+              ? remote.isNoProject
+              : (remote.workspacePath == normalizedTarget ||
+                    (remote.workspacePath.trim().isNotEmpty &&
+                        _normalizeWorkspacePath(remote.workspacePath) == _normalizeWorkspacePath(normalizedTarget)) ||
+                    (targetWs != null &&
+                        (remote.workspacePath == targetWs.id ||
+                            (targetWs.path.trim().isNotEmpty &&
+                                remote.workspacePath.trim().isNotEmpty &&
+                                _normalizeWorkspacePath(remote.workspacePath) ==
+                                    _normalizeWorkspacePath(targetWs.path))))));
+      if (!matched) {
+        return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
+      }
+
+      final updated = session.copyWith(
+        workspacePath: isNoProjectTarget
+            ? '_none'
+            : (remote.workspacePath.isNotEmpty ? remote.workspacePath : expectedPath),
+        workspaceName: isNoProjectTarget ? '' : (remote.workspaceName.isNotEmpty ? remote.workspaceName : expectedName),
+        gitBranch: isNoProjectTarget ? '' : (remote.gitBranch.isNotEmpty ? remote.gitBranch : expectedBranch),
+        title: remote.title.isNotEmpty ? remote.title : session.title,
+        approvalPolicy: remote.approvalPolicy,
+        updatedAt: remote.updatedAt,
+      );
+      await db.saveWorkSession(updated);
+      _upsertSessionInMemory(updated);
+      _activeNodeId = targetNodeId;
+      _activeSessionId = updated.id;
+      final ensured = controller ?? await _ensureController(updated);
+      ensured.mergeRemoteMetadata(updated);
+      if (!_disposed) notifyListeners();
+      return ensured;
+    }
+
+    final isDefaultServerTitle = session.title == 'Scratch session' || session.title.startsWith('Work session in ');
+    final offlineTitle = isDefaultServerTitle
+        ? (isNoProjectTarget ? 'Scratch session' : (expectedName.isNotEmpty ? 'Work session in $expectedName' : ''))
+        : session.title;
+    final updated = session.copyWith(
+      workspacePath: expectedPath,
+      workspaceName: expectedName,
+      gitBranch: expectedBranch,
+      title: offlineTitle,
+      updatedAt: DateTime.now(),
+    );
+    await db.saveWorkSession(updated);
+    _upsertSessionInMemory(updated);
+    _activeNodeId = targetNodeId;
+    _activeSessionId = updated.id;
+    final ensured = controller ?? await _ensureController(updated);
+    ensured.mergeRemoteMetadata(updated);
+    if (!_disposed) notifyListeners();
+    return ensured;
+  }
+
+  /// Fetches git branches for [workspaceId] on [nodeId], returning an empty list
+  /// when offline, non-git, or on error.
+  Future<List<WorkGitBranch>> fetchWorkspaceBranches(String workspaceId, {String? nodeId}) async {
+    final targetNodeId = nodeId ?? _activeNodeId;
+    if (_disposed || targetNodeId == null) return const [];
+    final transport = _transports[targetNodeId];
+    if (transport == null || !transport.isConnected) return const [];
+    final trimmed = workspaceId.trim();
+    if (trimmed.isEmpty || trimmed == '_none') return const [];
+    try {
+      return await transport.gitBranches(trimmed);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Checks out (or creates and checks out) [branch] for [workspaceId] on [nodeId],
+  /// updating cached workspace metadata and matching sessions.
+  Future<String> checkoutWorkspaceBranch(
+    String workspaceId, {
+    required String branch,
+    bool create = false,
+    String? nodeId,
+  }) async {
+    final targetNodeId = nodeId ?? _activeNodeId;
+    if (targetNodeId == null) throw StateError('No active Work node selected');
+    final transport = await _requireTransport(targetNodeId);
+    final res = await transport.gitCheckout(workspaceId, branch: branch, create: create);
+    final resolvedBranch = asStr(res['branch'], branch).trim();
+
+    WorkWorkspaceInfo? existingWs;
+    if (targetNodeId == _activeNodeId) {
+      existingWs = _findActiveWorkspaceByKey(workspaceId);
+    }
+    WorkWorkspaceInfo? returnedWs;
+    final rawWs = res['workspace'];
+    if (rawWs is Map) {
+      final parsed = WorkWorkspaceInfo.fromJson(asMap(rawWs));
+      returnedWs = parsed.copyWith(
+        gitBranch: parsed.gitBranch.isNotEmpty ? parsed.gitBranch : resolvedBranch,
+        hasBranches: parsed.hasBranches ?? true,
+      );
+    }
+
+    if (!_disposed && targetNodeId == _activeNodeId) {
+      final nextWorkspaces = [..._activeWorkspaces];
+      final idx = nextWorkspaces.indexWhere(
+        (w) =>
+            w.id == workspaceId ||
+            (existingWs != null && w.id == existingWs.id) ||
+            (returnedWs != null && w.id == returnedWs.id),
+      );
+      if (idx >= 0) {
+        nextWorkspaces[idx] = returnedWs != null
+            ? _mergeWorkspacePinState(targetNodeId, returnedWs)
+            : nextWorkspaces[idx].copyWith(gitBranch: resolvedBranch, hasBranches: true);
+        _activeWorkspaces = nextWorkspaces;
+      } else if (returnedWs != null) {
+        _activeWorkspaces = [...nextWorkspaces, _mergeWorkspacePinState(targetNodeId, returnedWs)];
+      }
+    }
+
+    final wsId = returnedWs?.id ?? existingWs?.id ?? workspaceId;
+    final wsPath = returnedWs?.path ?? existingWs?.path ?? '';
+    final normalizedWsPath = wsPath.trim().isEmpty ? '' : _normalizeWorkspacePath(wsPath);
+    final normalizedInput = _normalizeWorkspacePath(workspaceId);
+
+    final seenIds = <String>{};
+    final candidates = <WorkSession>[];
+    for (final session in _sessions) {
+      if (session.nodeId == targetNodeId && seenIds.add(session.id)) {
+        candidates.add(session);
+      }
+    }
+    final stored = await db.listWorkSessions(nodeId: targetNodeId);
+    for (final session in stored) {
+      if (seenIds.add(session.id)) {
+        candidates.add(session);
+      }
+    }
+    for (final session in candidates) {
+      final normalizedSessionPath = _normalizeWorkspacePath(session.workspacePath);
+      final matches =
+          session.workspacePath == workspaceId ||
+          session.workspacePath == wsId ||
+          (normalizedInput.isNotEmpty && normalizedSessionPath == normalizedInput) ||
+          (normalizedWsPath.isNotEmpty && normalizedSessionPath == normalizedWsPath);
+      if (!matches || session.gitBranch == resolvedBranch) continue;
+      final nextSession = session.copyWith(gitBranch: resolvedBranch);
+      await db.saveWorkSession(nextSession);
+      if (_sessions.any((s) => s.id == nextSession.id)) {
+        _upsertSessionInMemory(nextSession);
+      }
+      _controllers[nextSession.id]?.mergeRemoteMetadata(nextSession);
+    }
+
+    if (!_disposed && targetNodeId == _activeNodeId) {
+      unawaited(refreshActiveWorkspaces());
+    }
+    if (!_disposed) notifyListeners();
+    return resolvedBranch;
   }
 
   /// Fetches discovered and custom skills for the active node.
@@ -1006,6 +1302,7 @@ class WorkAppState extends ChangeNotifier {
     String? defaultModel,
     String? approvalPolicy,
     bool? sandboxNetwork,
+    bool? pinned,
   }) async {
     final nodeId = _activeNodeId;
     if (nodeId == null) throw StateError('No active Work node selected');
@@ -1029,15 +1326,17 @@ class WorkAppState extends ChangeNotifier {
       defaultModel: defaultModel,
       approvalPolicy: approvalPolicy,
       sandboxNetwork: sandboxNetwork,
+      pinned: pinned,
     );
     final normalizedUpdatedPath = _normalizeWorkspacePath(updated.path);
     if (!_disposed && _activeNodeId == nodeId) {
+      final mergedUpdated = _mergeWorkspacePinState(nodeId, updated);
       final nextWorkspaces = [..._activeWorkspaces];
       final idx = nextWorkspaces.indexWhere((w) => w.id == workspaceId || w.id == updated.id);
       if (idx >= 0) {
-        nextWorkspaces[idx] = updated;
+        nextWorkspaces[idx] = mergedUpdated;
       } else {
-        nextWorkspaces.add(updated);
+        nextWorkspaces.add(mergedUpdated);
       }
       _activeWorkspaces = nextWorkspaces;
       final selectedFilter = _selectedWorkspaceFilter;
@@ -1575,13 +1874,26 @@ class WorkAppState extends ChangeNotifier {
     final existing = _findSession(sessionId);
     if (existing == null) return;
     final nextPinned = !existing.pinned;
+    final transport = _transports[existing.nodeId];
+    final hasConnectedTransport = transport != null && transport.isConnected;
+    if (hasConnectedTransport) {
+      _sessionPinOverrides[sessionId] = nextPinned;
+    }
     await db.setWorkSessionPinned(sessionId, nextPinned);
     _upsertSessionInMemory(existing.copyWith(pinned: nextPinned));
     _controllers[sessionId]?.mergeRemoteMetadata(existing.copyWith(pinned: nextPinned));
     if (!_disposed) notifyListeners();
-    final transport = _transports[existing.nodeId];
-    if (transport != null && transport.isConnected) {
-      unawaited(transport.updateRemoteSession(sessionId, pinned: nextPinned).catchError((Object _) => null));
+    if (hasConnectedTransport) {
+      unawaited(
+        transport
+            .updateRemoteSession(sessionId, pinned: nextPinned)
+            .then((updated) {
+              if (updated != null && updated.pinned == nextPinned && _sessionPinOverrides[sessionId] == nextPinned) {
+                _sessionPinOverrides.remove(sessionId);
+              }
+            })
+            .catchError((Object _) {}),
+      );
     }
   }
 
@@ -2259,7 +2571,7 @@ class WorkAppState extends ChangeNotifier {
     final node = _findNode(nodeId);
     if (node != null && !_disposed) {
       if (_activeNodeId == nodeId && caps.workspaces.isNotEmpty) {
-        _activeWorkspaces = caps.workspaces;
+        _activeWorkspaces = caps.workspaces.map((ws) => _mergeWorkspacePinState(nodeId, ws)).toList();
       }
       if (caps.packStatus != null) {
         _packStatusByNode[nodeId] = caps.packStatus!;
@@ -2917,6 +3229,11 @@ class WorkAppState extends ChangeNotifier {
     final mergedReadAtMs = remote.lastReadSeq > localReadSeq
         ? remote.lastReadAtMs
         : (remote.lastReadAtMs > localReadAtMs ? remote.lastReadAtMs : localReadAtMs);
+    final pinOverride = _sessionPinOverrides[remote.id];
+    final resolvedPinned = pinOverride ?? remote.pinned;
+    if (pinOverride != null && remote.pinned == pinOverride) {
+      _sessionPinOverrides.remove(remote.id);
+    }
     return WorkSession(
       id: remote.id,
       nodeId: nodeId,
@@ -2935,7 +3252,7 @@ class WorkAppState extends ChangeNotifier {
       // CRITICAL CURSOR INVARIANT: never advance lastAckedSeq ahead of local SQLite events.
       lastAckedSeq: localMaxSeq,
       unreadApprovals: localMaxSeq > 0 ? (local?.unreadApprovals ?? remote.unreadApprovals) : remote.unreadApprovals,
-      pinned: remote.pinned,
+      pinned: resolvedPinned,
       totalInputTokens: remote.totalInputTokens > 0 ? remote.totalInputTokens : (local?.totalInputTokens ?? 0),
       totalOutputTokens: remote.totalOutputTokens > 0 ? remote.totalOutputTokens : (local?.totalOutputTokens ?? 0),
       estimatedUsd: remote.estimatedUsd > 0 ? remote.estimatedUsd : (local?.estimatedUsd ?? 0),
@@ -3262,6 +3579,7 @@ class WorkAppState extends ChangeNotifier {
   }
 
   Future<void> _removeLocalSession(String sessionId) async {
+    _sessionPinOverrides.remove(sessionId);
     _controllers.remove(sessionId)?.dispose();
     await db.deleteWorkSession(sessionId);
     _sessions = _sessions.where((s) => s.id != sessionId).toList();
@@ -3313,6 +3631,82 @@ class WorkAppState extends ChangeNotifier {
       if (s.id == id) return s;
     }
     return null;
+  }
+
+  List<String> _workspacePinCandidates(String workspaceKey, WorkWorkspaceInfo? workspace) {
+    final out = <String>[];
+    void addCandidate(String raw) {
+      final norm = _normalizeWorkspacePath(raw);
+      if (norm.isNotEmpty && !out.contains(norm)) {
+        out.add(norm);
+      }
+    }
+
+    addCandidate(workspaceKey);
+    if (workspace != null) {
+      addCandidate(workspace.id);
+      addCandidate(workspace.path);
+    }
+    return out;
+  }
+
+  String _canonicalWorkspacePinKey(String workspaceKey, WorkWorkspaceInfo? workspace) {
+    if (workspace != null) {
+      final id = _normalizeWorkspacePath(workspace.id);
+      if (id.isNotEmpty) return id;
+      final path = _normalizeWorkspacePath(workspace.path);
+      if (path.isNotEmpty) return path;
+    }
+    return _normalizeWorkspacePath(workspaceKey);
+  }
+
+  bool _isInPinnedWorkspaceList(List<String> pinnedList, List<String> candidates) {
+    if (pinnedList.isEmpty || candidates.isEmpty) return false;
+    final normalizedPinned = pinnedList.map(_normalizeWorkspacePath).toSet();
+    for (final c in candidates) {
+      if (normalizedPinned.contains(c)) return true;
+    }
+    return false;
+  }
+
+  WorkWorkspaceInfo? _findActiveWorkspaceByKey(String workspaceKey) {
+    final trimmed = workspaceKey.trim();
+    if (trimmed.isEmpty || trimmed == '_none') return null;
+    final normalized = _normalizeWorkspacePath(trimmed);
+    for (final ws in _activeWorkspaces) {
+      if (ws.id == trimmed || _normalizeWorkspacePath(ws.id) == normalized) {
+        return ws;
+      }
+      if (ws.path.trim().isNotEmpty && _normalizeWorkspacePath(ws.path) == normalized) {
+        return ws;
+      }
+    }
+    return null;
+  }
+
+  WorkWorkspaceInfo _mergeWorkspacePinState(String nodeId, WorkWorkspaceInfo remote) {
+    final candidates = _workspacePinCandidates(remote.id, remote);
+    final overrides = _workspacePinOverrides[nodeId];
+    if (overrides != null) {
+      for (final c in candidates) {
+        final override = overrides[c];
+        if (override != null) {
+          if (remote.pinned == override) {
+            for (final k in candidates) {
+              overrides.remove(k);
+            }
+            if (overrides.isEmpty) _workspacePinOverrides.remove(nodeId);
+            return remote;
+          }
+          return remote.copyWith(pinned: override);
+        }
+      }
+    }
+    final pinnedLocal = _isInPinnedWorkspaceList(store.value.work.pinnedWorkspacesFor(nodeId), candidates);
+    if (!remote.pinned && pinnedLocal) {
+      return remote.copyWith(pinned: true);
+    }
+    return remote;
   }
 
   void _upsertNodeInMemory(WorkNode node) {

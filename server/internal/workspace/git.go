@@ -801,17 +801,32 @@ func GitBranches(ctx context.Context, root string) ([]GitBranchInfo, error) {
 	return branches, nil
 }
 
-// GitCheckout switches to an existing branch or creates a new branch when create is true.
+// GitCheckout switches to an existing branch, creates a new branch when create is true,
+// or creates/switches to a local tracking branch when checking out a remote-only ref.
 func GitCheckout(ctx context.Context, root, branch string, create bool) error {
+	branch = strings.TrimSpace(branch)
 	if err := validateBranchName(branch); err != nil {
 		return err
 	}
-	args := []string{"checkout"}
 	if create {
-		args = append(args, "-b")
+		_, err := runGit(ctx, root, nil, nil, "checkout", "-b", branch)
+		return err
 	}
-	args = append(args, branch)
-	_, err := runGit(ctx, root, nil, nil, args...)
+	if _, err := runGit(ctx, root, nil, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		_, err := runGit(ctx, root, nil, nil, "checkout", branch)
+		return err
+	}
+	if _, err := runGit(ctx, root, nil, nil, "show-ref", "--verify", "--quiet", "refs/remotes/"+branch); err == nil {
+		if _, localName, ok := strings.Cut(branch, "/"); ok && localName != "" && localName != "HEAD" && validateBranchName(localName) == nil {
+			if _, lErr := runGit(ctx, root, nil, nil, "show-ref", "--verify", "--quiet", "refs/heads/"+localName); lErr == nil {
+				_, err := runGit(ctx, root, nil, nil, "checkout", localName)
+				return err
+			}
+			_, err := runGit(ctx, root, nil, nil, "checkout", "-b", localName, "--track", branch)
+			return err
+		}
+	}
+	_, err := runGit(ctx, root, nil, nil, "checkout", branch)
 	return err
 }
 

@@ -184,6 +184,8 @@ class _QueueFakeTransport extends Fake implements WorkTransportClient {
     WorkReasoningEffort? reasoningEffort,
     WorkExecutionTier? executionTier,
     bool? pinned,
+    String? workspaceId,
+    String? gitBranch,
   }) async {
     calls.add('updateRemoteSession:${approvalPolicy?.wire}');
     updateSessionPolicies.add(approvalPolicy);

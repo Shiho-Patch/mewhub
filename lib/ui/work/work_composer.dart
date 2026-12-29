@@ -91,6 +91,20 @@ class WorkComposer extends StatefulWidget {
     this.workspaceFiles = const <String>[],
     this.onRequestWorkspaceFiles,
     this.availableSkills = const <WorkSkillInfo>[],
+    this.showWorkspaceBar = false,
+    this.selectedWorkspaceId = '_none',
+    this.selectedWorkspaceLabel = '',
+    this.isNoProject = true,
+    this.availableWorkspaces = const <WorkWorkspaceInfo>[],
+    this.isWorkspacePinned,
+    this.onSelectWorkspace,
+    this.onCreateWorkspace,
+    this.showBranchSelector = false,
+    this.selectedBranch = '',
+    this.availableBranches = const <WorkGitBranch>[],
+    this.branchSwitching = false,
+    this.onSelectBranch,
+    this.onCreateBranch,
   });
 
   final bool isRunning;
@@ -121,6 +135,20 @@ class WorkComposer extends StatefulWidget {
   final List<String> workspaceFiles;
   final VoidCallback? onRequestWorkspaceFiles;
   final List<WorkSkillInfo> availableSkills;
+  final bool showWorkspaceBar;
+  final String selectedWorkspaceId;
+  final String selectedWorkspaceLabel;
+  final bool isNoProject;
+  final List<WorkWorkspaceInfo> availableWorkspaces;
+  final bool Function(WorkWorkspaceInfo ws)? isWorkspacePinned;
+  final Future<void> Function(String workspaceId)? onSelectWorkspace;
+  final VoidCallback? onCreateWorkspace;
+  final bool showBranchSelector;
+  final String selectedBranch;
+  final List<WorkGitBranch> availableBranches;
+  final bool branchSwitching;
+  final Future<void> Function(String branch)? onSelectBranch;
+  final VoidCallback? onCreateBranch;
 
   @override
   State<WorkComposer> createState() => WorkComposerState();
@@ -204,6 +232,10 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     }
     if (widget.cloudQueue.length <= 1 && _queueExpanded) {
       _queueExpanded = false;
+    }
+    if (oldWidget.showWorkspaceBar != widget.showWorkspaceBar ||
+        oldWidget.showBranchSelector != widget.showBranchSelector) {
+      _scheduleMetricsRefresh();
     }
   }
 
@@ -1068,6 +1100,8 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
           )
         : null;
 
+    final Widget? contextBar = widget.showWorkspaceBar ? _buildContextBar(context, scheme) : null;
+
     final Widget dockColumn = Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1081,6 +1115,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
             onFlush: widget.onFlushOutbox,
             onCancel: widget.onCancelOutbox,
           ),
+        ?contextBar,
         composerCard,
       ],
     );
@@ -1169,6 +1204,260 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     } finally {
       if (mounted) setState(() => _busyQueueIds.remove(queueId));
     }
+  }
+
+  ({List<MewDropdownOption<String>> options, String selectedValue}) _buildProjectOptions() {
+    final pinned = <WorkWorkspaceInfo>[];
+    final unpinned = <WorkWorkspaceInfo>[];
+    for (final ws in widget.availableWorkspaces) {
+      final isPinned = widget.isWorkspacePinned?.call(ws) ?? ws.pinned;
+      if (isPinned) {
+        pinned.add(ws);
+      } else {
+        unpinned.add(ws);
+      }
+    }
+    final sorted = <WorkWorkspaceInfo>[...pinned, ...unpinned];
+    final options = <MewDropdownOption<String>>[
+      MewDropdownOption<String>(
+        key: const ValueKey('work-composer-project-opt-_none'),
+        value: '_none',
+        label: t('无项目', 'No Project'),
+        subtitle: t('临时会话，不绑定 Git 仓库', 'Scratch session without Git'),
+        icon: Icons.auto_awesome_outlined,
+      ),
+    ];
+
+    String? matchedValue;
+    final wantedId = widget.selectedWorkspaceId.trim();
+    for (var i = 0; i < sorted.length; i++) {
+      final ws = sorted[i];
+      final wsId = ws.id.trim().isNotEmpty ? ws.id.trim() : ws.path.trim();
+      if (wsId.isEmpty) continue;
+      final isPinned = i < pinned.length;
+      final sub = [
+        ws.path.trim(),
+        if (ws.isGitRepo && ws.gitBranch.trim().isNotEmpty) '⎇ ${ws.gitBranch.trim()}',
+      ].where((s) => s.isNotEmpty).join(' · ');
+      if (!widget.isNoProject && matchedValue == null && (wsId == wantedId || ws.path.trim() == wantedId)) {
+        matchedValue = wsId;
+      }
+      options.add(
+        MewDropdownOption<String>(
+          key: ValueKey('work-composer-project-opt-$wsId'),
+          value: wsId,
+          label: ws.name.trim().isNotEmpty ? ws.name.trim() : wsId,
+          subtitle: sub.isNotEmpty ? sub : null,
+          icon: Icons.folder_outlined,
+          badge: isPinned ? t('置顶', 'Pinned') : null,
+          dividerBefore: i == 0,
+        ),
+      );
+    }
+
+    final String effectiveValue;
+    if (widget.isNoProject) {
+      effectiveValue = '_none';
+    } else if (matchedValue != null) {
+      effectiveValue = matchedValue;
+    } else if (wantedId.isNotEmpty && wantedId != '_none') {
+      effectiveValue = wantedId;
+      final fallbackLabel = widget.selectedWorkspaceLabel.trim().isNotEmpty
+          ? widget.selectedWorkspaceLabel.trim()
+          : (wantedId.split('/').where((s) => s.isNotEmpty).lastOrNull ?? wantedId);
+      options.add(
+        MewDropdownOption<String>(
+          key: ValueKey('work-composer-project-opt-$wantedId'),
+          value: wantedId,
+          label: fallbackLabel,
+          subtitle: wantedId,
+          icon: Icons.folder_outlined,
+          dividerBefore: sorted.isEmpty,
+        ),
+      );
+    } else {
+      effectiveValue = '_none';
+    }
+
+    return (options: options, selectedValue: effectiveValue);
+  }
+
+  List<MewDropdownOption<String>> _buildBranchOptions() {
+    final localBranches = <WorkGitBranch>[];
+    final localNames = <String>{};
+    final localUpstreams = <String>{};
+    for (final b in widget.availableBranches) {
+      final name = b.name.trim();
+      if (name.isEmpty) continue;
+      if (!b.remote && localNames.add(name)) {
+        localBranches.add(b);
+        final upstream = b.upstream.trim();
+        if (upstream.isNotEmpty) localUpstreams.add(upstream);
+      }
+    }
+    final remoteOnly = <WorkGitBranch>[];
+    final seenRemote = <String>{};
+    for (final b in widget.availableBranches) {
+      final name = b.name.trim();
+      if (name.isEmpty || !b.remote) continue;
+      if (localNames.contains(name) || localUpstreams.contains(name)) continue;
+      if (name.startsWith('origin/') && localNames.contains(name.substring(7))) continue;
+      if (!seenRemote.add(name)) continue;
+      remoteOnly.add(b);
+    }
+
+    final hasExplicitCurrent = localBranches.any((b) => b.current);
+    final selectedTrimmed = widget.selectedBranch.trim();
+    final options = <MewDropdownOption<String>>[];
+    for (final b in localBranches) {
+      final name = b.name.trim();
+      final isCurrent = b.current || (!hasExplicitCurrent && name == selectedTrimmed);
+      options.add(
+        MewDropdownOption<String>(
+          key: ValueKey('work-composer-branch-opt-$name'),
+          value: name,
+          label: name,
+          subtitle: b.upstream.trim().isNotEmpty ? b.upstream.trim() : null,
+          icon: Icons.call_split_rounded,
+          badge: isCurrent ? t('当前', 'Current') : null,
+        ),
+      );
+    }
+    for (var i = 0; i < remoteOnly.length; i++) {
+      final b = remoteOnly[i];
+      final name = b.name.trim();
+      options.add(
+        MewDropdownOption<String>(
+          key: ValueKey('work-composer-branch-opt-$name'),
+          value: name,
+          label: name,
+          subtitle: b.upstream.trim().isNotEmpty ? b.upstream.trim() : null,
+          icon: Icons.cloud_outlined,
+          badge: t('远端', 'Remote'),
+          dividerBefore: i == 0 && localBranches.isNotEmpty,
+        ),
+      );
+    }
+    return options;
+  }
+
+  Widget _buildContextBar(BuildContext context, ColorScheme scheme) {
+    final projectData = _buildProjectOptions();
+    final projectLabel = widget.isNoProject
+        ? t('无项目', 'No Project')
+        : (widget.selectedWorkspaceLabel.trim().isNotEmpty
+              ? widget.selectedWorkspaceLabel.trim()
+              : widget.selectedWorkspaceId);
+    final showBranch = !widget.isNoProject && widget.showBranchSelector && widget.selectedBranch.trim().isNotEmpty;
+    final branchOptions = showBranch ? _buildBranchOptions() : const <MewDropdownOption<String>>[];
+
+    return Padding(
+      key: const ValueKey('work-composer-context-bar'),
+      padding: const EdgeInsets.fromLTRB(4, 0, 4, 7),
+      child: Row(
+        children: [
+          Flexible(
+            flex: 3,
+            child: MewDropdownButton<String>(
+              key: const ValueKey('work-composer-project'),
+              value: projectData.selectedValue,
+              options: projectData.options,
+              compact: true,
+              alignRight: false,
+              maxPopoverWidth: 268,
+              leadingIcon: widget.isNoProject ? Icons.auto_awesome_outlined : Icons.folder_outlined,
+              labelOverride: projectLabel,
+              footer: widget.onCreateWorkspace == null
+                  ? null
+                  : _DropdownFooterAction(
+                      key: const ValueKey('work-composer-project-create'),
+                      icon: Icons.add_rounded,
+                      label: t('新建项目', 'New project'),
+                      onTap: widget.onCreateWorkspace!,
+                    ),
+              onChanged: widget.onSelectWorkspace == null
+                  ? null
+                  : (wsId) {
+                      if (wsId != projectData.selectedValue) {
+                        unawaited(widget.onSelectWorkspace!(wsId));
+                      }
+                    },
+            ),
+          ),
+          if (showBranch) ...[
+            const SizedBox(width: 8),
+            Flexible(
+              flex: 2,
+              child: MewDropdownButton<String>(
+                key: const ValueKey('work-composer-branch'),
+                value: widget.selectedBranch,
+                options: branchOptions,
+                compact: true,
+                alignRight: false,
+                maxPopoverWidth: 256,
+                leadingIcon: Icons.call_split_rounded,
+                tint: scheme.secondary,
+                labelOverride: widget.selectedBranch,
+                enabled: !widget.branchSwitching && widget.availableBranches.isNotEmpty,
+                footer: widget.onCreateBranch == null
+                    ? null
+                    : _DropdownFooterAction(
+                        key: const ValueKey('work-composer-branch-create'),
+                        icon: Icons.add_rounded,
+                        label: t('新建分支', 'New branch'),
+                        onTap: widget.onCreateBranch!,
+                      ),
+                onChanged: widget.onSelectBranch == null
+                    ? null
+                    : (branch) {
+                        if (branch != widget.selectedBranch) {
+                          unawaited(widget.onSelectBranch!(branch));
+                        }
+                      },
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _DropdownFooterAction extends StatelessWidget {
+  const _DropdownFooterAction({super.key, required this.icon, required this.label, required this.onTap});
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext footerCtx) {
+    final scheme = Theme.of(footerCtx).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: TextButton.icon(
+        style: TextButton.styleFrom(
+          alignment: Alignment.centerLeft,
+          visualDensity: VisualDensity.compact,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          minimumSize: const Size.fromHeight(36),
+          shape: const RoundedRectangleBorder(borderRadius: MewRadius.rSm),
+          foregroundColor: scheme.primary,
+        ),
+        onPressed: () {
+          Navigator.of(footerCtx).pop();
+          onTap();
+        },
+        icon: Icon(icon, size: 17),
+        label: Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: Theme.of(footerCtx).textTheme.labelMedium
+              ?.copyWith(color: scheme.primary, fontWeight: FontWeight.w700),
+        ),
+      ),
+    );
   }
 }
 

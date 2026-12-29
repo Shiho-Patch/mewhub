@@ -198,6 +198,8 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request, _ *
 		ExecutionTier   *string `json:"execution_tier"`
 		Pinned          *bool   `json:"pinned"`
 		Archived        *bool   `json:"archived"`
+		WorkspaceID     *string `json:"workspace_id"`
+		GitBranch       *string `json:"git_branch"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -211,11 +213,16 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request, _ *
 		ExecutionTier:   req.ExecutionTier,
 		Pinned:          req.Pinned,
 		Archived:        req.Archived,
+		WorkspaceID:     req.WorkspaceID,
+		GitBranch:       req.GitBranch,
 	})
 	if err != nil {
 		status := http.StatusBadRequest
-		if errors.Is(err, protocol.ErrSessionNotFound) {
+		switch {
+		case errors.Is(err, protocol.ErrSessionNotFound):
 			status = http.StatusNotFound
+		case errors.Is(err, ErrSessionNotRebindable):
+			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error())
 		return
@@ -903,9 +910,11 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request, _ 
 
 type workspaceResponse struct {
 	config.WorkspaceConfig
-	IsGitRepo  bool   `json:"is_git_repo"`
-	GitBranch  string `json:"git_branch,omitempty"`
-	DirtyCount int    `json:"dirty_count"`
+	IsGitRepo   bool   `json:"is_git_repo"`
+	GitBranch   string `json:"git_branch,omitempty"`
+	DirtyCount  int    `json:"dirty_count"`
+	BranchCount int    `json:"branch_count"`
+	HasBranches bool   `json:"has_branches"`
 }
 
 func cleanWorkspacePath(p string) (string, error) {
@@ -942,6 +951,15 @@ func enrichWorkspace(ctx context.Context, ws config.WorkspaceConfig) workspaceRe
 			resp.IsGitRepo = st.IsGitRepo
 			resp.GitBranch = st.Branch
 			resp.DirtyCount = len(st.Files)
+			if st.IsGitRepo {
+				if branches, bErr := workspace.GitBranches(ctx, ws.Path); bErr == nil && len(branches) > 0 {
+					resp.BranchCount = len(branches)
+					resp.HasBranches = true
+				} else {
+					resp.BranchCount = 0
+					resp.HasBranches = false
+				}
+			}
 		}
 	}
 	return resp
@@ -1182,6 +1200,7 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 		DefaultModel    string `json:"default_model"`
 		ApprovalPolicy  string `json:"approval_policy"`
 		SandboxNetwork  bool   `json:"sandbox_network"`
+		Pinned          bool   `json:"pinned"`
 		AdoptKey        string `json:"adopt_key"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
@@ -1315,6 +1334,7 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 		DefaultModel:   strings.TrimSpace(req.DefaultModel),
 		ApprovalPolicy: strings.TrimSpace(req.ApprovalPolicy),
 		SandboxNetwork: req.SandboxNetwork,
+		Pinned:         req.Pinned,
 	}
 	if ws.ID == "" {
 		ws.ID = "ws_" + uuid.NewString()[:8]
@@ -1374,6 +1394,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request, _
 		DefaultModel    *string `json:"default_model"`
 		ApprovalPolicy  *string `json:"approval_policy"`
 		SandboxNetwork  *bool   `json:"sandbox_network"`
+		Pinned          *bool   `json:"pinned"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
@@ -1560,6 +1581,9 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request, _
 	}
 	if req.SandboxNetwork != nil {
 		updated.SandboxNetwork = *req.SandboxNetwork
+	}
+	if req.Pinned != nil {
+		updated.Pinned = *req.Pinned
 	}
 	s.cfg.Workspaces[idx] = updated
 	if s.cfgPath != "" {

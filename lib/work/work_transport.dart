@@ -703,6 +703,7 @@ class WorkTransportClient {
     String? defaultModel,
     String? approvalPolicy,
     bool? sandboxNetwork,
+    bool? pinned,
   }) async {
     final wid = Uri.encodeComponent(workspaceId);
     final data = await _requestJson(
@@ -717,6 +718,7 @@ class WorkTransportClient {
         if (defaultModel != null && defaultModel.trim().isNotEmpty) 'default_model': defaultModel.trim(),
         if (approvalPolicy != null && approvalPolicy.trim().isNotEmpty) 'approval_policy': approvalPolicy.trim(),
         'sandbox_network': ?sandboxNetwork,
+        'pinned': ?pinned,
       },
     );
     final map = asMap(data);
@@ -1684,6 +1686,8 @@ class WorkTransportClient {
     WorkReasoningEffort? reasoningEffort,
     WorkExecutionTier? executionTier,
     bool? pinned,
+    String? workspaceId,
+    String? gitBranch,
   }) async {
     final sid = Uri.encodeComponent(sessionId);
     final body = <String, dynamic>{
@@ -1693,6 +1697,8 @@ class WorkTransportClient {
       if (reasoningEffort != null) 'reasoning_effort': reasoningEffort.wire,
       if (executionTier != null) 'execution_tier': executionTier.wire,
       'pinned': ?pinned,
+      if (workspaceId != null && workspaceId.trim().isNotEmpty) 'workspace_id': workspaceId.trim(),
+      if (gitBranch != null) 'git_branch': gitBranch.trim(),
     };
     if (body.isEmpty) return null;
     try {

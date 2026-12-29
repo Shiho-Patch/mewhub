@@ -2041,178 +2041,884 @@ int _activityTotalDurationMs(List<WorkTimelineEntry> entries) {
   return total;
 }
 
-/// Compact warm code diff summary card displaying `+N -M` badges, blast radius,
-/// per-file download affordances, and tapping through to Diff Reviewer.
-class WorkDiffSummaryCard extends StatelessWidget {
+/// Refined editorial code diff summary card with a sleek collapsed bar while
+/// edits are in progress, a tinted completion header with a 5-segment ratio bar,
+/// a compact statistics ribbon, smart-truncated file rows (capped at 5 until
+/// expanded), optional per-file downloads, and optional checkpoint rollback.
+class WorkDiffSummaryCard extends StatefulWidget {
   const WorkDiffSummaryCard({
     super.key,
     required this.entry,
     required this.onReviewDiff,
     this.onRollbackCheckpoint,
     this.onDownloadFile,
+    this.isRunning = false,
+    this.editCount = 1,
+    this.changeCount,
   });
 
   final DiffSummaryEntry entry;
   final void Function(List<WorkDiffFile> files, String? initialPath) onReviewDiff;
   final ValueChanged<String>? onRollbackCheckpoint;
   final Future<void> Function(String path)? onDownloadFile;
+  final bool isRunning;
+  final int editCount;
+  final int? changeCount;
+
+  @override
+  State<WorkDiffSummaryCard> createState() => _WorkDiffSummaryCardState();
+}
+
+class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
+  bool _expandedDuringRun = false;
+  bool _showAllFiles = false;
+
+  @override
+  void didUpdateWidget(WorkDiffSummaryCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isRunning && !widget.isRunning) {
+      _expandedDuringRun = false;
+    }
+    if (oldWidget.entry.id != widget.entry.id) {
+      _expandedDuringRun = false;
+      _showAllFiles = false;
+    }
+  }
+
+  int get _effectiveChangeCount {
+    if (widget.changeCount != null) return widget.changeCount!;
+    var total = 0;
+    for (final f in widget.entry.files) {
+      if (f.hunks.isNotEmpty) {
+        total += f.hunks.length;
+      } else if (f.additions + f.deletions > 0) {
+        total += 1;
+      }
+    }
+    return total;
+  }
+
+  int get _maxFileChurn {
+    var maxChurn = 0;
+    for (final f in widget.entry.files) {
+      final churn = f.additions + f.deletions;
+      if (churn > maxChurn) maxChurn = churn;
+    }
+    return maxChurn;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final child = widget.isRunning ? _buildRunningBar(context) : _buildCompletedCard(context);
+    if (MewMotion.reduceMotion(context)) return child;
+    return AnimatedSwitcher(
+      duration: MewMotion.standard,
+      switchInCurve: MewMotion.decelerate,
+      switchOutCurve: MewMotion.exit,
+      layoutBuilder: (currentChild, previousChildren) =>
+          Stack(alignment: Alignment.topCenter, children: [...previousChildren, ?currentChild]),
+      transitionBuilder: (child, animation) => FadeTransition(
+        opacity: animation,
+        child: SizeTransition(sizeFactor: animation, alignment: Alignment.topCenter, child: child),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _buildRunningBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final entry = widget.entry;
+    final bg = scheme.primary.withValues(alpha: dark ? 0.11 : 0.06);
+    final bodyBg = mew.cardSurface.withValues(alpha: dark ? 0.84 : 0.94);
+    final border = scheme.primary.withValues(alpha: dark ? 0.34 : 0.24);
+    final maxChurn = _maxFileChurn;
+
+    return Padding(
+      key: ValueKey('work-diff-running-${entry.id}'),
+      padding: const EdgeInsets.only(bottom: 7),
+      child: Container(
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: border, width: 0.75),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              InkWell(
+                onTap: () => setState(() => _expandedDuringRun = !_expandedDuringRun),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(11, 8, 9, 8),
+                  child: Row(
+                    children: [
+                      RepaintBoundary(
+                        child: SizedBox(
+                          width: 13,
+                          height: 13,
+                          child: CircularProgressIndicator(strokeWidth: 1.8, color: scheme.primary),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _MiniStatusChip(label: t('修改中', 'Editing'), color: scheme.primary),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                t('代码变更 · ${entry.files.length} 个文件', 'Code changes · ${entry.files.length} files'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  fontSize: 12.2,
+                                  fontWeight: FontWeight.w600,
+                                  color: scheme.onSurface,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              '+${entry.totalAdditions}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w700,
+                                color: entry.totalAdditions > 0
+                                    ? mew.success
+                                    : scheme.onSurfaceVariant.withValues(alpha: 0.55),
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Text(
+                              '-${entry.totalDeletions}',
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                fontSize: 11.2,
+                                fontWeight: FontWeight.w700,
+                                color: entry.totalDeletions > 0
+                                    ? scheme.error
+                                    : scheme.onSurfaceVariant.withValues(alpha: 0.55),
+                                fontFeatures: const [FontFeature.tabularFigures()],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      AnimatedRotation(
+                        turns: _expandedDuringRun ? 0.5 : 0,
+                        duration: MewMotion.duration(context, MewMotion.fast),
+                        curve: MewMotion.decelerate,
+                        child: Icon(Icons.expand_more_rounded, size: 17, color: scheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              _maybeAnimatedSize(
+                context,
+                _expandedDuringRun
+                    ? Container(
+                        decoration: BoxDecoration(
+                          color: bodyBg,
+                          border: Border(top: BorderSide(color: border.withValues(alpha: 0.65), width: 0.65)),
+                        ),
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: entry.files.isEmpty
+                              ? Padding(
+                                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                                  child: Text(
+                                    t('正在写入变更…', 'Applying edits…'),
+                                    style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                                  ),
+                                )
+                              : Column(
+                                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                                  children: [
+                                    for (var i = 0; i < entry.files.length; i++) ...[
+                                      _DiffFileRow(
+                                        file: entry.files[i],
+                                        maxFileChurn: maxChurn,
+                                        onTap: () => widget.onReviewDiff(entry.files, entry.files[i].path),
+                                        onDownload:
+                                            widget.onDownloadFile != null &&
+                                                entry.files[i].status.trim().toUpperCase() != 'D'
+                                            ? () => widget.onDownloadFile!(entry.files[i].path)
+                                            : null,
+                                      ),
+                                      if (i < entry.files.length - 1)
+                                        Divider(
+                                          height: 1,
+                                          thickness: 0.6,
+                                          indent: 43,
+                                          endIndent: 12,
+                                          color: mew.subtleBorder.withValues(alpha: dark ? 0.65 : 0.85),
+                                        ),
+                                    ],
+                                  ],
+                                ),
+                        ),
+                      )
+                    : const SizedBox(width: double.infinity),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCompletedCard(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final entry = widget.entry;
+    final files = entry.files;
+    final effectiveChanges = _effectiveChangeCount;
+    final maxChurn = _maxFileChurn;
+    final hasOverflow = files.length > 5;
+    final visibleFiles = _showAllFiles || !hasOverflow ? files : files.take(5).toList();
+    final hasCheckpoint =
+        entry.checkpointId != null && entry.checkpointId!.isNotEmpty && widget.onRollbackCheckpoint != null;
+
+    var addedCount = 0;
+    var modifiedCount = 0;
+    var deletedCount = 0;
+    var renamedCount = 0;
+    for (final f in files) {
+      switch (f.status.trim().toUpperCase()) {
+        case 'A':
+          addedCount++;
+        case 'D':
+          deletedCount++;
+        case 'R':
+          renamedCount++;
+        default:
+          modifiedCount++;
+      }
+    }
+
+    final headerStart = Color.alphaBlend(mew.success.withValues(alpha: dark ? 0.11 : 0.068), mew.cardSurface);
+    final headerEnd = Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.08 : 0.048), mew.cardSurface);
+    final hasBlastRadius = entry.blastRadius != null && _hasVisibleBlastRadius(entry.blastRadius!);
+
+    return Padding(
+      key: ValueKey('work-diff-summary-${entry.id}'),
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Container(
+        decoration: BoxDecoration(
+          color: mew.cardSurface,
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: mew.cardBorder.withValues(alpha: dark ? 0.90 : 0.96), width: 0.85),
+          boxShadow: MewShadows.soft(context),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Material(
+          type: MaterialType.transparency,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Header strip
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.centerLeft,
+                    end: Alignment.centerRight,
+                    colors: [headerStart, headerEnd],
+                  ),
+                  border: Border(
+                    bottom: BorderSide(color: mew.subtleBorder.withValues(alpha: dark ? 0.85 : 1.0), width: 0.7),
+                  ),
+                ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    onTap: () => widget.onReviewDiff(files, files.isEmpty ? null : files.first.path),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(13, 12, 13, 11),
+                      child: Row(
+                        children: [
+                          Container(
+                            width: 34,
+                            height: 34,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: mew.success.withValues(alpha: dark ? 0.18 : 0.12),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(color: mew.success.withValues(alpha: dark ? 0.30 : 0.20), width: 0.75),
+                            ),
+                            child: Icon(Icons.difference_outlined, size: 18, color: mew.success),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Wrap(
+                              spacing: 6,
+                              runSpacing: 3,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                Text(
+                                  t('代码变更', 'Code changes'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleSmall?.copyWith(
+                                    fontSize: 13.8,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.1,
+                                    color: scheme.onSurface,
+                                  ),
+                                ),
+                                _MiniStatusChip(label: t('已完成', 'Done'), color: mew.success),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                            decoration: BoxDecoration(
+                              color: dark
+                                  ? Colors.black.withValues(alpha: 0.22)
+                                  : mew.cardSurface.withValues(alpha: 0.88),
+                              borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: mew.cardBorder.withValues(alpha: dark ? 0.74 : 0.82),
+                                width: 0.7,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '+${entry.totalAdditions}',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w800,
+                                    color: entry.totalAdditions > 0
+                                        ? mew.success
+                                        : scheme.onSurfaceVariant.withValues(alpha: 0.50),
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                                Text(
+                                  '-${entry.totalDeletions}',
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    fontSize: 11.2,
+                                    fontWeight: FontWeight.w800,
+                                    color: entry.totalDeletions > 0
+                                        ? scheme.error
+                                        : scheme.onSurfaceVariant.withValues(alpha: 0.50),
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                                const SizedBox(width: 7),
+                                _DiffProportionBar(
+                                  additions: entry.totalAdditions,
+                                  deletions: entry.totalDeletions,
+                                  segments: 5,
+                                  pureRatio: true,
+                                  segmentWidth: 4.5,
+                                  segmentHeight: 6.5,
+                                  gap: 1.8,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+              // Statistics ribbon
+              Padding(
+                padding: EdgeInsets.fromLTRB(13, 10, 13, files.isEmpty && !hasCheckpoint ? 12 : 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        _DiffStatChip(
+                          icon: Icons.insert_drive_file_outlined,
+                          label: t('${files.length} 个文件', '${files.length} files'),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        _DiffStatChip(
+                          icon: Icons.segment_rounded,
+                          label: t('$effectiveChanges 处修改', '$effectiveChanges changes'),
+                          color: scheme.onSurfaceVariant,
+                        ),
+                        if (widget.editCount > 0)
+                          _DiffStatChip(
+                            icon: Icons.edit_outlined,
+                            label: t('${widget.editCount} 次变更', '${widget.editCount} edits'),
+                            color: scheme.primary,
+                            tinted: true,
+                          ),
+                        if (addedCount > 0)
+                          _DiffStatChip(
+                            dotColor: mew.success,
+                            label: t('新增 $addedCount', 'Added $addedCount'),
+                            color: mew.success,
+                            tinted: true,
+                          ),
+                        if (modifiedCount > 0)
+                          _DiffStatChip(
+                            dotColor: mew.warning,
+                            label: t('修改 $modifiedCount', 'Modified $modifiedCount'),
+                            color: mew.warning,
+                            tinted: true,
+                          ),
+                        if (deletedCount > 0)
+                          _DiffStatChip(
+                            dotColor: scheme.error,
+                            label: t('删除 $deletedCount', 'Deleted $deletedCount'),
+                            color: scheme.error,
+                            tinted: true,
+                          ),
+                        if (renamedCount > 0)
+                          _DiffStatChip(
+                            dotColor: scheme.tertiary,
+                            label: t('重命名 $renamedCount', 'Renamed $renamedCount'),
+                            color: scheme.tertiary,
+                            tinted: true,
+                          ),
+                      ],
+                    ),
+                    if (hasBlastRadius) ...[
+                      const SizedBox(height: 7),
+                      BlastRadiusPills(blastRadius: entry.blastRadius!),
+                    ],
+                  ],
+                ),
+              ),
+              // File rows
+              if (files.isNotEmpty) ...[
+                Divider(height: 1, thickness: 0.7, color: mew.subtleBorder.withValues(alpha: dark ? 0.90 : 1.0)),
+                _maybeAnimatedSize(
+                  context,
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (var i = 0; i < visibleFiles.length; i++) ...[
+                        _DiffFileRow(
+                          file: visibleFiles[i],
+                          maxFileChurn: maxChurn,
+                          onTap: () => widget.onReviewDiff(files, visibleFiles[i].path),
+                          onDownload:
+                              widget.onDownloadFile != null && visibleFiles[i].status.trim().toUpperCase() != 'D'
+                              ? () => widget.onDownloadFile!(visibleFiles[i].path)
+                              : null,
+                        ),
+                        if (i < visibleFiles.length - 1)
+                          Divider(
+                            height: 1,
+                            thickness: 0.6,
+                            indent: 43,
+                            endIndent: 12,
+                            color: mew.subtleBorder.withValues(alpha: dark ? 0.65 : 0.85),
+                          ),
+                      ],
+                    ],
+                  ),
+                ),
+                if (hasOverflow)
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: mew.codeSurface.withValues(alpha: dark ? 0.45 : 0.56),
+                      border: Border(
+                        top: BorderSide(color: mew.subtleBorder.withValues(alpha: dark ? 0.90 : 1.0), width: 0.7),
+                      ),
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: InkWell(
+                        key: ValueKey('work-diff-show-all-${entry.id}'),
+                        onTap: () => setState(() => _showAllFiles = !_showAllFiles),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9.5),
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Text(
+                                _showAllFiles
+                                    ? t('收起部分文件', 'Show fewer')
+                                    : t('查看全部 (${files.length} 个文件)', 'View all (${files.length} files)'),
+                                style: theme.textTheme.labelMedium?.copyWith(
+                                  color: scheme.primary,
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12.0,
+                                  fontFeatures: const [FontFeature.tabularFigures()],
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Icon(
+                                _showAllFiles ? Icons.expand_less_rounded : Icons.expand_more_rounded,
+                                size: 17,
+                                color: scheme.primary,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+              // Optional checkpoint rollback footer
+              if (hasCheckpoint) ...[
+                Divider(height: 1, thickness: 0.7, color: mew.subtleBorder.withValues(alpha: dark ? 0.88 : 0.96)),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 4, 8, 4),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.bookmark_outline_rounded,
+                        size: 13.5,
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.65),
+                      ),
+                      const SizedBox(width: 4),
+                      Flexible(
+                        child: Text(
+                          entry.checkpointId!.length > 8 ? entry.checkpointId!.substring(0, 8) : entry.checkpointId!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            fontFamily: 'monospace',
+                            fontFamilyFallback: const ['Menlo', 'Courier'],
+                            fontSize: 10.4,
+                            color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
+                          ),
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          foregroundColor: scheme.onSurfaceVariant,
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                          textStyle: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w600, fontSize: 11.4),
+                        ),
+                        onPressed: () => widget.onRollbackCheckpoint!(entry.checkpointId!),
+                        icon: const Icon(Icons.history_rounded, size: 15),
+                        label: Text(t('回滚到此检查点', 'Rollback checkpoint')),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DiffFileRow extends StatelessWidget {
+  const _DiffFileRow({required this.file, required this.maxFileChurn, required this.onTap, this.onDownload});
+
+  final WorkDiffFile file;
+  final int maxFileChurn;
+  final VoidCallback onTap;
+  final Future<void> Function()? onDownload;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final (dirPrefix, baseName) = _splitDiffPath(file.path);
+    final isDeleted = file.status.trim().toUpperCase() == 'D';
+    final isBinaryNoDelta = file.binary && file.additions == 0 && file.deletions == 0;
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 10),
-      child: Material(
-        key: ValueKey('work-diff-summary-${entry.id}'),
-        color: mew.cardSurface,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(color: mew.cardBorder.withValues(alpha: 0.9), width: 0.8),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => onReviewDiff(entry.files, entry.files.isEmpty ? null : entry.files.first.path),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    IconBadge(Icons.difference_outlined, size: 32, iconSize: 17, color: scheme.primary),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            t('代码变更 · ${entry.files.length} 个文件', 'Code changes · ${entry.files.length} files'),
-                            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                          const SizedBox(height: 2),
-                          Row(
-                            children: [
-                              Text(
-                                '+${entry.totalAdditions}',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: mew.success,
-                                  fontWeight: FontWeight.w800,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                '-${entry.totalDeletions}',
-                                style: theme.textTheme.labelSmall?.copyWith(
-                                  color: scheme.error,
-                                  fontWeight: FontWeight.w800,
-                                  fontFeatures: const [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(12, 8.5, onDownload != null ? 6 : 12, 8.5),
+        child: Row(
+          children: [
+            _StatusBadge(status: file.status, size: 22),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    baseName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontFamily: 'monospace',
+                      fontFamilyFallback: const ['Menlo', 'Courier'],
+                      fontSize: 12.0,
+                      fontWeight: FontWeight.w700,
+                      height: 1.25,
+                      color: isDeleted ? scheme.onSurface.withValues(alpha: 0.72) : scheme.onSurface,
                     ),
-                    FilledButton.tonal(
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        shape: const StadiumBorder(),
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                  ),
+                  if (dirPrefix.isNotEmpty) ...[
+                    const SizedBox(height: 1),
+                    Text(
+                      _compactDirPrefix(dirPrefix),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontFamilyFallback: const ['Menlo', 'Courier'],
+                        fontSize: 10.3,
+                        height: 1.2,
+                        color: scheme.onSurfaceVariant.withValues(alpha: 0.80),
                       ),
-                      onPressed: () => onReviewDiff(entry.files, entry.files.isEmpty ? null : entry.files.first.path),
-                      child: Text(t('审阅 Diff', 'Review')),
                     ),
                   ],
-                ),
-                if (entry.blastRadius != null) ...[
-                  const SizedBox(height: 8),
-                  BlastRadiusPills(blastRadius: entry.blastRadius!),
                 ],
-                if (entry.files.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  for (final file in entry.files.take(5))
-                    InkWell(
-                      borderRadius: MewRadius.rXs,
-                      onTap: () => onReviewDiff(entry.files, file.path),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
-                        child: Row(
-                          children: [
-                            _StatusBadge(status: file.status),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                file.path,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  fontFamily: 'monospace',
-                                  fontFamilyFallback: const ['Menlo', 'Courier'],
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              '+${file.additions}',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: mew.success,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: const [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              '-${file.deletions}',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                color: scheme.error,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: const [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                            if (onDownloadFile != null && file.status.toUpperCase() != 'D') ...[
-                              const SizedBox(width: 4),
-                              _AsyncDownloadIconButton(
-                                tooltip: t('下载 ${file.path}', 'Download ${file.path}'),
-                                onDownload: () => onDownloadFile!(file.path),
-                              ),
-                            ],
-                          ],
-                        ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isBinaryNoDelta)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: scheme.onSurfaceVariant.withValues(alpha: 0.10),
+                      borderRadius: BorderRadius.circular(5),
+                    ),
+                    child: Text(
+                      'BIN',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        fontSize: 9.8,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.3,
+                        color: scheme.onSurfaceVariant,
                       ),
                     ),
-                  if (entry.files.length > 5)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 2, left: 4),
-                      child: Text(
-                        t('还有 ${entry.files.length - 5} 个文件…', '+${entry.files.length - 5} more files…'),
-                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
-                      ),
+                  )
+                else ...[
+                  _DiffProportionBar(
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    segments: 4,
+                    maxTotal: maxFileChurn,
+                    segmentWidth: 4.0,
+                    segmentHeight: 6.0,
+                    gap: 1.5,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    '+${file.additions}',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10.9,
+                      fontWeight: FontWeight.w700,
+                      color: file.additions > 0 ? mew.success : scheme.onSurfaceVariant.withValues(alpha: 0.42),
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    '-${file.deletions}',
+                    style: theme.textTheme.labelSmall?.copyWith(
+                      fontSize: 10.9,
+                      fontWeight: FontWeight.w700,
+                      color: file.deletions > 0 ? scheme.error : scheme.onSurfaceVariant.withValues(alpha: 0.42),
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
                 ],
-                if (entry.checkpointId != null && entry.checkpointId!.isNotEmpty && onRollbackCheckpoint != null) ...[
-                  const SizedBox(height: 8),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton.icon(
-                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                      onPressed: () => onRollbackCheckpoint!(entry.checkpointId!),
-                      icon: const Icon(Icons.history_rounded, size: 16),
-                      label: Text(t('回滚到此检查点', 'Rollback checkpoint')),
-                    ),
+                if (onDownload != null) ...[
+                  const SizedBox(width: 2),
+                  _AsyncDownloadIconButton(
+                    tooltip: t('下载 ${file.path}', 'Download ${file.path}'),
+                    onDownload: onDownload!,
                   ),
                 ],
               ],
             ),
-          ),
+          ],
         ),
       ),
     );
   }
+}
+
+class _DiffProportionBar extends StatelessWidget {
+  const _DiffProportionBar({
+    required this.additions,
+    required this.deletions,
+    required this.segments,
+    this.pureRatio = false,
+    this.maxTotal = 0,
+    this.segmentWidth = 4.5,
+    this.segmentHeight = 6.0,
+    this.gap = 1.6,
+  });
+
+  final int additions;
+  final int deletions;
+  final int segments;
+  final bool pureRatio;
+  final int maxTotal;
+  final double segmentWidth;
+  final double segmentHeight;
+  final double gap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final neutralColor = scheme.onSurfaceVariant.withValues(alpha: dark ? 0.24 : 0.16);
+    final total = additions + deletions;
+
+    var addCount = 0;
+    var delCount = 0;
+
+    if (total > 0 && segments > 0) {
+      if (pureRatio) {
+        if (deletions == 0) {
+          addCount = segments;
+        } else if (additions == 0) {
+          delCount = segments;
+        } else if (additions == deletions && segments.isOdd) {
+          addCount = segments ~/ 2;
+          delCount = segments ~/ 2;
+        } else {
+          addCount = ((additions / total) * segments).round().clamp(1, segments - 1);
+          delCount = segments - addCount;
+        }
+      } else {
+        final denom = maxTotal > 0 ? maxTotal : total;
+        var filled = ((total / denom) * segments).ceil().clamp(1, segments);
+        if (additions > 0 && deletions > 0 && filled < 2 && segments >= 2) {
+          filled = 2;
+        }
+        if (deletions == 0) {
+          addCount = filled;
+        } else if (additions == 0) {
+          delCount = filled;
+        } else {
+          addCount = ((additions / total) * filled).round().clamp(1, filled - 1);
+          delCount = filled - addCount;
+        }
+      }
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < segments; i++) ...[
+          Container(
+            width: segmentWidth,
+            height: segmentHeight,
+            decoration: BoxDecoration(
+              color: i < addCount ? mew.success : (i < addCount + delCount ? scheme.error : neutralColor),
+              borderRadius: BorderRadius.circular(1.6),
+            ),
+          ),
+          if (i < segments - 1) SizedBox(width: gap),
+        ],
+      ],
+    );
+  }
+}
+
+class _DiffStatChip extends StatelessWidget {
+  const _DiffStatChip({required this.label, required this.color, this.icon, this.dotColor, this.tinted = false});
+
+  final String label;
+  final Color color;
+  final IconData? icon;
+  final Color? dotColor;
+  final bool tinted;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final bg = tinted
+        ? color.withValues(alpha: dark ? 0.16 : 0.09)
+        : mew.codeSurface.withValues(alpha: dark ? 0.65 : 0.85);
+    final borderColor = tinted
+        ? color.withValues(alpha: dark ? 0.28 : 0.18)
+        : mew.cardBorder.withValues(alpha: dark ? 0.68 : 0.78);
+    final fg = tinted ? color : scheme.onSurface.withValues(alpha: 0.82);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7.5, vertical: 3.5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: borderColor, width: 0.65),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (dotColor != null) ...[
+            Container(
+              width: 5.5,
+              height: 5.5,
+              decoration: BoxDecoration(color: dotColor, shape: BoxShape.circle),
+            ),
+            const SizedBox(width: 4.5),
+          ] else if (icon != null) ...[
+            Icon(icon, size: 12, color: tinted ? color : scheme.onSurfaceVariant),
+            const SizedBox(width: 4),
+          ],
+          Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.labelSmall?.copyWith(
+              fontSize: 10.8,
+              fontWeight: FontWeight.w600,
+              color: fg,
+              height: 1.15,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+(String dir, String base) _splitDiffPath(String rawPath) {
+  final normalized = rawPath.replaceAll('\\', '/').trim();
+  if (normalized.isEmpty) return ('', rawPath);
+  final trimmed = normalized.endsWith('/') && normalized.length > 1
+      ? normalized.substring(0, normalized.length - 1)
+      : normalized;
+  final slash = trimmed.lastIndexOf('/');
+  if (slash < 0) return ('', trimmed);
+  return (trimmed.substring(0, slash + 1), trimmed.substring(slash + 1));
+}
+
+String _compactDirPrefix(String dir) {
+  if (dir.length <= 36) return dir;
+  final parts = dir.split('/').where((p) => p.isNotEmpty).toList();
+  if (parts.length <= 3) return dir;
+  return '${parts.first}/…/${parts[parts.length - 2]}/${parts.last}/';
+}
+
+bool _hasVisibleBlastRadius(WorkBlastRadius br) {
+  final ts = br.testStatus.trim().toLowerCase();
+  return br.touchesSensitivePaths ||
+      br.addsDependencies ||
+      br.publicSymbolsChanged > 0 ||
+      (ts.isNotEmpty && ts != 'unknown');
 }
 
 /// Deliverable artifact card (reports, plans, patches, generated files) with
@@ -2534,15 +3240,18 @@ class WorkSystemNoticeCard extends StatelessWidget {
 }
 
 class _StatusBadge extends StatelessWidget {
-  const _StatusBadge({required this.status});
+  const _StatusBadge({required this.status, this.size = 22});
 
   final String status;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final s = status.toUpperCase();
+    final dark = theme.brightness == Brightness.dark;
+    final s = status.trim().toUpperCase();
     final color = switch (s) {
       'A' => mew.success,
       'D' => scheme.error,
@@ -2550,13 +3259,17 @@ class _StatusBadge extends StatelessWidget {
       _ => mew.warning,
     };
     return Container(
-      width: 20,
-      height: 20,
+      width: size,
+      height: size,
       alignment: Alignment.center,
-      decoration: BoxDecoration(color: color.withValues(alpha: 0.14), borderRadius: BorderRadius.circular(6)),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: dark ? 0.19 : 0.12),
+        borderRadius: BorderRadius.circular(6.5),
+        border: Border.all(color: color.withValues(alpha: dark ? 0.30 : 0.20), width: 0.65),
+      ),
       child: Text(
         s.isEmpty ? 'M' : s.substring(0, 1),
-        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: color),
+        style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, color: color, height: 1.0),
       ),
     );
   }

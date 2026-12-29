@@ -161,7 +161,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.5.0"
+		opts.PackVersion = "2.6.0"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -1335,11 +1335,9 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	if err != nil {
 		return nil, err
 	}
-	_, _ = s.hub.Publish(sess.SessionID, "", "", protocol.EventSessionStateChanged, map[string]any{
-		"state":        sess.State,
-		"workspace_id": sess.WorkspaceID,
-		"engine_id":    sess.EngineID,
-	})
+	// Do not append session.state_changed to the new session's own stream here:
+	// keeping last_seq == 0 lets clients and PATCH /sessions/{sid} treat a fresh
+	// session as empty and rebindable. EventSessionCreated on _node carries initial state.
 	_, _ = s.hub.Publish(protocol.NodeSessionID, "", "", protocol.EventSessionCreated, map[string]any{
 		"session": sess,
 	})
@@ -1354,7 +1352,47 @@ func (s *Server) updateSession(sessionID string, title, modelRef, approvalPolicy
 	})
 }
 
+// ErrSessionNotRebindable is returned when attempting to change workspace_id on a non-empty or non-idle session.
+var ErrSessionNotRebindable = errors.New("workspace can only be changed on an empty idle session")
+
 func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpdate) (*protocol.Session, error) {
+	if opts.WorkspaceID != nil {
+		sess, err := s.store.GetSession(sessionID)
+		if err != nil {
+			return nil, err
+		}
+		if sess.LastSeq != 0 || sess.State != protocol.SessionStateIdle {
+			return nil, ErrSessionNotRebindable
+		}
+		ws, err := s.resolveWorkspace(*opts.WorkspaceID)
+		if err != nil {
+			return nil, err
+		}
+		isScratch := ws.ID == NoProjectWorkspaceID
+		targetID := ws.ID
+		targetName := ws.Name
+		targetPath := ws.Path
+		var branch string
+		if isScratch {
+			targetName = ""
+			targetPath = ""
+		} else if st, stErr := workspace.GitStatus(context.Background(), ws.Path); stErr == nil && st != nil && st.IsGitRepo {
+			if branches, bErr := workspace.GitBranches(context.Background(), ws.Path); bErr == nil && len(branches) > 0 {
+				branch = st.Branch
+			}
+		}
+		opts.WorkspaceID = &targetID
+		opts.WorkspaceName = &targetName
+		opts.WorkspacePath = &targetPath
+		opts.GitBranch = &branch
+		if opts.Title == nil && (sess.Title == "" || sess.Title == "Scratch session" || strings.HasPrefix(sess.Title, "Work session in ")) {
+			nextTitle := "Work session in " + ws.Name
+			if isScratch {
+				nextTitle = "Scratch session"
+			}
+			opts.Title = &nextTitle
+		}
+	}
 	if opts.ModelRef != nil && strings.TrimSpace(*opts.ModelRef) != "" {
 		pID, mID := s.resolveProviderAndModel(*opts.ModelRef)
 		if pID != "" && mID != "" {
