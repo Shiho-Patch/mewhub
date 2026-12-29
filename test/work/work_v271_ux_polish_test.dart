@@ -481,8 +481,10 @@ void main() {
           await tester.pump(const Duration(seconds: 7));
           expect(tester.takeException(), isNull);
         } finally {
-          realHttpClient?.close();
-          await tester.runAsync(() => server.close(force: true));
+          await tester.runAsync(() async {
+            await realHttpClient?.close();
+            await server.close(force: true);
+          });
         }
       }, _DirectHttpOverrides());
     });
