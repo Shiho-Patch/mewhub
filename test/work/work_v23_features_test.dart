@@ -1499,7 +1499,7 @@ void main() {
 
       expect(find.byKey(const ValueKey('approval-user-input-card')), findsOneWidget);
       await tester.tap(find.text('Staging'));
-      await tester.enterText(find.byKey(const ValueKey('approval-user-input-field-note')), 'ship it');
+      await tester.enterText(find.byKey(const ValueKey('approval-user-input-field-ap-ui-1-note')), 'ship it');
       await _frames(tester);
       await tester.tap(find.byKey(const ValueKey('approval-user-input-submit')));
       await _frames(tester);

@@ -896,6 +896,7 @@ class WorkSession {
     required this.workspacePath,
     this.workspaceName = '',
     this.gitBranch = '',
+    this.worktreePath = '',
     this.title = '',
     this.state = WorkSessionState.idle,
     this.approvalPolicy = WorkApprovalPolicy.ask,
@@ -932,6 +933,7 @@ class WorkSession {
   final String workspacePath;
   final String workspaceName;
   final String gitBranch;
+  final String worktreePath;
   final String title;
   final WorkSessionState state;
   final WorkApprovalPolicy approvalPolicy;
@@ -973,6 +975,7 @@ class WorkSession {
     String? workspacePath,
     String? workspaceName,
     String? gitBranch,
+    String? worktreePath,
     String? title,
     WorkSessionState? state,
     WorkApprovalPolicy? approvalPolicy,
@@ -1006,6 +1009,7 @@ class WorkSession {
     workspacePath: workspacePath ?? this.workspacePath,
     workspaceName: workspaceName ?? this.workspaceName,
     gitBranch: gitBranch ?? this.gitBranch,
+    worktreePath: worktreePath ?? this.worktreePath,
     title: title ?? this.title,
     state: state ?? this.state,
     approvalPolicy: approvalPolicy ?? this.approvalPolicy,
@@ -1049,6 +1053,7 @@ class WorkSession {
       workspacePath: resolvedWorkspacePath,
       workspaceName: resolvedWorkspaceName,
       gitBranch: asStr(j['gitBranch'] ?? j['git_branch']),
+      worktreePath: asStr(j['worktreePath'] ?? j['worktree_path']),
       title: asStr(j['title']),
       state: state,
       approvalPolicy: WorkApprovalPolicy.fromWire(j['approvalPolicy'] ?? j['approval_policy']),
@@ -1085,6 +1090,7 @@ class WorkSession {
     'workspacePath': workspacePath,
     'workspaceName': workspaceName,
     'gitBranch': gitBranch,
+    if (worktreePath.isNotEmpty) 'worktreePath': worktreePath,
     'title': title,
     'state': state.wire,
     'approvalPolicy': approvalPolicy.wire,
@@ -1319,11 +1325,12 @@ class WorkToolCall {
     this.durationMs,
     this.summary,
     this.truncated = false,
+    bool isError = false,
     required this.startedAtMs,
     this.completedAtMs,
     this.parentCallId,
     required this.seq,
-  });
+  }) : _explicitError = isError;
 
   final String callId;
   final String? itemId;
@@ -1342,19 +1349,38 @@ class WorkToolCall {
   final int? durationMs;
   final String? summary;
   final bool truncated;
+  final bool _explicitError;
   final int startedAtMs;
   final int? completedAtMs;
   final String? parentCallId;
   final int seq;
 
   bool get isRunning => status == 'running';
-  bool get isError => status == 'failed' || status == 'denied' || (exitCode != null && exitCode != 0);
+  bool get isError {
+    if (_explicitError) return true;
+    final lower = status.toLowerCase();
+    return lower == 'failed' ||
+        lower == 'error' ||
+        lower == 'denied' ||
+        lower == 'declined' ||
+        lower == 'cancelled' ||
+        lower == 'canceled' ||
+        (exitCode != null && exitCode != 0);
+  }
 
   /// True for consecutive read-only L0 exploration tools that collapse into [WorkExplorationGroup].
   bool get isReadOnlyExploration {
     if (riskLevel == WorkRiskLevel.l0) return true;
     final lower = kind.toLowerCase();
-    return lower == 'file_read' || lower == 'read' || lower == 'search' || lower == 'list_files' || lower == 'grep';
+    return lower == 'file_read' ||
+        lower == 'read' ||
+        lower == 'search' ||
+        lower == 'list_files' ||
+        lower == 'grep' ||
+        lower == 'glob' ||
+        lower == 'ls' ||
+        lower == 'web_search' ||
+        lower == 'web_fetch';
   }
 
   WorkToolCall copyWith({
@@ -1370,6 +1396,7 @@ class WorkToolCall {
     int? durationMs,
     String? summary,
     bool? truncated,
+    bool? isError,
     int? completedAtMs,
   }) => WorkToolCall(
     callId: callId,
@@ -1387,6 +1414,7 @@ class WorkToolCall {
     durationMs: durationMs ?? this.durationMs,
     summary: summary ?? this.summary,
     truncated: truncated ?? this.truncated,
+    isError: isError ?? _explicitError,
     startedAtMs: startedAtMs,
     completedAtMs: completedAtMs ?? this.completedAtMs,
     parentCallId: parentCallId,
@@ -1481,6 +1509,7 @@ class WorkUserInputQuestion {
     required this.question,
     this.isOther = false,
     this.isSecret = false,
+    this.multiSelect = false,
     this.options = const [],
   });
 
@@ -1489,6 +1518,7 @@ class WorkUserInputQuestion {
   final String question;
   final bool isOther;
   final bool isSecret;
+  final bool multiSelect;
   final List<WorkUserInputOption> options;
 
   factory WorkUserInputQuestion.fromJson(Map<String, dynamic> j) {
@@ -1506,6 +1536,7 @@ class WorkUserInputQuestion {
       question: asStr(j['question']),
       isOther: asBool(j['isOther'] ?? j['is_other']),
       isSecret: asBool(j['isSecret'] ?? j['is_secret']),
+      multiSelect: asBool(j['multiSelect'] ?? j['multi_select'] ?? j['multiple']),
       options: options,
     );
   }
@@ -1642,10 +1673,36 @@ class WorkApprovalRequest {
       expiresAtMs: asIntOrNull(j['expires_at_ms'] ?? j['expires_at'] ?? j['expiresAtMs']),
       resolved: asBool(j['resolved']),
       decision: j['decision'] == null ? null : WorkApprovalDecision.fromWire(j['decision']),
-      resolvedByDevice: asStrOrNull(j['resolved_by_device'] ?? j['resolvedByDevice']),
+      resolvedByDevice: asStrOrNull(j['resolved_by_device'] ?? j['resolvedByDevice'] ?? j['resolved_by']),
       resolvedNote: asStrOrNull(j['resolved_note'] ?? j['resolvedNote']),
       seq: seq,
     );
+  }
+}
+
+/// Normalizes diff status strings across Git, Codex, Claude Code, and OpenCode
+/// into one of `'A'`, `'M'`, `'D'`, `'R'`.
+String normalizeWorkDiffStatus(String raw) {
+  switch (raw.trim().toLowerCase()) {
+    case 'a':
+    case 'added':
+    case 'add':
+    case 'create':
+    case 'created':
+    case 'new':
+      return 'A';
+    case 'd':
+    case 'deleted':
+    case 'delete':
+    case 'remove':
+    case 'removed':
+      return 'D';
+    case 'r':
+    case 'renamed':
+    case 'rename':
+      return 'R';
+    default:
+      return 'M';
   }
 }
 
@@ -1720,7 +1777,7 @@ class WorkDiffFile {
 
   factory WorkDiffFile.fromJson(Map<String, dynamic> j) => WorkDiffFile(
     path: asStr(j['path']),
-    status: asStr(j['status'], 'M'),
+    status: normalizeWorkDiffStatus(asStr(j['status'], 'M')),
     oldPath: asStrOrNull(j['old_path'] ?? j['oldPath']),
     additions: asInt(j['additions']),
     deletions: asInt(j['deletions']),
@@ -2028,7 +2085,7 @@ class WorkFileEntry {
     name: asStr(j['name'], asStr(j['path']).split('/').last),
     isDir: asBool(j['is_dir'] ?? j['isDir']),
     size: asInt(j['size']),
-    modifiedAtMs: asIntOrNull(j['modified_at_ms'] ?? j['modifiedAtMs'] ?? j['mod_time']),
+    modifiedAtMs: _normalizeEpochMs(asIntOrNull(j['modified_at_ms'] ?? j['modifiedAtMs'] ?? j['mod_time'])),
     gitStatus: asStrOrNull(j['git_status'] ?? j['gitStatus']),
     children: mapList(j['children'], WorkFileEntry.fromJson),
   );
@@ -3215,6 +3272,7 @@ class WorkGitStatus {
     this.branch = '',
     this.ahead = 0,
     this.behind = 0,
+    this.isGitRepo = true,
     this.staged = const [],
     this.unstaged = const [],
     this.untracked = const [],
@@ -3224,12 +3282,13 @@ class WorkGitStatus {
   final String branch;
   final int ahead;
   final int behind;
+  final bool isGitRepo;
   final List<String> staged;
   final List<String> unstaged;
   final List<String> untracked;
   final List<WorkCheckpoint> checkpoints;
 
-  int get totalChanges => staged.length + unstaged.length + untracked.length;
+  int get totalChanges => {...staged, ...unstaged, ...untracked}.length;
 
   factory WorkGitStatus.fromJson(Map<String, dynamic> j) {
     final staged = asList(j['staged']).map((e) => e.toString()).toList();
@@ -3245,17 +3304,23 @@ class WorkGitStatus {
         final indexCode = asStr(map['index_code']).trim();
         final workCode = asStr(map['work_code']).trim();
         if (status == 'untracked' || indexCode == '?' || workCode == '?') {
-          untracked.add(path);
+          if (!untracked.contains(path)) untracked.add(path);
         } else {
-          if (indexCode.isNotEmpty && indexCode != ' ') staged.add(path);
-          if (workCode.isNotEmpty && workCode != ' ' || (indexCode.isEmpty && workCode.isEmpty)) unstaged.add(path);
+          if (indexCode.isNotEmpty && indexCode != ' ' && !staged.contains(path)) staged.add(path);
+          if (((workCode.isNotEmpty && workCode != ' ') || (indexCode.isEmpty && workCode.isEmpty)) &&
+              !unstaged.contains(path)) {
+            unstaged.add(path);
+          }
         }
       }
     }
+    final hasIsGitRepo = j.containsKey('is_git_repo') || j.containsKey('isGitRepo');
+    final isGitRepo = hasIsGitRepo ? asBool(j['is_git_repo'] ?? j['isGitRepo'], true) : true;
     return WorkGitStatus(
       branch: asStr(j['branch']),
       ahead: asInt(j['ahead']),
       behind: asInt(j['behind']),
+      isGitRepo: isGitRepo,
       staged: staged,
       unstaged: unstaged,
       untracked: untracked,
@@ -4647,7 +4712,18 @@ String canonicalWorkModelRef(AppSettings settings, String rawRef) {
     }
   }
 
+  for (final provider in settings.providers) {
+    for (final model in provider.models) {
+      if (model.modelId == trimmed) return '${provider.id}/${model.modelId}';
+    }
+  }
+
   return trimmed;
+}
+
+int? _normalizeEpochMs(int? raw) {
+  if (raw == null || raw <= 0) return raw;
+  return raw < 1000000000000 ? raw * 1000 : raw;
 }
 
 /// Resolves a canonical `providerId/modelId`, local UUID, or bare `modelId`

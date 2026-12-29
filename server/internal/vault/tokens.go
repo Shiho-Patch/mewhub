@@ -117,7 +117,8 @@ func (tm *TokenManager) Validate(token string) (TokenScope, bool) {
 	return cloneTokenScope(scope), true
 }
 
-// RevokeSession immediately invalidates all tokens minted for sessionID.
+// RevokeSession immediately invalidates all tokens minted for sessionID and
+// prunes its per-session budget policy and usage state.
 func (tm *TokenManager) RevokeSession(sessionID string) {
 	tm.mu.Lock()
 	defer tm.mu.Unlock()
@@ -127,6 +128,8 @@ func (tm *TokenManager) RevokeSession(sessionID string) {
 		}
 		delete(tm.sessionTokens, sessionID)
 	}
+	delete(tm.sessionPolicy, sessionID)
+	delete(tm.usage, sessionID)
 }
 
 // RevokeAll immediately invalidates every active pseudo-token (panic kill switch).

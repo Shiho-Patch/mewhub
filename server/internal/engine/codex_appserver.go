@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +22,7 @@ import (
 
 	"github.com/mizaawa/mewhub/server/internal/protocol"
 	"github.com/mizaawa/mewhub/server/internal/sandbox"
+	"github.com/mizaawa/mewhub/server/internal/workspace"
 )
 
 var codexSkillRefRe = regexp.MustCompile(`(?:\s|^)\$([A-Za-z0-9_-]{1,80})`)
@@ -78,21 +81,26 @@ func (a *CodexAppServerAdapter) StartWorker(ctx context.Context, cfg LaunchConfi
 	}
 
 	w := &codexAppServerWorker{
-		cfg:              cfg,
-		cb:               cb,
-		activePolicy:     NormalizeApprovalPolicy(cfg.ApprovalPolicy),
-		pendingCalls:     make(map[int64]chan rpcResponseMsg),
-		pendingApproval:  make(map[string]*activeApproval),
-		pendingTurns:     make(map[string]*pendingTurnMeta),
-		seenCollabAgents: make(map[string]struct{}),
-		threadToAgentID:  make(map[string]string),
-		subagentOutputs:  make(map[string]string),
-		seenWarnings:     make(map[string]struct{}),
-		failedTurnErrors: make(map[string]string),
-		pendingTurnError: make(map[string]string),
-		emittedFatalErr:  make(map[string]string),
-		lastActivity:     time.Now(),
-		stopIdleCh:       make(chan struct{}),
+		cfg:                cfg,
+		cb:                 cb,
+		activePolicy:       NormalizeApprovalPolicy(cfg.ApprovalPolicy),
+		pendingCalls:       make(map[int64]chan rpcResponseMsg),
+		pendingApproval:    make(map[string]*activeApproval),
+		pendingTurns:       make(map[string]*pendingTurnMeta),
+		turnIDToSynthetic:  make(map[string]string),
+		pendingFileChanges: make(map[string]map[string]any),
+		seenCollabAgents:      make(map[string]struct{}),
+		completedCollabAgents: make(map[string]bool),
+		threadToAgentID:       make(map[string]string),
+		agentPathToAgentID:    make(map[string]string),
+		agentStartedAt:        make(map[string]int64),
+		subagentOutputs:       make(map[string]string),
+		seenWarnings:          make(map[string]struct{}),
+		failedTurnErrors:      make(map[string]string),
+		pendingTurnError:      make(map[string]string),
+		emittedFatalErr:       make(map[string]string),
+		lastActivity:          time.Now(),
+		stopIdleCh:            make(chan struct{}),
 	}
 	if err := w.ensureStarted(ctx); err != nil {
 		return nil, err
@@ -126,11 +134,20 @@ func isRPCCodeError(err error, code int) bool {
 	return errors.As(err, &re) && re.Code == code
 }
 
+type codexTokenTotals struct {
+	inputTokens     int64
+	outputTokens    int64
+	cachedTokens    int64
+	reasoningTokens int64
+	seen            bool
+}
+
 type pendingTurnMeta struct {
-	prompt      string
-	images      []string
-	clientMsgID string
-	consumed    bool
+	prompt          string
+	images          []string
+	clientMsgID     string
+	syntheticTurnID string
+	consumed        bool
 }
 
 type activeApproval struct {
@@ -143,35 +160,54 @@ type activeApproval struct {
 	resolved   bool
 }
 
+type codexPendingShell struct {
+	startedCh   chan struct{}
+	doneCh      chan ShellCommandResult
+	stdoutBuf   strings.Builder
+	stderrBuf   strings.Builder
+	itemID      string
+	startedOnce sync.Once
+	doneOnce    sync.Once
+}
+
 type codexAppServerWorker struct {
 	cfg LaunchConfig
 	cb  Callbacks
 
-	procMu           sync.Mutex
-	cmd              *exec.Cmd
-	stdin            io.WriteCloser
-	writeMu          sync.Mutex
-	running          bool
-	initializing     bool
-	closed           bool
-	threadID         string
-	activeTurnID     string
-	activePolicy     string
-	inPlanMode       bool
-	turnHistory      []string
-	pendingTurns     map[string]*pendingTurnMeta
-	lastPendingTurn  *pendingTurnMeta
-	seenCollabAgents map[string]struct{}
-	threadToAgentID  map[string]string
-	subagentOutputs  map[string]string
-	seenWarnings     map[string]struct{}
-	failedTurnErrors map[string]string
-	pendingTurnError map[string]string
-	emittedFatalErr  map[string]string
-	lastActivity     time.Time
-	nextReqID        atomic.Int64
-	stopIdleCh       chan struct{}
-	stopIdleOnce     sync.Once
+	procMu                sync.Mutex
+	cmd                   *exec.Cmd
+	stdin                 io.WriteCloser
+	writeMu               sync.Mutex
+	running               bool
+	initializing          bool
+	closed                bool
+	threadID              string
+	activeTurnID          string
+	activePolicy          string
+	inPlanMode            bool
+	turnHistory           []string
+	pendingTurns          map[string]*pendingTurnMeta
+	lastPendingTurn       *pendingTurnMeta
+	turnIDToSynthetic     map[string]string
+	pendingFileChanges    map[string]map[string]any
+	seenCollabAgents      map[string]struct{}
+	completedCollabAgents map[string]bool
+	threadToAgentID       map[string]string
+	agentPathToAgentID    map[string]string
+	agentStartedAt        map[string]int64
+	pendingSpawnAgentIDs  []string
+	subagentOutputs       map[string]string
+	pendingUserShells     []*codexPendingShell
+	compactTurnChs        []chan string
+	lastTokenUsageTotals  codexTokenTotals
+	seenWarnings          map[string]struct{}
+	failedTurnErrors      map[string]string
+	pendingTurnError      map[string]string
+	emittedFatalErr       map[string]string
+	lastActivity          time.Time
+	nextReqID            atomic.Int64
+	stopIdleCh           chan struct{}
+	stopIdleOnce         sync.Once
 
 	callsMu      sync.Mutex
 	pendingCalls map[int64]chan rpcResponseMsg
@@ -302,7 +338,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.6.0",
+			"version": "2.7.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -447,12 +483,16 @@ func (w *codexAppServerWorker) StartThread(ctx context.Context) (string, error) 
 	w.threadID = tid
 	w.inPlanMode = false
 	w.turnHistory = nil
+	w.lastTokenUsageTotals = codexTokenTotals{}
 	w.procMu.Unlock()
 	return tid, nil
 }
 
 func (w *codexAppServerWorker) ResumeThread(ctx context.Context, threadID string) error {
 	w.procMu.Lock()
+	if w.threadID != threadID {
+		w.lastTokenUsageTotals = codexTokenTotals{}
+	}
 	w.threadID = threadID
 	running := w.running
 	w.procMu.Unlock()
@@ -498,25 +538,72 @@ func (w *codexAppServerWorker) ForkThread(ctx context.Context, threadID string) 
 // CompactThread invokes Codex 0.180.0's thread/compact/start JSON-RPC method,
 // falling back to legacy thread/compact only on -32601 (method not found).
 func (w *codexAppServerWorker) CompactThread(ctx context.Context) error {
+	_, _, err := w.StartCompact(ctx)
+	return err
+}
+
+// StartCompact starts native Codex compaction and detects whether it runs asynchronously as a turn.
+func (w *codexAppServerWorker) StartCompact(ctx context.Context) (string, bool, error) {
 	if err := w.ensureStarted(ctx); err != nil {
-		return err
+		return "", false, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	w.touch()
 	w.procMu.Lock()
 	tid := w.threadID
 	w.procMu.Unlock()
 	if tid == "" {
-		return errors.New("no active thread to compact")
+		return "", false, errors.New("no active thread to compact")
 	}
-	_, err := w.callWithRetry(ctx, "thread/compact/start", map[string]any{
+
+	compactTurnCh := make(chan string, 1)
+	w.procMu.Lock()
+	w.compactTurnChs = append(w.compactTurnChs, compactTurnCh)
+	w.procMu.Unlock()
+	removeCh := func() {
+		w.procMu.Lock()
+		for i, ch := range w.compactTurnChs {
+			if ch == compactTurnCh {
+				w.compactTurnChs = append(w.compactTurnChs[:i], w.compactTurnChs[i+1:]...)
+				break
+			}
+		}
+		w.procMu.Unlock()
+	}
+
+	raw, err := w.callWithRetry(ctx, "thread/compact/start", map[string]any{
 		"threadId": tid,
 	})
 	if err != nil && isRPCCodeError(err, -32601) {
-		_, err = w.callWithRetry(ctx, "thread/compact", map[string]any{
+		raw, err = w.callWithRetry(ctx, "thread/compact", map[string]any{
 			"threadId": tid,
 		})
 	}
-	return err
+	if err != nil {
+		removeCh()
+		return "", false, err
+	}
+	if turnID := extractIDField(raw, "turn", "turnId", "id"); turnID != "" {
+		removeCh()
+		return turnID, true, nil
+	}
+	probe := time.NewTimer(250 * time.Millisecond)
+	defer probe.Stop()
+	select {
+	case turnID := <-compactTurnCh:
+		if turnID != "" {
+			return turnID, true, nil
+		}
+		return "", false, nil
+	case <-ctx.Done():
+		removeCh()
+		return "", false, ctx.Err()
+	case <-probe.C:
+		removeCh()
+		return "", false, nil
+	}
 }
 
 // StartReview invokes Codex app-server's native review/start JSON-RPC method in inline delivery mode.
@@ -624,13 +711,29 @@ func (w *codexAppServerWorker) RevertThread(ctx context.Context, beforeTurnID st
 
 // RunShellCommand executes a shell command natively inside the Codex app-server thread.
 func (w *codexAppServerWorker) RunShellCommand(ctx context.Context, command string, timeoutMs int64) error {
-	if err := w.ensureStarted(ctx); err != nil {
+	res, err := w.RunShellCommandDetailed(ctx, command, timeoutMs)
+	if err != nil {
 		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("exit status %d", res.ExitCode)
+	}
+	return nil
+}
+
+// RunShellCommandDetailed executes a shell command natively inside the Codex app-server thread
+// and captures streamed stdout/stderr/exitCode when userShell notifications are emitted.
+func (w *codexAppServerWorker) RunShellCommandDetailed(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error) {
+	if err := w.ensureStarted(ctx); err != nil {
+		return ShellCommandResult{}, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	w.touch()
 	command = strings.TrimSpace(command)
 	if command == "" {
-		return errors.New("command is required")
+		return ShellCommandResult{}, errors.New("command is required")
 	}
 	w.procMu.Lock()
 	tid := w.threadID
@@ -639,9 +742,28 @@ func (w *codexAppServerWorker) RunShellCommand(ctx context.Context, command stri
 		var err error
 		tid, err = w.StartThread(ctx)
 		if err != nil {
-			return err
+			return ShellCommandResult{}, err
 		}
 	}
+
+	waiter := &codexPendingShell{
+		startedCh: make(chan struct{}),
+		doneCh:    make(chan ShellCommandResult, 1),
+	}
+	w.procMu.Lock()
+	w.pendingUserShells = append(w.pendingUserShells, waiter)
+	w.procMu.Unlock()
+	removeWaiter := func() {
+		w.procMu.Lock()
+		for i, ps := range w.pendingUserShells {
+			if ps == waiter {
+				w.pendingUserShells = append(w.pendingUserShells[:i], w.pendingUserShells[i+1:]...)
+				break
+			}
+		}
+		w.procMu.Unlock()
+	}
+
 	params := map[string]any{
 		"threadId": tid,
 		"command":  command,
@@ -649,8 +771,55 @@ func (w *codexAppServerWorker) RunShellCommand(ctx context.Context, command stri
 	if timeoutMs > 0 {
 		params["timeoutMs"] = timeoutMs
 	}
-	_, err := w.callWithRetry(ctx, "thread/shellCommand", params)
-	return err
+	raw, err := w.callWithRetry(ctx, "thread/shellCommand", params)
+	if err != nil {
+		removeWaiter()
+		return ShellCommandResult{}, err
+	}
+
+	waitTimeout := 60 * time.Second
+	if timeoutMs > 0 {
+		waitTimeout = time.Duration(timeoutMs) * time.Millisecond
+	}
+	waitForDone := func() (ShellCommandResult, error) {
+		timer := time.NewTimer(waitTimeout)
+		defer timer.Stop()
+		select {
+		case res := <-waiter.doneCh:
+			return res, nil
+		case <-ctx.Done():
+			removeWaiter()
+			return ShellCommandResult{}, ctx.Err()
+		case <-timer.C:
+			removeWaiter()
+			return ShellCommandResult{}, errors.New("timed out waiting for shell command completion")
+		}
+	}
+
+	select {
+	case res := <-waiter.doneCh:
+		return res, nil
+	default:
+	}
+
+	if extractIDField(raw, "turn", "turnId", "id") != "" {
+		return waitForDone()
+	}
+
+	probe := time.NewTimer(250 * time.Millisecond)
+	defer probe.Stop()
+	select {
+	case res := <-waiter.doneCh:
+		return res, nil
+	case <-waiter.startedCh:
+		return waitForDone()
+	case <-ctx.Done():
+		removeWaiter()
+		return ShellCommandResult{}, ctx.Err()
+	case <-probe.C:
+		removeWaiter()
+		return ShellCommandResult{ExitCode: 0}, nil
+	}
 }
 
 // ListMCPStatus queries live MCP server status via mcpServerStatus/list.
@@ -855,9 +1024,10 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	}
 
 	meta := &pendingTurnMeta{
-		prompt:      req.Prompt,
-		images:      append([]string(nil), req.Images...),
-		clientMsgID: req.ClientMsgID,
+		prompt:          req.Prompt,
+		images:          append([]string(nil), req.Images...),
+		clientMsgID:     req.ClientMsgID,
+		syntheticTurnID: req.TurnID,
 	}
 	w.procMu.Lock()
 	if w.pendingTurns == nil {
@@ -893,6 +1063,12 @@ func (w *codexAppServerWorker) StartTurn(ctx context.Context, req TurnRequest) (
 	w.activeTurnID = turnID
 	w.inPlanMode = isPlanMode
 	w.recordTurnHistoryLocked(turnID)
+	if req.TurnID != "" && req.TurnID != turnID {
+		if w.turnIDToSynthetic == nil {
+			w.turnIDToSynthetic = make(map[string]string)
+		}
+		w.turnIDToSynthetic[turnID] = req.TurnID
+	}
 	if !meta.consumed {
 		w.pendingTurns[turnID] = meta
 		if req.TurnID != "" && req.TurnID != turnID && w.pendingTurns[req.TurnID] == meta {
@@ -1038,16 +1214,13 @@ func buildServerRequestResponse(method string, rawParams map[string]any, decisio
 			action = "cancel"
 		}
 		var content any
-		if action == "accept" && len(answers) > 0 {
-			m := make(map[string]any, len(answers))
-			for k, vals := range answers {
-				if len(vals) == 1 {
-					m[k] = vals[0]
-				} else {
-					m[k] = vals
-				}
+		if action == "accept" {
+			schema := extractRequestedSchema(rawParams)
+			if len(answers) > 0 {
+				content = coerceElicitationAnswers(answers, schema)
+			} else if schema != nil {
+				content = map[string]any{}
 			}
-			content = m
 		}
 		return map[string]any{
 			"action":  action,
@@ -1257,6 +1430,9 @@ func (w *codexAppServerWorker) readStdoutLoop(r io.Reader, ownerCmd *exec.Cmd) {
 		w.activeTurnID = ""
 		w.pendingTurns = make(map[string]*pendingTurnMeta)
 		w.lastPendingTurn = nil
+		w.pendingFileChanges = make(map[string]map[string]any)
+		w.pendingSpawnAgentIDs = nil
+		w.turnIDToSynthetic = make(map[string]string)
 	}
 	w.procMu.Unlock()
 	for _, fe := range flushedErrs {
@@ -1287,8 +1463,9 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	kind := "command"
 	title := ""
 	cmdStr := firstString(params, "command", "cmd", "parsedCmd")
-	diffPreview := firstString(params, "diff", "patch", "changes")
+	diffPreview := firstString(params, "diff", "patch")
 	var questions []map[string]any
+	var requestedSchema map[string]any
 	turnID := extractTurnID(params)
 	if turnID == "" {
 		w.procMu.Lock()
@@ -1320,11 +1497,49 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 		}
 		cmdStr = title
 
-	case strings.Contains(msg.Method, "fileChange"):
+	case strings.Contains(msg.Method, "fileChange") || msg.Method == "applyPatchApproval":
 		kind = "file_change"
-		title = firstString(params, "title", "reason")
-		if title == "" {
+		reqItemID := firstString(params, "itemId", "item_id")
+		var cachedItem map[string]any
+		if reqItemID != "" {
+			w.procMu.Lock()
+			cachedItem = w.pendingFileChanges[reqItemID]
+			w.procMu.Unlock()
+		}
+		paths, summarizedDiff, reason := summarizeFileChange(params, cachedItem)
+		grantRoot := firstString(params, "grantRoot", "grant_root")
+		if grantRoot == "" && cachedItem != nil {
+			grantRoot = firstString(cachedItem, "grantRoot", "grant_root")
+		}
+		if diffPreview == "" {
+			diffPreview = summarizedDiff
+		}
+		if cmdStr == "" {
+			if len(paths) > 0 {
+				cmdStr = strings.Join(paths, ", ")
+			} else if grantRoot != "" {
+				cmdStr = grantRoot
+			} else if p := firstString(params, "path"); p != "" {
+				cmdStr = p
+			} else if cachedItem != nil {
+				cmdStr = firstString(cachedItem, "path")
+			}
+		}
+		switch {
+		case reason != "" && len(paths) > 0 && !strings.Contains(reason, paths[0]):
+			title = reason + " (" + strings.Join(paths, ", ") + ")"
+		case reason != "":
+			title = reason
+		case len(paths) == 1:
+			title = "Edit " + paths[0]
+		case len(paths) > 1:
+			title = fmt.Sprintf("Edit %d files: %s", len(paths), strings.Join(paths, ", "))
+		case grantRoot != "":
+			title = "File changes under " + grantRoot
+		case cmdStr != "":
 			title = cmdStr
+		default:
+			title = "Workspace file change"
 		}
 
 	case msg.Method == "mcpServer/elicitation/request" || strings.Contains(msg.Method, "mcp") || strings.Contains(msg.Method, "elicitation"):
@@ -1343,6 +1558,15 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 		}
 		if cmdStr == "" {
 			cmdStr = title
+		}
+		if msg.Method == "mcpServer/elicitation/request" {
+			requestedSchema = extractRequestedSchema(params)
+			if requestedSchema != nil {
+				if _, hasSnake := params["requested_schema"]; !hasSnake {
+					params["requested_schema"] = requestedSchema
+				}
+				questions = extractQuestionsFromSchema(requestedSchema)
+			}
 		}
 
 	case msg.Method == "item/permissions/requestApproval" || strings.Contains(msg.Method, "permission"):
@@ -1390,7 +1614,7 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	// Enforce approval policy (user_input NEVER auto-approves, and mcpServer/elicitation/request
 	// only auto-approves when requestedSchema == nil).
 	curPolicy := w.currentApprovalPolicy()
-	elicitationInteractive := msg.Method == "mcpServer/elicitation/request" && params != nil && params["requestedSchema"] != nil
+	elicitationInteractive := msg.Method == "mcpServer/elicitation/request" && params != nil && (params["requestedSchema"] != nil || params["requested_schema"] != nil)
 	if kind != "user_input" && !elicitationInteractive {
 		if curPolicy == "plan" && risk.Level != sandbox.RiskL0 {
 			_ = w.sendJSONRPCResponse(msg.ID, buildServerRequestResponse(msg.Method, params, "deny", nil))
@@ -1491,6 +1715,9 @@ func (w *codexAppServerWorker) handleServerRequest(msg incomingJSONRPC) {
 	if len(questions) > 0 {
 		evPayload["questions"] = questions
 	}
+	if requestedSchema != nil {
+		evPayload["requested_schema"] = requestedSchema
+	}
 	w.emit(protocol.EventApprovalRequested, turnID, "", evPayload)
 }
 
@@ -1500,7 +1727,129 @@ func (w *codexAppServerWorker) subagentIDForThread(threadID string) string {
 	if id := w.threadToAgentID[threadID]; id != "" {
 		return id
 	}
+	// If spawn call(s) started without receiverThreadIds yet, FIFO-bind the
+	// next child thread notification so we never split into collab:* + sub_*.
+	if len(w.pendingSpawnAgentIDs) > 0 {
+		id := w.pendingSpawnAgentIDs[0]
+		w.pendingSpawnAgentIDs = w.pendingSpawnAgentIDs[1:]
+		if w.threadToAgentID == nil {
+			w.threadToAgentID = make(map[string]string)
+		}
+		w.threadToAgentID[threadID] = id
+		return id
+	}
 	return "sub_" + threadID
+}
+
+func (w *codexAppServerWorker) markCollabCompleted(canonicalID string) bool {
+	if canonicalID == "" {
+		return true
+	}
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if w.completedCollabAgents == nil {
+		w.completedCollabAgents = make(map[string]bool)
+	}
+	if w.completedCollabAgents[canonicalID] {
+		return false
+	}
+	w.completedCollabAgents[canonicalID] = true
+	return true
+}
+
+func (w *codexAppServerWorker) matchPendingUserShellLocked(iid string, item map[string]any) *codexPendingShell {
+	if len(w.pendingUserShells) == 0 {
+		return nil
+	}
+	if iid != "" {
+		for _, ps := range w.pendingUserShells {
+			if ps.itemID == iid {
+				return ps
+			}
+		}
+	}
+	src := firstString(item, "source")
+	if src == "userShell" || src == "" {
+		for _, ps := range w.pendingUserShells {
+			if ps.itemID == "" {
+				if iid != "" {
+					ps.itemID = iid
+				}
+				return ps
+			}
+		}
+	}
+	return nil
+}
+
+func (w *codexAppServerWorker) finishPendingUserShell(iid string, item map[string]any) {
+	w.procMu.Lock()
+	matched := w.matchPendingUserShellLocked(iid, item)
+	if matched == nil {
+		w.procMu.Unlock()
+		return
+	}
+	for i, ps := range w.pendingUserShells {
+		if ps == matched {
+			w.pendingUserShells = append(w.pendingUserShells[:i], w.pendingUserShells[i+1:]...)
+			break
+		}
+	}
+	stdoutStr := matched.stdoutBuf.String()
+	stderrStr := matched.stderrBuf.String()
+	w.procMu.Unlock()
+
+	exitCode, hasExit := int64FromMapAny(item, "exitCode", "exit_code")
+	if !hasExit {
+		st := strings.ToLower(strings.TrimSpace(firstString(item, "status")))
+		if st == "failed" || st == "error" {
+			exitCode = 1
+		}
+	}
+	agg := firstString(item, "aggregatedOutput", "output")
+	out := agg
+	if out == "" {
+		out = stdoutStr + stderrStr
+	}
+	if stdoutStr == "" && stderrStr == "" && agg != "" {
+		stdoutStr = agg
+	}
+	res := ShellCommandResult{
+		ExitCode: int(exitCode),
+		Stdout:   stdoutStr,
+		Stderr:   stderrStr,
+		Output:   out,
+	}
+	matched.startedOnce.Do(func() { close(matched.startedCh) })
+	matched.doneOnce.Do(func() { matched.doneCh <- res })
+}
+
+func (w *codexAppServerWorker) resolveCollabCanonicalID(itemID string, item map[string]any) (string, bool) {
+	recv := extractReceiverThreadIDs(item)
+	agentPath := strings.TrimLeft(strings.TrimSpace(firstString(item, "agentPath", "agent_path")), "/")
+	pathKey := ""
+	if agentPath != "" {
+		pathKey = "collab:" + agentPath
+	}
+	fallbackName := firstString(item, "name", "agentName", "agent_name", "agentPath", "agent_path", "role", "title")
+	fallbackID := CanonicalCollabAgentID(itemID, item, fallbackName)
+
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if len(recv) == 1 && recv[0] != "" {
+		if existing := w.threadToAgentID[recv[0]]; existing != "" {
+			return existing, true
+		}
+	}
+	if pathKey != "" {
+		if existing := w.agentPathToAgentID[pathKey]; existing != "" {
+			return existing, true
+		}
+	}
+	if _, ok := w.seenCollabAgents[fallbackID]; ok {
+		return fallbackID, true
+	}
+	return fallbackID, false
 }
 
 func (w *codexAppServerWorker) recordCollabMapping(item map[string]any, canonicalID string) {
@@ -1508,17 +1857,69 @@ func (w *codexAppServerWorker) recordCollabMapping(item map[string]any, canonica
 		return
 	}
 	recv := extractReceiverThreadIDs(item)
-	if len(recv) == 0 {
+	agentPath := strings.TrimLeft(strings.TrimSpace(firstString(item, "agentPath", "agent_path")), "/")
+	pathKey := ""
+	if agentPath != "" {
+		pathKey = "collab:" + agentPath
+	}
+	if len(recv) == 0 && pathKey == "" {
 		return
 	}
 	w.procMu.Lock()
-	if w.threadToAgentID == nil {
-		w.threadToAgentID = make(map[string]string)
+	if pathKey != "" {
+		if w.agentPathToAgentID == nil {
+			w.agentPathToAgentID = make(map[string]string)
+		}
+		w.agentPathToAgentID[pathKey] = canonicalID
 	}
-	for _, tid := range recv {
-		w.threadToAgentID[tid] = canonicalID
+	if len(recv) > 0 {
+		if w.threadToAgentID == nil {
+			w.threadToAgentID = make(map[string]string)
+		}
+		for _, tid := range recv {
+			w.threadToAgentID[tid] = canonicalID
+		}
+		if len(w.pendingSpawnAgentIDs) > 0 {
+			filtered := w.pendingSpawnAgentIDs[:0]
+			for _, pid := range w.pendingSpawnAgentIDs {
+				if pid != canonicalID {
+					filtered = append(filtered, pid)
+				}
+			}
+			w.pendingSpawnAgentIDs = filtered
+		}
 	}
 	w.procMu.Unlock()
+}
+
+func (w *codexAppServerWorker) enqueuePendingSpawn(canonicalID string) {
+	if canonicalID == "" {
+		return
+	}
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	for _, id := range w.pendingSpawnAgentIDs {
+		if id == canonicalID {
+			return
+		}
+	}
+	w.pendingSpawnAgentIDs = append(w.pendingSpawnAgentIDs, canonicalID)
+}
+
+func (w *codexAppServerWorker) ensureAgentStartedAt(agentID string, now int64) int64 {
+	if agentID == "" {
+		return now
+	}
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	if w.agentStartedAt == nil {
+		w.agentStartedAt = make(map[string]int64)
+	}
+	if ts, ok := w.agentStartedAt[agentID]; ok && ts > 0 {
+		return ts
+	}
+	w.agentStartedAt[agentID] = now
+	return now
 }
 
 func (w *codexAppServerWorker) markCollabSeen(canonicalID string) bool {
@@ -1581,6 +1982,12 @@ func (w *codexAppServerWorker) setSubagentOutput(agentID, text string) string {
 	return text
 }
 
+func (w *codexAppServerWorker) getSubagentOutput(agentID string) string {
+	w.procMu.Lock()
+	defer w.procMu.Unlock()
+	return w.subagentOutputs[agentID]
+}
+
 func extractNotifThreadID(p map[string]any) string {
 	if id := firstString(p, "threadId", "thread_id"); id != "" {
 		return id
@@ -1597,6 +2004,8 @@ func normalizeErrKey(msg string) string {
 
 func (w *codexAppServerWorker) handleChildThreadNotification(method, childThreadID, turnID string, p map[string]any) {
 	agentID := w.subagentIDForThread(childThreadID)
+	now := time.Now().UnixMilli()
+	startedAt := w.ensureAgentStartedAt(agentID, now)
 	switch method {
 	case "item/agentMessage/delta", "item/plan/delta":
 		delta := firstString(p, "delta", "text")
@@ -1609,6 +2018,8 @@ func (w *codexAppServerWorker) handleChildThreadNotification(method, childThread
 			"thread_id":      childThreadID,
 			"delta":          delta,
 			"output_preview": preview,
+			"started_at":     startedAt,
+			"updated_at":     now,
 		})
 	case "item/completed":
 		item, _ := p["item"].(map[string]any)
@@ -1617,7 +2028,7 @@ func (w *codexAppServerWorker) handleChildThreadNotification(method, childThread
 		}
 		it := strings.ToLower(firstString(item, "type"))
 		if it == "agentmessage" || it == "agent_message" {
-			text := extractNestedText(item, "text", "content")
+			text := extractNestedText(item, "text", "content", "message", "summary")
 			if text == "" {
 				return
 			}
@@ -1627,6 +2038,8 @@ func (w *codexAppServerWorker) handleChildThreadNotification(method, childThread
 				"thread_id":      childThreadID,
 				"text":           text,
 				"output_preview": preview,
+				"started_at":     startedAt,
+				"updated_at":     now,
 			})
 		}
 	case "turn/completed":
@@ -1636,31 +2049,59 @@ func (w *codexAppServerWorker) handleChildThreadNotification(method, childThread
 				status = strings.ToLower(strings.TrimSpace(firstString(turnObj, "status")))
 			}
 		}
+		completedAt := now
+		if completedAt < startedAt {
+			completedAt = startedAt
+		}
+		cachedOut := w.getSubagentOutput(agentID)
 		errMsg := extractCodexErrorMessage(p)
 		if status == "failed" || errMsg != "" {
 			payload := map[string]any{
-				"agent_id":  agentID,
-				"thread_id": childThreadID,
-				"status":    "failed",
+				"agent_id":     agentID,
+				"thread_id":    childThreadID,
+				"status":       "failed",
+				"started_at":   startedAt,
+				"updated_at":   completedAt,
+				"completed_at": completedAt,
 			}
 			if errMsg != "" {
 				payload["error"] = errMsg
 				payload["output_preview"] = errMsg
 				payload["current_action"] = errMsg
+			} else if cachedOut != "" {
+				payload["output_preview"] = cachedOut
 			}
 			w.emit(protocol.EventAgentFailed, turnID, agentID, payload)
 		} else if status == "interrupted" || status == "cancelled" {
-			w.emit(protocol.EventAgentFailed, turnID, agentID, map[string]any{
-				"agent_id":  agentID,
-				"thread_id": childThreadID,
-				"status":    "cancelled",
-			})
+			payload := map[string]any{
+				"agent_id":     agentID,
+				"thread_id":    childThreadID,
+				"status":       "cancelled",
+				"started_at":   startedAt,
+				"updated_at":   completedAt,
+				"completed_at": completedAt,
+			}
+			if cachedOut != "" {
+				payload["output_preview"] = cachedOut
+			}
+			w.emit(protocol.EventAgentFailed, turnID, agentID, payload)
 		} else {
-			w.emit(protocol.EventAgentCompleted, turnID, agentID, map[string]any{
-				"agent_id":  agentID,
-				"thread_id": childThreadID,
-				"status":    "completed",
-			})
+			payload := map[string]any{
+				"agent_id":     agentID,
+				"thread_id":    childThreadID,
+				"status":       "completed",
+				"started_at":   startedAt,
+				"updated_at":   completedAt,
+				"completed_at": completedAt,
+			}
+			if cachedOut != "" {
+				payload["output_preview"] = cachedOut
+			}
+			evType := protocol.EventAgentCompleted
+			if !w.markCollabCompleted(agentID) {
+				evType = protocol.EventAgentUpdated
+			}
+			w.emit(evType, turnID, agentID, payload)
 		}
 	default:
 		// Ignore child-thread warnings, deprecations, errors, tools, and turn lifecycle events.
@@ -1691,12 +2132,25 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 
 	switch method {
 	case "turn/started":
-		payload := make(map[string]any, len(p)+4)
+		payload := make(map[string]any, len(p)+6)
 		for k, v := range p {
 			payload[k] = v
 		}
+		if turnID != "" {
+			payload["codex_turn_id"] = turnID
+		}
 		var meta *pendingTurnMeta
+		var syntheticID string
 		w.procMu.Lock()
+		if turnID != "" && len(w.compactTurnChs) > 0 {
+			for _, ch := range w.compactTurnChs {
+				select {
+				case ch <- turnID:
+				default:
+				}
+			}
+			w.compactTurnChs = nil
+		}
 		if turnID != "" {
 			if m, ok := w.pendingTurns[turnID]; ok {
 				meta = m
@@ -1717,10 +2171,23 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 					delete(w.pendingTurns, k)
 				}
 			}
+			if meta.syntheticTurnID != "" && meta.syntheticTurnID != turnID {
+				syntheticID = meta.syntheticTurnID
+				if w.turnIDToSynthetic == nil {
+					w.turnIDToSynthetic = make(map[string]string)
+				}
+				w.turnIDToSynthetic[turnID] = syntheticID
+			}
 		} else {
 			meta = nil
+			if turnID != "" {
+				syntheticID = w.turnIDToSynthetic[turnID]
+			}
 		}
 		w.procMu.Unlock()
+		if syntheticID != "" {
+			payload["synthetic_turn_id"] = syntheticID
+		}
 		if meta != nil {
 			if meta.prompt != "" {
 				payload["prompt"] = meta.prompt
@@ -1745,6 +2212,11 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			pendingErr = w.pendingTurnError[turnID]
 			delete(w.pendingTurnError, turnID)
 		}
+		syntheticID := ""
+		if w.turnIDToSynthetic != nil && turnID != "" {
+			syntheticID = w.turnIDToSynthetic[turnID]
+			delete(w.turnIDToSynthetic, turnID)
+		}
 		w.procMu.Unlock()
 		status := strings.ToLower(strings.TrimSpace(firstString(p, "status")))
 		if status == "" {
@@ -1753,6 +2225,16 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			}
 		}
 		errMsg := extractCodexErrorMessage(p)
+		payload := make(map[string]any, len(p)+5)
+		for k, v := range p {
+			payload[k] = v
+		}
+		if turnID != "" {
+			payload["codex_turn_id"] = turnID
+		}
+		if syntheticID != "" {
+			payload["synthetic_turn_id"] = syntheticID
+		}
 		if status == "failed" || errMsg != "" {
 			if errMsg == "" {
 				errMsg = pendingErr
@@ -1765,16 +2247,12 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				w.failedTurnErrors[turnID] = norm
 			}
 			w.procMu.Unlock()
-			payload := make(map[string]any, len(p)+3)
-			for k, v := range p {
-				payload[k] = v
-			}
 			payload["error"] = errMsg
 			payload["message"] = errMsg
 			payload["status"] = "failed"
 			w.emit(protocol.EventTurnFailed, turnID, "", payload)
 		} else if status == "interrupted" {
-			w.emit(protocol.EventTurnInterrupted, turnID, "", p)
+			w.emit(protocol.EventTurnInterrupted, turnID, "", payload)
 		} else {
 			if pendingErr != "" {
 				w.emit(protocol.EventSystemNotice, turnID, "", map[string]any{
@@ -1783,13 +2261,26 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 					"message":  pendingErr,
 				})
 			}
-			w.emit(protocol.EventTurnCompleted, turnID, "", p)
+			w.emit(protocol.EventTurnCompleted, turnID, "", payload)
 		}
 
 	case "item/agentMessage/delta", "item/plan/delta":
-		w.emit(protocol.EventMessageDelta, turnID, itemID, map[string]any{
-			"delta": firstString(p, "delta", "text"),
-		})
+		delta := firstString(p, "delta", "text")
+		if itemID == "" {
+			if item, ok := p["item"].(map[string]any); ok {
+				itemID = firstString(item, "id")
+			}
+		}
+		if delta == "" {
+			return
+		}
+		payload := map[string]any{
+			"delta": delta,
+		}
+		if itemID != "" {
+			payload["item_id"] = itemID
+		}
+		w.emit(protocol.EventMessageDelta, turnID, itemID, payload)
 
 	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
 		w.emit(protocol.EventReasoningDelta, turnID, itemID, map[string]any{
@@ -1799,6 +2290,19 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 	case "item/commandExecution/outputDelta":
 		delta := firstString(p, "delta", "chunk", "output")
 		stream := firstString(p, "stream")
+		if stream == "" {
+			stream = "stdout"
+		}
+		w.procMu.Lock()
+		if ps := w.matchPendingUserShellLocked(itemID, p); ps != nil {
+			ps.startedOnce.Do(func() { close(ps.startedCh) })
+			if strings.EqualFold(stream, "stderr") {
+				ps.stderrBuf.WriteString(delta)
+			} else {
+				ps.stdoutBuf.WriteString(delta)
+			}
+		}
+		w.procMu.Unlock()
 		w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
 			"delta":  delta,
 			"stream": stream,
@@ -1871,10 +2375,37 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		w.emit(protocol.EventPlanUpdated, turnID, "", p)
 
 	case "turn/diff/updated":
-		w.emit(protocol.EventFileDiffUpdated, turnID, "", p)
+		hasFiles := hasNonEmptySteps(p["files"])
+		rawDiff := firstString(p, "diff", "patch")
+		if !hasFiles && strings.TrimSpace(rawDiff) == "" {
+			return
+		}
+		payload := make(map[string]any, len(p)+5)
+		for k, v := range p {
+			payload[k] = v
+		}
+		if !hasFiles && strings.TrimSpace(rawDiff) != "" {
+			payload["raw_diff"] = rawDiff
+			if files, totalAdd, totalDel := parseTurnUnifiedDiff(rawDiff); len(files) > 0 {
+				payload["files"] = files
+				payload["files_changed"] = len(files)
+				payload["total_additions"] = totalAdd
+				payload["total_deletions"] = totalDel
+			}
+		}
+		w.emit(protocol.EventFileDiffUpdated, turnID, "", payload)
 
 	case "thread/tokenUsage/updated":
-		w.emit(protocol.EventUsageMetrics, turnID, "", p)
+		w.procMu.Lock()
+		payload, nextTotal, ok := normalizeCodexTokenUsage(p, w.lastTokenUsageTotals)
+		if nextTotal.seen {
+			w.lastTokenUsageTotals = nextTotal
+		}
+		w.procMu.Unlock()
+		if !ok {
+			return
+		}
+		w.emit(protocol.EventUsageMetrics, turnID, "", payload)
 
 	case "item/started":
 		item, _ := p["item"].(map[string]any)
@@ -1887,19 +2418,61 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		}
 		itemType := firstString(item, "type")
 		if IsCollabItemType(itemType) {
+			tool := strings.ToLower(strings.TrimSpace(firstString(item, "tool", "action")))
+			canonicalID, isKnown := w.resolveCollabCanonicalID(iid, item)
+			if strings.HasPrefix(iid, "subagent-completed-") {
+				w.recordCollabMapping(item, canonicalID)
+				return
+			}
+			now := time.Now().UnixMilli()
+			if isCollabControlTool(tool) {
+				if !isKnown {
+					return
+				}
+				w.recordCollabMapping(item, canonicalID)
+				startedAt := w.ensureAgentStartedAt(canonicalID, now)
+				payload := map[string]any{
+					"agent_id":       canonicalID,
+					"session_id":     w.cfg.SessionID,
+					"turn_id":        turnID,
+					"status":         "running",
+					"current_action": tool,
+					"started_at":     startedAt,
+					"updated_at":     now,
+				}
+				if explicitName := CleanCollabAgentName(firstString(item, "name", "agentName", "agent_name", "agentPath", "agent_path")); explicitName != "" {
+					payload["name"] = explicitName
+				}
+				w.emit(protocol.EventAgentUpdated, turnID, iid, payload)
+				return
+			}
 			payload := BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, "running")
-			canonicalID, _ := payload["agent_id"].(string)
+			payload["agent_id"] = canonicalID
 			w.recordCollabMapping(item, canonicalID)
+			startedAt := w.ensureAgentStartedAt(canonicalID, now)
+			payload["started_at"] = startedAt
+			payload["updated_at"] = now
 			evType := protocol.EventAgentSpawned
-			if !w.markCollabSeen(canonicalID) {
+			if !w.markCollabSeen(canonicalID) || isKnown {
 				evType = protocol.EventAgentUpdated
+			} else if len(extractReceiverThreadIDs(item)) == 0 && !isCollabControlTool(tool) && !strings.HasPrefix(iid, "subagent-completed-") {
+				w.enqueuePendingSpawn(canonicalID)
 			}
 			w.emit(evType, turnID, iid, payload)
 			return
 		}
 		switch strings.ToLower(itemType) {
+		case "filechange", "file_change":
+			if iid != "" {
+				w.procMu.Lock()
+				if w.pendingFileChanges == nil {
+					w.pendingFileChanges = make(map[string]map[string]any)
+				}
+				w.pendingFileChanges[iid] = item
+				w.procMu.Unlock()
+			}
+			fallthrough
 		case "commandexecution", "command_execution",
-			"filechange", "file_change",
 			"mcptoolcall", "mcp_tool_call",
 			"websearch", "web_search",
 			"dynamictoolcall", "dynamic_tool_call",
@@ -1908,6 +2481,13 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 			"sleep",
 			"enteredreviewmode", "entered_review_mode",
 			"exitedreviewmode", "exited_review_mode":
+			if strings.EqualFold(itemType, "commandexecution") || strings.EqualFold(itemType, "command_execution") {
+				w.procMu.Lock()
+				if ps := w.matchPendingUserShellLocked(iid, item); ps != nil {
+					ps.startedOnce.Do(func() { close(ps.startedCh) })
+				}
+				w.procMu.Unlock()
+			}
 			w.emit(protocol.EventToolStarted, turnID, iid, map[string]any{
 				"call_id":      iid,
 				"kind":         mapCodexItemKind(itemType),
@@ -1929,6 +2509,7 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		}
 		itemType := firstString(item, "type")
 		if IsCollabItemType(itemType) {
+			tool := strings.ToLower(strings.TrimSpace(firstString(item, "tool", "action")))
 			st := strings.ToLower(firstString(item, "status"))
 			terminalStatus := "completed"
 			evType := protocol.EventAgentCompleted
@@ -1936,10 +2517,97 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				terminalStatus = st
 				evType = protocol.EventAgentFailed
 			}
+			canonicalID, isKnown := w.resolveCollabCanonicalID(iid, item)
+			now := time.Now().UnixMilli()
+			if isCollabControlTool(tool) {
+				if !isKnown {
+					return
+				}
+				w.recordCollabMapping(item, canonicalID)
+				startedAt := w.ensureAgentStartedAt(canonicalID, now)
+				if tool == "close_agent" || tool == "close" {
+					completedAt := now
+					if completedAt < startedAt {
+						completedAt = startedAt
+					}
+					payload := map[string]any{
+						"agent_id":       canonicalID,
+						"session_id":     w.cfg.SessionID,
+						"turn_id":        turnID,
+						"status":         terminalStatus,
+						"current_action": tool,
+						"started_at":     startedAt,
+						"updated_at":     completedAt,
+						"completed_at":   completedAt,
+					}
+					if out := firstString(item, "output", "result", "text", "aggregatedOutput"); out != "" {
+						payload["output_preview"] = out
+					} else if cachedOut := w.getSubagentOutput(canonicalID); cachedOut != "" {
+						payload["output_preview"] = cachedOut
+					}
+					if evType == protocol.EventAgentCompleted && !w.markCollabCompleted(canonicalID) {
+						evType = protocol.EventAgentUpdated
+					}
+					w.emit(evType, turnID, iid, payload)
+					return
+				}
+				payload := map[string]any{
+					"agent_id":       canonicalID,
+					"session_id":     w.cfg.SessionID,
+					"turn_id":        turnID,
+					"status":         "running",
+					"current_action": tool,
+					"started_at":     startedAt,
+					"updated_at":     now,
+				}
+				if explicitName := CleanCollabAgentName(firstString(item, "name", "agentName", "agent_name", "agentPath", "agent_path")); explicitName != "" {
+					payload["name"] = explicitName
+				}
+				if out := firstString(item, "output", "result", "text", "aggregatedOutput"); out != "" {
+					payload["output_preview"] = out
+				}
+				w.emit(protocol.EventAgentUpdated, turnID, iid, payload)
+				return
+			}
 			payload := BuildCollabAgentPayload(w.cfg.SessionID, turnID, iid, item, terminalStatus)
-			canonicalID, _ := payload["agent_id"].(string)
+			payload["agent_id"] = canonicalID
 			w.recordCollabMapping(item, canonicalID)
 			w.markCollabSeen(canonicalID)
+			startedAt := w.ensureAgentStartedAt(canonicalID, now)
+			payload["started_at"] = startedAt
+			payload["updated_at"] = now
+			if out, _ := payload["output_preview"].(string); out == "" {
+				if cachedOut := w.getSubagentOutput(canonicalID); cachedOut != "" {
+					payload["output_preview"] = cachedOut
+				}
+			}
+			// spawn_agent (and multi_agent_v2 bare call_* async spawn) completes as soon as the child thread starts;
+			// keep it running until child turn/completed or subagent-completed-*.
+			isAsyncSpawn := tool == "spawn_agent" || tool == "spawn" || (tool == "" && strings.HasPrefix(iid, "call_") && !strings.HasPrefix(iid, "subagent-completed-"))
+			if isAsyncSpawn && evType == protocol.EventAgentCompleted {
+				payload["status"] = "running"
+				delete(payload, "completed_at")
+				w.emit(protocol.EventAgentUpdated, turnID, iid, payload)
+				return
+			}
+			if _, hasComp := payload["completed_at"]; hasComp {
+				completedAt := now
+				if ts, ok := int64FromMapAny(item, "completedAt", "completed_at"); ok && ts > 0 {
+					completedAt = ts
+				}
+				if completedAt < startedAt {
+					completedAt = startedAt
+				}
+				payload["completed_at"] = completedAt
+				if now >= completedAt {
+					payload["updated_at"] = now
+				} else {
+					payload["updated_at"] = completedAt
+				}
+			}
+			if evType == protocol.EventAgentCompleted && !w.markCollabCompleted(canonicalID) {
+				evType = protocol.EventAgentUpdated
+			}
 			w.emit(evType, turnID, iid, payload)
 			return
 		}
@@ -1947,10 +2615,18 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		case "usermessage", "user_message", "functioncalloutput", "function_call_output", "hookprompt", "hook_prompt":
 			return
 		case "agentmessage", "agent_message":
-			w.emit(protocol.EventMessageCompleted, turnID, iid, map[string]any{
-				"text": extractNestedText(item, "text", "content"),
+			text := extractNestedText(item, "text", "content", "message", "summary")
+			if text == "" {
+				return
+			}
+			payload := map[string]any{
+				"text": text,
 				"item": item,
-			})
+			}
+			if iid != "" {
+				payload["item_id"] = iid
+			}
+			w.emit(protocol.EventMessageCompleted, turnID, iid, payload)
 		case "reasoning":
 			w.emit(protocol.EventReasoningCompleted, turnID, iid, map[string]any{
 				"text": extractNestedText(item, "summary", "text", "content"),
@@ -2001,6 +2677,11 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				"message":  msg,
 			})
 		case "filechange", "file_change":
+			if iid != "" {
+				w.procMu.Lock()
+				delete(w.pendingFileChanges, iid)
+				w.procMu.Unlock()
+			}
 			diffPayload := make(map[string]any, len(item)+1)
 			for k, v := range item {
 				diffPayload[k] = v
@@ -2016,6 +2697,9 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 				"item":    item,
 			})
 		default:
+			if strings.EqualFold(itemType, "commandexecution") || strings.EqualFold(itemType, "command_execution") {
+				w.finishPendingUserShell(iid, item)
+			}
 			w.emit(protocol.EventToolCompleted, turnID, iid, map[string]any{
 				"call_id":   iid,
 				"kind":      mapCodexItemKind(itemType),
@@ -2396,3 +3080,505 @@ func firstString(m map[string]any, keys ...string) string {
 	}
 	return ""
 }
+
+func extractRequestedSchema(params map[string]any) map[string]any {
+	if params == nil {
+		return nil
+	}
+	for _, key := range []string{"requestedSchema", "requested_schema"} {
+		if m, ok := params[key].(map[string]any); ok {
+			return m
+		}
+	}
+	return nil
+}
+
+func firstJSONSchemaType(prop map[string]any) string {
+	if prop == nil {
+		return ""
+	}
+	switch t := prop["type"].(type) {
+	case string:
+		return strings.ToLower(strings.TrimSpace(t))
+	case []any:
+		for _, el := range t {
+			if s, ok := el.(string); ok {
+				s = strings.ToLower(strings.TrimSpace(s))
+				if s != "" && s != "null" {
+					return s
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func isSecretSchemaField(name string, prop map[string]any) bool {
+	if prop != nil {
+		if strings.EqualFold(firstString(prop, "format"), "password") {
+			return true
+		}
+		if wo, ok := prop["writeOnly"].(bool); ok && wo {
+			return true
+		}
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, marker := range []string{
+		"password", "passwd", "secret", "api_key", "apikey",
+		"access_token", "auth_token", "bearer_token", "private_key",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractSchemaOptions(prop map[string]any) []map[string]any {
+	if prop == nil {
+		return nil
+	}
+	if rawEnum, ok := prop["enum"].([]any); ok && len(rawEnum) > 0 {
+		opts := make([]map[string]any, 0, len(rawEnum))
+		for _, v := range rawEnum {
+			if v == nil {
+				continue
+			}
+			opts = append(opts, map[string]any{"label": fmt.Sprint(v)})
+		}
+		if len(opts) > 0 {
+			return opts
+		}
+	}
+	if rawOneOf, ok := prop["oneOf"].([]any); ok && len(rawOneOf) > 0 {
+		opts := make([]map[string]any, 0, len(rawOneOf))
+		for _, el := range rawOneOf {
+			m, ok := el.(map[string]any)
+			if !ok {
+				continue
+			}
+			if c, hasConst := m["const"]; hasConst && c != nil {
+				opt := map[string]any{"label": fmt.Sprint(c)}
+				if title := strings.TrimSpace(firstString(m, "title", "description")); title != "" && title != opt["label"] {
+					opt["description"] = title
+				}
+				opts = append(opts, opt)
+			}
+		}
+		if len(opts) > 0 {
+			return opts
+		}
+	}
+	return nil
+}
+
+func extractQuestionsFromSchema(schema map[string]any) []map[string]any {
+	props, ok := schema["properties"].(map[string]any)
+	if !ok || len(props) == 0 {
+		return nil
+	}
+	requiredSet := make(map[string]bool)
+	switch req := schema["required"].(type) {
+	case []any:
+		for _, el := range req {
+			if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
+				requiredSet[strings.TrimSpace(s)] = true
+			}
+		}
+	case []string:
+		for _, s := range req {
+			if strings.TrimSpace(s) != "" {
+				requiredSet[strings.TrimSpace(s)] = true
+			}
+		}
+	}
+
+	keys := make([]string, 0, len(props))
+	for k := range props {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ri, rj := requiredSet[keys[i]], requiredSet[keys[j]]
+		if ri != rj {
+			return ri
+		}
+		return keys[i] < keys[j]
+	})
+
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		prop, _ := props[k].(map[string]any)
+		propType := firstJSONSchemaType(prop)
+		header := strings.TrimSpace(firstString(prop, "title"))
+		if header == "" {
+			header = k
+		}
+		desc := strings.TrimSpace(firstString(prop, "description"))
+		questionText := desc
+		if questionText == "" {
+			questionText = header
+		}
+		q := map[string]any{
+			"id":       k,
+			"header":   header,
+			"question": questionText,
+			"required": requiredSet[k],
+			"isSecret": isSecretSchemaField(k, prop),
+		}
+		if propType != "" {
+			q["schema_type"] = propType
+		}
+		if def, hasDef := prop["default"]; hasDef && def != nil {
+			q["default"] = def
+		}
+
+		opts := extractSchemaOptions(prop)
+		switch {
+		case len(opts) > 0:
+			q["options"] = opts
+			q["isOther"] = false
+		case propType == "boolean":
+			q["options"] = []map[string]any{
+				{"label": "true"},
+				{"label": "false"},
+			}
+			q["isOther"] = false
+		case propType == "array":
+			itemsMap, _ := prop["items"].(map[string]any)
+			if itemOpts := extractSchemaOptions(itemsMap); len(itemOpts) > 0 {
+				q["options"] = itemOpts
+				q["multiSelect"] = true
+				q["isOther"] = false
+			} else {
+				q["isOther"] = true
+			}
+		default:
+			q["isOther"] = true
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+func coerceElicitationAnswers(answers map[string][]string, schema map[string]any) map[string]any {
+	props, _ := schema["properties"].(map[string]any)
+	out := make(map[string]any, len(answers))
+	for k, vals := range answers {
+		var prop map[string]any
+		if props != nil {
+			prop, _ = props[k].(map[string]any)
+		}
+		propType := firstJSONSchemaType(prop)
+		if propType == "array" {
+			if vals == nil {
+				out[k] = []string{}
+			} else {
+				out[k] = vals
+			}
+			continue
+		}
+		if len(vals) == 0 {
+			if schema == nil {
+				out[k] = vals
+			}
+			continue
+		}
+		if len(vals) > 1 {
+			out[k] = vals
+			continue
+		}
+		v := vals[0]
+		switch propType {
+		case "boolean":
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "true", "1", "yes", "on":
+				out[k] = true
+			case "false", "0", "no", "off":
+				out[k] = false
+			default:
+				out[k] = v
+			}
+		case "integer":
+			if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+				out[k] = n
+			} else {
+				out[k] = v
+			}
+		case "number":
+			if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
+				out[k] = f
+			} else {
+				out[k] = v
+			}
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func summarizeFileChange(params, cachedItem map[string]any) ([]string, string, string) {
+	reason := strings.TrimSpace(firstString(params, "title", "reason"))
+	if reason == "" && cachedItem != nil {
+		reason = strings.TrimSpace(firstString(cachedItem, "title", "reason"))
+	}
+
+	entries := extractFileChangeEntries(params)
+	if len(entries) == 0 && cachedItem != nil {
+		entries = extractFileChangeEntries(cachedItem)
+	}
+
+	seenPaths := make(map[string]struct{}, len(entries))
+	var paths []string
+	var diffParts []string
+	for _, e := range entries {
+		p := strings.TrimSpace(firstString(e, "path", "file_path", "filePath"))
+		if p != "" {
+			if _, ok := seenPaths[p]; !ok {
+				seenPaths[p] = struct{}{}
+				paths = append(paths, p)
+			}
+		}
+		d := firstString(e, "diff", "patch", "raw_patch", "unified_diff")
+		if strings.TrimSpace(d) != "" {
+			if p != "" && !strings.HasPrefix(d, "diff --git ") && !strings.HasPrefix(d, "--- ") {
+				cleanP := strings.TrimLeft(p, "/")
+				d = "--- a/" + cleanP + "\n+++ b/" + cleanP + "\n" + d
+			}
+			diffParts = append(diffParts, strings.TrimRight(d, "\n"))
+		}
+	}
+
+	diffPreview := strings.Join(diffParts, "\n")
+	if diffPreview == "" {
+		diffPreview = firstString(params, "diff", "patch")
+	}
+	if diffPreview == "" && cachedItem != nil {
+		diffPreview = firstString(cachedItem, "diff", "patch")
+	}
+	if runes := []rune(diffPreview); len(runes) > 16000 {
+		diffPreview = string(runes[:16000]) + "…"
+	}
+	return paths, diffPreview, reason
+}
+
+func cleanUnifiedDiffPath(raw string) string {
+	s := raw
+	if idx := strings.IndexByte(s, '\t'); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.TrimSpace(s)
+	if s == "/dev/null" {
+		return s
+	}
+	s = strings.TrimPrefix(s, "a/")
+	s = strings.TrimPrefix(s, "b/")
+	return s
+}
+
+func synthesizeGitDiffHeaders(raw string) string {
+	lines := strings.Split(raw, "\n")
+	var b strings.Builder
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ ") {
+			oldRaw := cleanUnifiedDiffPath(strings.TrimPrefix(line, "--- "))
+			newRaw := cleanUnifiedDiffPath(strings.TrimPrefix(lines[i+1], "+++ "))
+			displayPath := newRaw
+			if displayPath == "" || displayPath == "/dev/null" {
+				displayPath = oldRaw
+			}
+			if displayPath != "" && displayPath != "/dev/null" {
+				cleanDisplay := strings.TrimLeft(displayPath, "/")
+				fmt.Fprintf(&b, "diff --git a/%s b/%s\n", cleanDisplay, cleanDisplay)
+				if oldRaw == "/dev/null" {
+					b.WriteString("new file mode 100644\n")
+					b.WriteString("--- /dev/null\n")
+				} else {
+					fmt.Fprintf(&b, "--- a/%s\n", strings.TrimLeft(oldRaw, "/"))
+				}
+				if newRaw == "/dev/null" {
+					b.WriteString("deleted file mode 100644\n")
+					b.WriteString("+++ /dev/null\n")
+				} else {
+					fmt.Fprintf(&b, "+++ b/%s\n", strings.TrimLeft(newRaw, "/"))
+				}
+				i++
+				continue
+			}
+		}
+		b.WriteString(line)
+		if i+1 < len(lines) {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func parseTurnUnifiedDiff(raw string) ([]map[string]any, int, int) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, 0, 0
+	}
+	parsed := workspace.ParseUnifiedDiff(trimmed)
+	if len(parsed) == 0 {
+		if normalized := synthesizeGitDiffHeaders(trimmed); normalized != "" {
+			parsed = workspace.ParseUnifiedDiff(normalized)
+		}
+	}
+	if len(parsed) == 0 {
+		return nil, 0, 0
+	}
+	files := make([]map[string]any, 0, len(parsed))
+	totalAdd, totalDel := 0, 0
+	for _, df := range parsed {
+		p := df.Path
+		if p == "" {
+			p = df.OldPath
+		}
+		if p == "" {
+			continue
+		}
+		totalAdd += df.Additions
+		totalDel += df.Deletions
+		entry := map[string]any{
+			"path":      p,
+			"status":    df.Status,
+			"additions": df.Additions,
+			"deletions": df.Deletions,
+			"binary":    df.Binary,
+			"hunks":     df.Hunks,
+			"raw_patch": df.RawPatch,
+			"diff":      df.RawPatch,
+		}
+		if df.OldPath != "" {
+			entry["old_path"] = df.OldPath
+		}
+		files = append(files, entry)
+	}
+	return files, totalAdd, totalDel
+}
+
+func int64FromMapAny(m map[string]any, keys ...string) (int64, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case int64:
+			return n, true
+		case int:
+			return int64(n), true
+		case float64:
+			return int64(n), true
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return i, true
+			}
+			if f, err := n.Float64(); err == nil {
+				return int64(f), true
+			}
+		case string:
+			if i, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractCodexUsageStruct(m map[string]any) (codexTokenTotals, bool) {
+	if m == nil {
+		return codexTokenTotals{}, false
+	}
+	inTok, hasIn := int64FromMapAny(m, "inputTokens", "input_tokens", "input", "promptTokens", "prompt_tokens")
+	outTok, hasOut := int64FromMapAny(m, "outputTokens", "output_tokens", "output", "completionTokens", "completion_tokens")
+	cachedTok, hasCached := int64FromMapAny(m, "cachedInputTokens", "cached_input_tokens", "cachedTokens", "cached_tokens")
+	reasTok, hasReas := int64FromMapAny(m, "reasoningOutputTokens", "reasoning_output_tokens", "reasoningTokens", "reasoning_tokens")
+	if !hasIn && !hasOut && !hasCached && !hasReas {
+		return codexTokenTotals{}, false
+	}
+	return codexTokenTotals{
+		inputTokens:     inTok,
+		outputTokens:    outTok,
+		cachedTokens:    cachedTok,
+		reasoningTokens: reasTok,
+		seen:            true,
+	}, true
+}
+
+func normalizeCodexTokenUsage(p map[string]any, prev codexTokenTotals) (map[string]any, codexTokenTotals, bool) {
+	if p == nil {
+		return nil, prev, false
+	}
+	var tu map[string]any
+	if m, ok := p["tokenUsage"].(map[string]any); ok {
+		tu = m
+	} else if m, ok := p["token_usage"].(map[string]any); ok {
+		tu = m
+	}
+
+	var (
+		lastUsage, totalUsage codexTokenTotals
+		hasLast, hasTotal     bool
+	)
+	if tu != nil {
+		if lm, ok := tu["last"].(map[string]any); ok {
+			lastUsage, hasLast = extractCodexUsageStruct(lm)
+		}
+		if tm, ok := tu["total"].(map[string]any); ok {
+			totalUsage, hasTotal = extractCodexUsageStruct(tm)
+		}
+	}
+
+	nextTotal := prev
+	var eff codexTokenTotals
+	var hasEff bool
+	if hasTotal {
+		delta := totalUsage
+		if prev.seen && totalUsage.inputTokens >= prev.inputTokens && totalUsage.outputTokens >= prev.outputTokens {
+			delta.inputTokens = totalUsage.inputTokens - prev.inputTokens
+			delta.outputTokens = totalUsage.outputTokens - prev.outputTokens
+			delta.cachedTokens = totalUsage.cachedTokens - prev.cachedTokens
+			if delta.cachedTokens < 0 {
+				delta.cachedTokens = 0
+			}
+			delta.reasoningTokens = totalUsage.reasoningTokens - prev.reasoningTokens
+			if delta.reasoningTokens < 0 {
+				delta.reasoningTokens = 0
+			}
+		}
+		nextTotal = totalUsage
+		nextTotal.seen = true
+		if !hasLast {
+			eff = delta
+			hasEff = true
+		}
+	}
+	if hasLast {
+		eff = lastUsage
+		hasEff = true
+	}
+	if !hasEff {
+		eff, hasEff = extractCodexUsageStruct(p)
+	}
+	if !hasEff {
+		return nil, nextTotal, false
+	}
+
+	payload := make(map[string]any, len(p)+5)
+	for k, v := range p {
+		payload[k] = v
+	}
+	payload["source"] = "codex_appserver"
+	payload["input_tokens"] = eff.inputTokens
+	payload["output_tokens"] = eff.outputTokens
+	payload["cached_tokens"] = eff.cachedTokens
+	payload["reasoning_tokens"] = eff.reasoningTokens
+	return payload, nextTotal, true
+}
+

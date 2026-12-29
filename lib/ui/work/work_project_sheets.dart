@@ -848,8 +848,8 @@ class _NoNodeNotice extends StatelessWidget {
           const SizedBox(height: 10),
           Text(
             t(
-              '请先部署或连接一台云电脑（支持 Codex CLI / Claude Code）',
-              'Deploy or connect a cloud computer first (Codex CLI / Claude Code)',
+              '请先部署或连接一台云电脑（支持 Codex CLI / Claude Code / OpenCode）',
+              'Deploy or connect a cloud computer first (Codex CLI / Claude Code / OpenCode)',
             ),
             textAlign: TextAlign.center,
             style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
@@ -2078,7 +2078,7 @@ class _GitWorkflowSheetState extends State<_GitWorkflowSheet> {
       branches = const <WorkGitBranch>[];
     }
 
-    if (status.branch.trim().isEmpty && status.totalChanges == 0 && branches.isEmpty) {
+    if (!status.isGitRepo) {
       if (!mounted) return;
       setState(() {
         _status = status;

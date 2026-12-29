@@ -45,8 +45,8 @@ func (f *fakeParityWorker) StartTurn(_ context.Context, req engine.TurnRequest) 
 	f.lastImages = append([]string(nil), req.Images...)
 	return "trn_p1", nil
 }
-func (f *fakeParityWorker) SteerTurn(context.Context, string, string) error     { return nil }
-func (f *fakeParityWorker) InterruptTurn(context.Context, string) error         { return nil }
+func (f *fakeParityWorker) SteerTurn(context.Context, string, string) error { return nil }
+func (f *fakeParityWorker) InterruptTurn(context.Context, string) error     { return nil }
 func (f *fakeParityWorker) ResolveApproval(_ context.Context, id, dec, _ string) error {
 	f.lastApprovalID = id
 	f.lastDecision = dec
@@ -310,7 +310,8 @@ func TestHTTPAPICodexFullParityEndpointsAndRPCs(t *testing.T) {
 		t.Fatalf("approval respond failed: status=%d answers=%#v", apResp.StatusCode, fw.lastAnswers)
 	}
 
-	// 7. session.review forwards commit_sha.
+	// 7. session.review forwards commit_sha (finish previous turn first since review rejects active turns with 409).
+	srv.handleEngineEvent(sid, engine.Event{Type: protocol.EventTurnCompleted})
 	revResp := doAuthed(http.MethodPost, "/api/v1/sessions/"+sid+"/review", []byte(`{"commit_sha":"deadbeef","instructions":"focus"}`))
 	_ = revResp.Body.Close()
 	if revResp.StatusCode != http.StatusOK || fw.lastReviewCommit != "deadbeef" || fw.lastReviewInst != "focus" {

@@ -178,6 +178,12 @@ func OpenEnvelope(
 	return plaintext, nil
 }
 
+// envelopeSignDigest intentionally preserves the un-delimited concatenation
+// without DeviceID for wire compatibility with existing Flutter WorkCrypto
+// clients. Changing this digest format would break SealEnvelope/OpenEnvelope
+// interoperability. Tampering with AAD or shifting bytes across fields is
+// still rejected because AAD is bound into both HKDF-SHA256 info and
+// AES-256-GCM associated data (and callers bind DeviceID to the expected AAD).
 func envelopeSignDigest(env EnvelopeV1) [sha256.Size]byte {
 	h := sha256.New()
 	_, _ = io.WriteString(h, env.EphemeralPub)

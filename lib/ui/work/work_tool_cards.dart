@@ -16,15 +16,19 @@ import 'approval_dock.dart';
 export '../../work/work_session_controller.dart' show isDisplayableSubagent;
 
 /// Shared role label, icon, and semantic accent color for sub-agent views.
-(String, IconData, Color) workAgentRoleMeta(String role, ColorScheme scheme, MewThemeColors mew) =>
-    switch (role.trim().toLowerCase()) {
-      'coordinator' => ('Coordinator', Icons.hub_rounded, const Color(0xFFB35F2C)),
-      'researcher' => ('Researcher', Icons.travel_explore_rounded, scheme.tertiary),
-      'planner' => ('Planner', Icons.architecture_rounded, scheme.primary),
-      'coder' => ('Coder', Icons.code_rounded, mew.success),
-      'verifier' => ('Verifier', Icons.verified_outlined, const Color(0xFF3E7CB1)),
-      _ => ('Subagent', Icons.smart_toy_outlined, scheme.secondary),
-    };
+(String, IconData, Color) workAgentRoleMeta(String role, ColorScheme scheme, MewThemeColors mew) => switch (role
+    .trim()
+    .toLowerCase()) {
+  'coordinator' => ('Coordinator', Icons.hub_rounded, const Color(0xFFB35F2C)),
+  'researcher' => ('Researcher', Icons.travel_explore_rounded, scheme.tertiary),
+  'explorer' => ('Explorer', Icons.travel_explore_rounded, scheme.tertiary),
+  'planner' => ('Planner', Icons.architecture_rounded, scheme.primary),
+  'coder' || 'worker' => (role.trim().toLowerCase() == 'worker' ? 'Worker' : 'Coder', Icons.code_rounded, mew.success),
+  'verifier' => ('Verifier', Icons.verified_outlined, const Color(0xFF3E7CB1)),
+  'reviewer' => ('Reviewer', Icons.rate_review_outlined, const Color(0xFF3E7CB1)),
+  'helper' => ('Helper', Icons.support_agent_rounded, scheme.secondary),
+  _ => ('Subagent', Icons.smart_toy_outlined, scheme.secondary),
+};
 
 /// Shared localized status label and accent color for sub-agent lifecycle states.
 (String, Color) workAgentStatusMeta(String status, bool isActive, ColorScheme scheme, MewThemeColors mew) =>
@@ -54,9 +58,9 @@ List<WorkAgentInfo> dedupeWorkAgents(List<WorkAgentInfo> agents) {
     final incomingPrompt = agent.prompt.trim().isNotEmpty ? agent.prompt : existing.prompt;
     final incomingSummary = agent.taskSummary.trim().isNotEmpty ? agent.taskSummary : existing.taskSummary;
     final incomingAction = agent.currentAction.trim().isNotEmpty ? agent.currentAction : existing.currentAction;
-    final incomingPreview = agent.outputPreview.length >= existing.outputPreview.length
+    final incomingPreview = useIncomingStatus && agent.outputPreview.trim().isNotEmpty
         ? agent.outputPreview
-        : existing.outputPreview;
+        : (existing.outputPreview.trim().isNotEmpty ? existing.outputPreview : agent.outputPreview);
     byId[key] = (useIncomingStatus ? agent : existing).copyWith(
       name: agent.name.trim().isNotEmpty ? agent.name : existing.name,
       role: agent.role.trim().isNotEmpty ? agent.role : existing.role,
@@ -301,9 +305,16 @@ IconData workToolKindIcon(String kind) => switch (kind.trim().toLowerCase()) {
   'shell' => Icons.terminal_rounded,
   'file_edit' => Icons.edit_document,
   'file_read' || 'read' => Icons.description_outlined,
+  'search' || 'grep' => Icons.search_rounded,
+  'list_files' || 'glob' || 'ls' => Icons.folder_open_outlined,
   'mcp' => Icons.extension_rounded,
   'web_search' => Icons.public_rounded,
+  'web_fetch' => Icons.language_rounded,
   'subagent' => Icons.hub_outlined,
+  'user_input' => Icons.quiz_outlined,
+  'permission_escalation' => Icons.admin_panel_settings_outlined,
+  'review' => Icons.rate_review_outlined,
+  'tool' => Icons.build_outlined,
   'image_view' => Icons.image_search_outlined,
   'image_gen' => Icons.auto_awesome_outlined,
   'dynamic_tool' => Icons.handyman_outlined,
@@ -319,9 +330,15 @@ String _defaultToolLabel(String kindLower) => switch (kindLower) {
   'file_edit' => t('编辑文件', 'Edit file'),
   'file_read' || 'read' => t('读取文件', 'Read file'),
   'search' || 'grep' => t('搜索', 'Search'),
+  'list_files' || 'glob' || 'ls' => t('列出文件', 'List files'),
   'mcp' => 'MCP',
   'web_search' => t('网页搜索', 'Web search'),
+  'web_fetch' => t('网页抓取', 'Web fetch'),
   'subagent' => t('子智能体', 'Subagent'),
+  'user_input' => t('请求输入', 'User input'),
+  'permission_escalation' => t('权限请求', 'Permission request'),
+  'review' => t('代码审阅', 'Review'),
+  'tool' => t('工具调用', 'Tool'),
   'image_view' => t('查看图片', 'View image'),
   'image_gen' => t('生成图片', 'Generate image'),
   'dynamic_tool' => t('动态工具', 'Dynamic tool'),
@@ -914,39 +931,66 @@ class _ExplorationGroupCardState extends State<ExplorationGroupCard> {
           for (final call in g.calls)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 3.5),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    call.kind.contains('search') || call.kind == 'grep'
-                        ? Icons.search_rounded
-                        : Icons.description_outlined,
-                    size: 13.5,
-                    color: scheme.primary.withValues(alpha: 0.82),
+                  Row(
+                    children: [
+                      Icon(
+                        call.isError ? Icons.error_outline_rounded : workToolKindIcon(call.kind),
+                        size: 13.5,
+                        color: call.isError ? scheme.error : scheme.primary.withValues(alpha: 0.82),
+                      ),
+                      const SizedBox(width: 7),
+                      Expanded(
+                        child: Text(
+                          call.argsPreview.isNotEmpty ? '${call.title} · ${call.argsPreview}' : call.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontFamily: 'monospace',
+                            fontFamilyFallback: const ['Menlo', 'Courier'],
+                            fontSize: 11.4,
+                            color: call.isError ? scheme.error : scheme.onSurface.withValues(alpha: 0.88),
+                          ),
+                        ),
+                      ),
+                      if (call.isError) ...[
+                        const SizedBox(width: 6),
+                        MewPillBadge(label: t('失败', 'Failed'), color: scheme.error, compact: true),
+                      ] else if (call.durationMs != null) ...[
+                        const SizedBox(width: 6),
+                        Text(
+                          _formatDuration(call.durationMs!),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: scheme.onSurfaceVariant,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                  const SizedBox(width: 7),
-                  Expanded(
-                    child: Text(
-                      call.argsPreview.isNotEmpty ? '${call.title} · ${call.argsPreview}' : call.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        fontFamily: 'monospace',
-                        fontFamilyFallback: const ['Menlo', 'Courier'],
-                        fontSize: 11.4,
-                        color: scheme.onSurface.withValues(alpha: 0.88),
+                  if (call.isError &&
+                      (call.stderr.trim().isNotEmpty ||
+                          call.output.trim().isNotEmpty ||
+                          (call.summary?.trim().isNotEmpty ?? false)))
+                    Padding(
+                      padding: const EdgeInsets.only(left: 20.5, top: 3),
+                      child: Text(
+                        call.stderr.trim().isNotEmpty
+                            ? call.stderr.trim()
+                            : (call.output.trim().isNotEmpty ? call.output.trim() : call.summary!.trim()),
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: scheme.error.withValues(alpha: 0.9),
+                          fontFamily: 'monospace',
+                          fontFamilyFallback: const ['Menlo', 'Courier'],
+                          fontSize: 10.6,
+                        ),
                       ),
                     ),
-                  ),
-                  if (call.durationMs != null) ...[
-                    const SizedBox(width: 6),
-                    Text(
-                      _formatDuration(call.durationMs!),
-                      style: theme.textTheme.labelSmall?.copyWith(
-                        color: scheme.onSurfaceVariant,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ],
                 ],
               ),
             ),
@@ -1121,9 +1165,10 @@ class _WorkShellCardState extends State<WorkShellCard> {
     final mew = MewThemeColors.of(context);
     final commandText = c.argsPreview.trim();
     final combinedOut = [if (c.output.isNotEmpty) c.output, if (c.stderr.isNotEmpty) c.stderr].join('\n').trim();
-    final toolLabel = c.kind.trim().toLowerCase() == 'shell' ? 'Bash' : _defaultToolLabel(c.kind.trim().toLowerCase());
+    final isShell = c.kind.trim().toLowerCase() == 'shell';
+    final toolLabel = isShell ? 'Bash' : _defaultToolLabel(c.kind.trim().toLowerCase());
     final copyPayload = [
-      if (commandText.isNotEmpty) '\$ $commandText',
+      if (commandText.isNotEmpty) isShell ? '\$ $commandText' : commandText,
       if (combinedOut.isNotEmpty) combinedOut,
     ].join('\n');
     final downloadablePaths = (widget.onDownloadFile != null && !c.isRunning && combinedOut.isNotEmpty)
@@ -1159,6 +1204,9 @@ class _WorkShellCardState extends State<WorkShellCard> {
                     color: c.exitCode == 0 ? mew.success : scheme.error,
                     compact: true,
                   ),
+                ] else if (c.isError) ...[
+                  const SizedBox(width: 8),
+                  MewPillBadge(label: t('失败', 'Failed'), color: scheme.error, compact: true),
                 ] else if (c.durationMs != null) ...[
                   const SizedBox(width: 8),
                   Text(
@@ -1200,10 +1248,11 @@ class _WorkShellCardState extends State<WorkShellCard> {
                         color: scheme.onSurface,
                       ),
                       children: [
-                        TextSpan(
-                          text: '\$ ',
-                          style: TextStyle(color: scheme.primary, fontWeight: FontWeight.w700),
-                        ),
+                        if (isShell)
+                          TextSpan(
+                            text: '\$ ',
+                            style: TextStyle(color: scheme.primary, fontWeight: FontWeight.w700),
+                          ),
                         TextSpan(text: commandText),
                       ],
                     ),
@@ -1351,6 +1400,9 @@ class _WorkShellCardState extends State<WorkShellCard> {
                   if (hasNonZeroExit) ...[
                     const SizedBox(width: 6),
                     MewPillBadge(label: 'exit ${c.exitCode}', color: scheme.error, compact: true),
+                  ] else if (c.isError) ...[
+                    const SizedBox(width: 6),
+                    MewPillBadge(label: t('失败', 'Failed'), color: scheme.error, compact: true),
                   ] else if (c.durationMs != null && c.durationMs! > 0) ...[
                     const SizedBox(width: 6),
                     Text(
@@ -2249,7 +2301,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
                                         onTap: () => widget.onReviewDiff(entry.files, entry.files[i].path),
                                         onDownload:
                                             widget.onDownloadFile != null &&
-                                                entry.files[i].status.trim().toUpperCase() != 'D'
+                                                normalizeWorkDiffStatus(entry.files[i].status) != 'D'
                                             ? () => widget.onDownloadFile!(entry.files[i].path)
                                             : null,
                                       ),
@@ -2294,7 +2346,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
     var deletedCount = 0;
     var renamedCount = 0;
     for (final f in files) {
-      switch (f.status.trim().toUpperCase()) {
+      switch (normalizeWorkDiffStatus(f.status)) {
         case 'A':
           addedCount++;
         case 'D':
@@ -2515,7 +2567,7 @@ class _WorkDiffSummaryCardState extends State<WorkDiffSummaryCard> {
                           maxFileChurn: maxChurn,
                           onTap: () => widget.onReviewDiff(files, visibleFiles[i].path),
                           onDownload:
-                              widget.onDownloadFile != null && visibleFiles[i].status.trim().toUpperCase() != 'D'
+                              widget.onDownloadFile != null && normalizeWorkDiffStatus(visibleFiles[i].status) != 'D'
                               ? () => widget.onDownloadFile!(visibleFiles[i].path)
                               : null,
                         ),
@@ -2637,7 +2689,7 @@ class _DiffFileRow extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final (dirPrefix, baseName) = _splitDiffPath(file.path);
-    final isDeleted = file.status.trim().toUpperCase() == 'D';
+    final isDeleted = normalizeWorkDiffStatus(file.status) == 'D';
     final isBinaryNoDelta = file.binary && file.additions == 0 && file.deletions == 0;
 
     return InkWell(
@@ -3251,7 +3303,7 @@ class _StatusBadge extends StatelessWidget {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final s = status.trim().toUpperCase();
+    final s = normalizeWorkDiffStatus(status);
     final color = switch (s) {
       'A' => mew.success,
       'D' => scheme.error,
@@ -3448,7 +3500,17 @@ Widget _maybeAnimatedSize(BuildContext context, Widget child) {
 String? _effortBadgeLabel(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty) return null;
-  return WorkReasoningEffort.fromWire(trimmed).label;
+  return switch (trimmed.toLowerCase()) {
+    'none' || 'off' || 'disabled' => 'None',
+    'minimal' || 'min' => 'Minimal',
+    'low' => WorkReasoningEffort.low.label,
+    'medium' || 'med' => WorkReasoningEffort.medium.label,
+    'high' => WorkReasoningEffort.high.label,
+    'xhigh' || 'x_high' || 'x-high' || 'very_high' || 'very-high' => WorkReasoningEffort.xhigh.label,
+    'max' => WorkReasoningEffort.max.label,
+    'ultra' => WorkReasoningEffort.ultra.label,
+    _ => trimmed,
+  };
 }
 
 String _formatDuration(int ms) {

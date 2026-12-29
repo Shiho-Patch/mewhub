@@ -18,9 +18,9 @@ type policyTestWorker struct {
 	cb       engine.Callbacks
 }
 
-func (w *policyTestWorker) EngineID() string                             { return "policy-mock" }
-func (w *policyTestWorker) StartThread(context.Context) (string, error)  { return "thr_pol", nil }
-func (w *policyTestWorker) ResumeThread(context.Context, string) error   { return nil }
+func (w *policyTestWorker) EngineID() string                            { return "policy-mock" }
+func (w *policyTestWorker) StartThread(context.Context) (string, error) { return "thr_pol", nil }
+func (w *policyTestWorker) ResumeThread(context.Context, string) error  { return nil }
 func (w *policyTestWorker) ForkThread(context.Context, string) (string, error) {
 	return "thr_fork", nil
 }

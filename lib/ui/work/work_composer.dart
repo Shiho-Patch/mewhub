@@ -85,6 +85,7 @@ class WorkComposer extends StatefulWidget {
     this.onReasoningChanged,
     this.executionTier = WorkExecutionTier.standard,
     this.onExecutionTierChanged,
+    this.onReasoningAndTierChanged,
     this.pendingAttachments = const <WorkComposerAttachment>[],
     this.onPickAttachment,
     this.onRemoveAttachment,
@@ -129,6 +130,7 @@ class WorkComposer extends StatefulWidget {
   final ValueChanged<WorkReasoningEffort>? onReasoningChanged;
   final WorkExecutionTier executionTier;
   final ValueChanged<WorkExecutionTier>? onExecutionTierChanged;
+  final void Function(WorkReasoningEffort effort, WorkExecutionTier tier)? onReasoningAndTierChanged;
   final List<WorkComposerAttachment> pendingAttachments;
   final VoidCallback? onPickAttachment;
   final ValueChanged<String>? onRemoveAttachment;
@@ -536,7 +538,13 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
       unawaited(_dispatchSlashDirect('/${cmd.name}'));
       return;
     }
-    setText('/${cmd.name} ');
+    final existing = _text.text.trim();
+    final hasNonSlashDraft = existing.isNotEmpty && !existing.startsWith('/');
+    if (hasNonSlashDraft) {
+      setText('/${cmd.name} $existing');
+    } else {
+      setText('/${cmd.name} ');
+    }
   }
 
   void _acceptMention(_ActiveToken token, String selectedPath) {
@@ -959,11 +967,19 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
                         tint: isUltra ? _kUltraAccent : scheme.tertiary,
                         title: null,
                         maxPopoverWidth: 268,
-                        onChanged: (widget.onReasoningChanged == null && widget.onExecutionTierChanged == null)
+                        onChanged:
+                            (widget.onReasoningAndTierChanged == null &&
+                                widget.onReasoningChanged == null &&
+                                widget.onExecutionTierChanged == null)
                             ? null
                             : (effort) {
-                                widget.onReasoningChanged?.call(effort);
-                                widget.onExecutionTierChanged?.call(effort.impliedExecutionTier);
+                                final tier = effort.impliedExecutionTier;
+                                if (widget.onReasoningAndTierChanged != null) {
+                                  widget.onReasoningAndTierChanged!(effort, tier);
+                                } else {
+                                  widget.onReasoningChanged?.call(effort);
+                                  widget.onExecutionTierChanged?.call(tier);
+                                }
                               },
                       ),
                       const SizedBox(width: 6),

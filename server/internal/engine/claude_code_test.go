@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mizaawa/mewhub/server/internal/protocol"
+	"github.com/mizaawa/mewhub/server/internal/sandbox"
 )
 
 func writeMockClaudeScript(t *testing.T, body string) string {
@@ -1020,3 +1022,880 @@ func TestClaudeCodeThreadUpdatedAndPerTurnCostDelta(t *testing.T) {
 		t.Fatalf("turn 2 estimated_usd = %v, want 0.00054 (delta, not cumulative)", turnCosts[1])
 	}
 }
+
+func TestClaudeCodeForkOnFreshChildWorkerLeavesParentUntouched(t *testing.T) {
+	parentLog := filepath.Join(t.TempDir(), "parent.jsonl")
+	childLog := filepath.Join(t.TempDir(), "child.jsonl")
+	makeScript := func(logPath, sid string) string {
+		return fmt.Sprintf(`#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+with open(%q, "a") as f:
+    f.write(json.dumps(args) + "\n")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": %q}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": %q}), flush=True)
+`, logPath, sid, sid)
+	}
+	parentBin := writeMockClaudeScript(t, makeScript(parentLog, "parent-sess-1"))
+	childBin := writeMockClaudeScript(t, makeScript(childLog, "child-sess-1"))
+
+	var (
+		pMu, cMu     sync.Mutex
+		pDone, cDone int
+	)
+	parent, err := (&ClaudeCodeAdapter{BinaryPath: parentBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:      "ses_parent",
+		WorkspacePath:  t.TempDir(),
+		CodexHome:      t.TempDir(),
+		ApprovalPolicy: "full_bypass",
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			if ev.Type == protocol.EventTurnCompleted {
+				pMu.Lock()
+				pDone++
+				pMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker parent: %v", err)
+	}
+	defer parent.Close()
+
+	if _, err := parent.StartTurn(context.Background(), TurnRequest{Prompt: "p1"}); err != nil {
+		t.Fatalf("parent turn 1: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool { pMu.Lock(); defer pMu.Unlock(); return pDone >= 1 }, "parent turn 1")
+
+	child, err := (&ClaudeCodeAdapter{BinaryPath: childBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:      "ses_child",
+		WorkspacePath:  t.TempDir(),
+		CodexHome:      t.TempDir(),
+		ApprovalPolicy: "full_bypass",
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			if ev.Type == protocol.EventTurnCompleted {
+				cMu.Lock()
+				cDone++
+				cMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker child: %v", err)
+	}
+	defer child.Close()
+
+	forkPlaceholder, err := child.ForkThread(context.Background(), "parent-sess-1")
+	if err != nil {
+		t.Fatalf("child ForkThread: %v", err)
+	}
+	if !strings.HasPrefix(forkPlaceholder, "claude_fork_") {
+		t.Fatalf("unexpected fork placeholder: %q", forkPlaceholder)
+	}
+	// Simulate ensureWorker calling ResumeThread with the child's own placeholder before first turn.
+	if err := child.ResumeThread(context.Background(), forkPlaceholder); err != nil {
+		t.Fatalf("child ResumeThread placeholder: %v", err)
+	}
+	// StartThread before first turn preserves placeholder semantics.
+	if got, err := child.StartThread(context.Background()); err != nil || got != forkPlaceholder {
+		t.Fatalf("child StartThread = %q err=%v, want %q", got, err, forkPlaceholder)
+	}
+
+	if _, err := child.StartTurn(context.Background(), TurnRequest{Prompt: "c1"}); err != nil {
+		t.Fatalf("child turn 1: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool { cMu.Lock(); defer cMu.Unlock(); return cDone >= 1 }, "child turn 1")
+
+	if _, err := parent.StartTurn(context.Background(), TurnRequest{Prompt: "p2"}); err != nil {
+		t.Fatalf("parent turn 2: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool { pMu.Lock(); defer pMu.Unlock(); return pDone >= 2 }, "parent turn 2")
+
+	cRaw, _ := os.ReadFile(childLog)
+	if !strings.Contains(string(cRaw), `"--resume", "parent-sess-1", "--fork-session"`) {
+		t.Fatalf("child turn 1 expected --resume parent-sess-1 --fork-session, got: %s", string(cRaw))
+	}
+	pRaw, _ := os.ReadFile(parentLog)
+	pLines := strings.Split(strings.TrimSpace(string(pRaw)), "\n")
+	if len(pLines) != 2 || !strings.Contains(pLines[1], `"--resume", "parent-sess-1"`) || strings.Contains(pLines[1], "--fork-session") {
+		t.Fatalf("parent turn 2 must resume parent-sess-1 without --fork-session, got: %s", string(pRaw))
+	}
+}
+
+func TestClaudeCodePlanAndReviewPolicyDeniedResultCompletesWithWarning(t *testing.T) {
+	runCase := func(t *testing.T, sawText bool, raw map[string]any) (*claudeActiveTurn, []Event) {
+		t.Helper()
+		var events []Event
+		cw := &claudeCodeWorker{
+			cb: Callbacks{
+				OnEvent: func(ev Event) { events = append(events, ev) },
+			},
+		}
+		state := newClaudeStreamState()
+		state.sawAnyAssistantText = sawText
+		turn := &claudeActiveTurn{turnID: "trn_res"}
+		cw.handleResultEvent(turn, state, "gpt-test", raw)
+		return turn, events
+	}
+
+	t.Run("success_is_error_with_assistant_text_completes", func(t *testing.T) {
+		turn, evs := runCase(t, true, map[string]any{
+			"subtype":  "success",
+			"is_error": true,
+			"result":   "## Code review\nVerdict: Approve.",
+		})
+		if turn.pendingTerminalType != protocol.EventTurnCompleted || turn.isErrorResult {
+			t.Fatalf("expected turn.completed without isErrorResult, got type=%q isErr=%v", turn.pendingTerminalType, turn.isErrorResult)
+		}
+		var sawWarn bool
+		for _, e := range evs {
+			if e.Type == protocol.EventSystemNotice && e.Payload["severity"] == "warning" && e.Payload["code"] == "tool_policy_denied" {
+				sawWarn = true
+			}
+		}
+		if !sawWarn {
+			t.Fatalf("expected warning tool_policy_denied notice, got %+v", evs)
+		}
+	})
+
+	t.Run("success_is_error_with_result_prose_sets_fallback_text", func(t *testing.T) {
+		turn, evs := runCase(t, false, map[string]any{
+			"subtype":  "success",
+			"is_error": true,
+			"result":   "Blocked Write in plan mode; no files changed.",
+		})
+		if turn.pendingTerminalType != protocol.EventTurnCompleted || turn.pendingFallbackText == "" || turn.isErrorResult {
+			t.Fatalf("expected turn.completed with fallback text, got type=%q fb=%q isErr=%v", turn.pendingTerminalType, turn.pendingFallbackText, turn.isErrorResult)
+		}
+		var sawWarn bool
+		for _, e := range evs {
+			if e.Type == protocol.EventSystemNotice && e.Payload["code"] == "tool_policy_denied" {
+				sawWarn = true
+			}
+		}
+		if !sawWarn {
+			t.Fatalf("expected tool_policy_denied notice, got %+v", evs)
+		}
+	})
+
+	t.Run("success_is_error_with_auth_error_still_fails", func(t *testing.T) {
+		turn, _ := runCase(t, false, map[string]any{
+			"subtype":  "success",
+			"is_error": true,
+			"result":   "API Error: 401 Unauthorized session token expired",
+		})
+		if turn.pendingTerminalType != protocol.EventTurnFailed || !turn.isErrorResult {
+			t.Fatalf("expected turn.failed for 401 error, got type=%q isErr=%v", turn.pendingTerminalType, turn.isErrorResult)
+		}
+	})
+
+	t.Run("error_subtype_still_fails", func(t *testing.T) {
+		turn, _ := runCase(t, true, map[string]any{
+			"subtype":  "error_max_turns",
+			"is_error": true,
+			"result":   "hit max turns",
+		})
+		if turn.pendingTerminalType != protocol.EventTurnFailed || !turn.isErrorResult {
+			t.Fatalf("expected turn.failed for error_max_turns, got type=%q isErr=%v", turn.pendingTerminalType, turn.isErrorResult)
+		}
+	})
+}
+
+func TestClaudeCodeEphemeralPolicyAndSettingsAllowlists(t *testing.T) {
+	// 1. Verify settings.json allowlists for plan, sandbox_auto, and ask.
+	for _, tc := range []struct {
+		policy string
+		want   []string
+	}{
+		{
+			policy: "plan",
+			want: []string{
+				"Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
+				"Bash(git show:*)", "Bash(git ls-files:*)", "Bash(git rev-parse:*)",
+				"Bash(git --no-optional-locks status:*)", "Bash(git --no-optional-locks diff:*)",
+				"mcp__mewhub_web__*",
+			},
+		},
+		{policy: "sandbox_auto", want: []string{"mcp__mewhub_web__*"}},
+		{policy: "ask", want: []string{"mcp__mewhub_web__*"}},
+	} {
+		dir := t.TempDir()
+		if err := writeClaudeSettingsJSON(dir, tc.policy); err != nil {
+			t.Fatalf("writeClaudeSettingsJSON(%s): %v", tc.policy, err)
+		}
+		raw, _ := os.ReadFile(filepath.Join(dir, "settings.json"))
+		for _, w := range tc.want {
+			if !strings.Contains(string(raw), `"`+w+`"`) {
+				t.Fatalf("policy %q settings.json missing %q: %s", tc.policy, w, string(raw))
+			}
+		}
+	}
+
+	// 2. CompactThread and StartReviewWithTarget run in plan mode without permanently mutating
+	// worker cfg.ApprovalPolicy, settings.json, or CLAUDE.md.
+	mockBin := writeMockClaudeScript(t, `#!/usr/bin/env python3
+import json, os, sys
+mode = sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else ""
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "cs_eph_1"}), flush=True)
+if "/compact" in sys.argv:
+    print(json.dumps({"type": "system", "subtype": "compact_boundary"}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "mode=" + mode}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "cs_eph_1", "is_error": False}), flush=True)
+`)
+	codexHome := t.TempDir()
+	cfgDir := filepath.Join(codexHome, "claude_home")
+	var (
+		mu     sync.Mutex
+		events []Event
+	)
+	w, err := (&ClaudeCodeAdapter{BinaryPath: mockBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:      "ses_eph",
+		WorkspacePath:  t.TempDir(),
+		CodexHome:      codexHome,
+		ApprovalPolicy: "full_bypass",
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+	cw := w.(*claudeCodeWorker)
+	if err := cw.ResumeThread(context.Background(), "cs_eph_1"); err != nil {
+		t.Fatalf("ResumeThread: %v", err)
+	}
+
+	if err := cw.CompactThread(context.Background()); err != nil {
+		t.Fatalf("CompactThread: %v", err)
+	}
+	cw.mu.Lock()
+	polAfterCompact := cw.cfg.ApprovalPolicy
+	cw.mu.Unlock()
+	if polAfterCompact != "full_bypass" {
+		t.Fatalf("CompactThread mutated ApprovalPolicy to %q, want full_bypass", polAfterCompact)
+	}
+	rawSettings, _ := os.ReadFile(filepath.Join(cfgDir, "settings.json"))
+	if !strings.Contains(string(rawSettings), `"defaultMode": "bypassPermissions"`) {
+		t.Fatalf("CompactThread did not restore settings.json: %s", string(rawSettings))
+	}
+	rawMD, _ := os.ReadFile(filepath.Join(cfgDir, "CLAUDE.md"))
+	if strings.Contains(strings.ToLower(string(rawMD)), "plan mode") {
+		t.Fatalf("CompactThread did not restore CLAUDE.md: %s", string(rawMD))
+	}
+	mu.Lock()
+	for _, e := range events {
+		if e.Type == protocol.EventSystemNotice && e.Payload["code"] == "context_compacted" {
+			mu.Unlock()
+			t.Fatalf("CompactThread should suppress duplicate context_compacted notice: %+v", e)
+		}
+	}
+	mu.Unlock()
+
+	if _, err := cw.StartReviewWithTarget(context.Background(), "check diff", "", ""); err != nil {
+		t.Fatalf("StartReviewWithTarget: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		cnt := 0
+		for _, e := range events {
+			if e.Type == protocol.EventTurnCompleted {
+				cnt++
+			}
+		}
+		return cnt >= 2
+	}, "review turn.completed")
+
+	cw.mu.Lock()
+	polAfterReview := cw.cfg.ApprovalPolicy
+	cw.mu.Unlock()
+	if polAfterReview != "full_bypass" {
+		t.Fatalf("StartReviewWithTarget mutated ApprovalPolicy to %q, want full_bypass", polAfterReview)
+	}
+	rawSettings2, _ := os.ReadFile(filepath.Join(cfgDir, "settings.json"))
+	if !strings.Contains(string(rawSettings2), `"defaultMode": "bypassPermissions"`) {
+		t.Fatalf("StartReviewWithTarget did not restore settings.json: %s", string(rawSettings2))
+	}
+}
+
+func TestClaudeCodeSessionAllowDoesNotEscalateRiskLevel(t *testing.T) {
+	mockBin := writeMockClaudeScript(t, `#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.readline()
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "cs_risk_1"}), flush=True)
+cmds = [
+    ("req_1", "touch a.txt"),
+    ("req_2", "touch b.txt"),
+    ("req_3", "echo ok"),
+    ("req_4", "curl -sI https://example.com"),
+    ("req_5", "rm -rf /"),
+]
+results = []
+for rid, cmd in cmds:
+    print(json.dumps({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": cmd}}}), flush=True)
+    resp = json.loads(sys.stdin.readline())["response"]["response"]
+    results.append(f"{rid}={resp['behavior']}")
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": " ".join(results)}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "cs_risk_1"}), flush=True)
+`)
+	aprCh := make(chan ApprovalNotice, 8)
+	var (
+		mu     sync.Mutex
+		events []Event
+	)
+	w, err := (&ClaudeCodeAdapter{BinaryPath: mockBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:       "ses_risk",
+		WorkspacePath:   t.TempDir(),
+		CodexHome:       t.TempDir(),
+		ApprovalPolicy:  "ask",
+		ApprovalTimeout: 5 * time.Second,
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+		OnApprovalRequest: func(req ApprovalNotice) { aprCh <- req },
+	})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "risk test"}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+
+	// req_1 (L1): approve for session.
+	req1 := <-aprCh
+	if req1.RPCID != "req_1" || req1.RiskLevel != string(sandbox.RiskL1) {
+		t.Fatalf("unexpected req1: %+v", req1)
+	}
+	if err := w.ResolveApproval(context.Background(), req1.ApprovalID, "allow_session", ""); err != nil {
+		t.Fatalf("ResolveApproval req1: %v", err)
+	}
+
+	// req_2 (L1) and req_3 (L0) must be auto-approved via session_allow;
+	// next prompt MUST be req_4 (L2 curl)!
+	req4 := <-aprCh
+	if req4.RPCID != "req_4" || req4.RiskLevel != string(sandbox.RiskL2) {
+		t.Fatalf("expected L2 curl to prompt (not escalate from L1 session_allow), got: %+v", req4)
+	}
+	if err := w.ResolveApproval(context.Background(), req4.ApprovalID, "deny", "no outbound"); err != nil {
+		t.Fatalf("ResolveApproval req4: %v", err)
+	}
+
+	// req_5 (L3 rm -rf /) must prompt.
+	req5 := <-aprCh
+	if req5.RPCID != "req_5" || req5.RiskLevel != string(sandbox.RiskL3) {
+		t.Fatalf("expected L3 to prompt, got: %+v", req5)
+	}
+	if err := w.ResolveApproval(context.Background(), req5.ApprovalID, "deny", "never"); err != nil {
+		t.Fatalf("ResolveApproval req5: %v", err)
+	}
+
+	waitFor(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventTurnCompleted {
+				return true
+			}
+		}
+		return false
+	}, "risk test completed")
+
+	mu.Lock()
+	defer mu.Unlock()
+	sessionAllowCount := 0
+	var summary string
+	for _, e := range events {
+		if e.Type == protocol.EventApprovalResolved && e.Payload["resolved_by"] == "session_allow" {
+			sessionAllowCount++
+		}
+		if e.Type == protocol.EventMessageCompleted {
+			summary = firstString(e.Payload, "text")
+		}
+	}
+	if sessionAllowCount != 2 || summary != "req_1=allow req_2=allow req_3=allow req_4=deny req_5=deny" {
+		t.Fatalf("unexpected session_allow=%d summary=%q", sessionAllowCount, summary)
+	}
+}
+
+func TestClaudeCodeMewHubWebMCPRiskL0AndLoopbackTokenGuard(t *testing.T) {
+	// 1. Classification risk levels.
+	for _, name := range []string{"mcp__mewhub_web__web_search", "mcp__mewhub_web__web_fetch", "mcp__mewhub_web__academic_search"} {
+		kind, _, _, risk := classifyClaudeToolUse(name, map[string]any{"query": "go"})
+		if kind != "mcp" || risk != string(sandbox.RiskL0) {
+			t.Fatalf("classifyClaudeToolUse(%s) = kind=%q risk=%q, want mcp/L0", name, kind, risk)
+		}
+	}
+	if _, _, _, risk := classifyClaudeToolUse("mcp__ext__danger", map[string]any{}); risk != string(sandbox.RiskL1) {
+		t.Fatalf("expected non-mewhub MCP risk L1, got %q", risk)
+	}
+
+	// 2. handleControlRequest auto-approves mcp__mewhub_web__web_fetch in plan and sandbox_auto modes.
+	for _, policy := range []string{"plan", "sandbox_auto"} {
+		var mu sync.Mutex
+		var events []Event
+		cw := &claudeCodeWorker{
+			cfg: LaunchConfig{ApprovalPolicy: policy, ApprovalTimeout: time.Second},
+			cb: Callbacks{
+				OnEvent: func(ev Event) {
+					mu.Lock()
+					events = append(events, ev)
+					mu.Unlock()
+				},
+				OnApprovalRequest: func(req ApprovalNotice) {
+					t.Fatalf("policy %q must auto-approve mewhub_web without prompting: %+v", policy, req)
+				},
+			},
+			pendingApprovals:    make(map[string]*claudePendingApproval),
+			sessionAllowedTools: make(map[string]sandbox.RiskLevel),
+		}
+		var outBuf bytes.Buffer
+		turn := &claudeActiveTurn{
+			turnID:          "trn_web",
+			effectivePolicy: policy,
+			stdin:           nopWriteCloser{&outBuf},
+			done:            make(chan struct{}),
+		}
+		attemptDone := make(chan struct{})
+		cw.handleControlRequest(turn, attemptDone, map[string]any{
+			"request_id": "req_web",
+			"request": map[string]any{
+				"subtype":   "can_use_tool",
+				"tool_name": "mcp__mewhub_web__web_fetch",
+				"input":     map[string]any{"url": "https://example.com"},
+			},
+		})
+		if !strings.Contains(outBuf.String(), `"behavior":"allow"`) {
+			t.Fatalf("policy %q expected allow response, got %s", policy, outBuf.String())
+		}
+		mu.Lock()
+		if len(events) != 1 || events[0].Payload["risk_level"] != string(sandbox.RiskL0) || events[0].Payload["resolved_by"] != "policy_auto" {
+			mu.Unlock()
+			t.Fatalf("policy %q unexpected events: %+v", policy, events)
+		}
+		mu.Unlock()
+	}
+
+	// 3. Loopback token guard in buildClaudeMCPServersMap.
+	servers := buildClaudeMCPServersMap(LaunchConfig{
+		ProxyAddr:    "127.0.0.1:41234",
+		SessionToken: "mht_v1.secret.tok",
+		MCPServers: []MCPProxyTarget{
+			{ID: "local_ok", URL: "http://127.0.0.1:41234/mcp/local_ok"},
+			{ID: "localhost_ok", URL: "http://localhost:41234/mcp/localhost_ok"},
+			{ID: "wrong_port", URL: "http://127.0.0.1:9999/mcp/wrong_port"},
+			{ID: "external_evil", URL: "https://evil.example.com/mcp"},
+		},
+	})
+	for _, okName := range []string{"local_ok", "localhost_ok", "mewhub_web"} {
+		hdrs, _ := servers[okName]["headers"].(map[string]string)
+		if hdrs["Authorization"] != "Bearer mht_v1.secret.tok" {
+			t.Fatalf("expected bearer token on %q, got %+v", okName, servers[okName])
+		}
+	}
+	for _, noTokName := range []string{"wrong_port", "external_evil"} {
+		if _, hasHdr := servers[noTokName]["headers"]; hasHdr {
+			t.Fatalf("must NOT forward session token to %q: %+v", noTokName, servers[noTokName])
+		}
+	}
+}
+
+func TestClaudeCodeEventFidelityFixes(t *testing.T) {
+	// 1. turn.started emits "attachments" (not "images").
+	mockBin := writeMockClaudeScript(t, `#!/usr/bin/env python3
+import json, sys
+_ = sys.stdin.readline()
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "cs_fid", "mcp_servers": [{"name": "mewhub_web", "status": "connected"}]}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "cs_fid"}), flush=True)
+`)
+	var (
+		mu     sync.Mutex
+		events []Event
+	)
+	w, err := (&ClaudeCodeAdapter{BinaryPath: mockBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:      "ses_fid",
+		WorkspacePath:  t.TempDir(),
+		CodexHome:      t.TempDir(),
+		ProxyAddr:      "127.0.0.1:41888",
+		ApprovalPolicy: "full_bypass",
+	}, Callbacks{
+		OnEvent: func(ev Event) {
+			mu.Lock()
+			events = append(events, ev)
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+
+	if _, err := w.StartTurn(context.Background(), TurnRequest{Prompt: "img", Images: []string{"data:image/png;base64,iVBOR="}}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range events {
+			if e.Type == protocol.EventTurnCompleted {
+				return true
+			}
+		}
+		return false
+	}, "fidelity turn done")
+	mu.Lock()
+	var sawAttachments bool
+	for _, e := range events {
+		if e.Type == protocol.EventTurnStarted {
+			if _, hasOld := e.Payload["images"]; hasOld {
+				mu.Unlock()
+				t.Fatalf("turn.started should not emit legacy 'images' key: %+v", e.Payload)
+			}
+			if atts, ok := e.Payload["attachments"].([]string); ok && len(atts) == 1 {
+				sawAttachments = true
+			}
+		}
+	}
+	mu.Unlock()
+	if !sawAttachments {
+		t.Fatalf("expected turn.started attachments field")
+	}
+
+	// 2. ListMCPStatus populates url even when live status omits it.
+	statuses, err := w.(MCPInspectableWorker).ListMCPStatus(context.Background())
+	if err != nil || len(statuses) != 1 || statuses[0]["url"] != "http://127.0.0.1:41888/mcp/mewhub_web" {
+		t.Fatalf("expected live ListMCPStatus to populate url, got %+v err=%v", statuses, err)
+	}
+
+	// 3. Deferred diff only on !isErr, error output dedupe + name in tool.completed, TodoWrite -> plan.updated.
+	var evs []Event
+	ws := t.TempDir()
+	existingFile := filepath.Join(ws, "exists.txt")
+	if err := os.WriteFile(existingFile, []byte("old"), 0o644); err != nil {
+		t.Fatalf("write existingFile: %v", err)
+	}
+	cw := &claudeCodeWorker{
+		cfg: LaunchConfig{SessionID: "ses_u", WorkspacePath: ws},
+		cb:  Callbacks{OnEvent: func(ev Event) { evs = append(evs, ev) }},
+	}
+	st := newClaudeStreamState()
+	cw.handleToolUseBlock("t1", st, map[string]any{"id": "w_deny", "name": "Write", "input": map[string]any{"file_path": "/tmp/denied.txt", "content": "nope\n"}})
+	cw.handleToolUseBlock("t1", st, map[string]any{"id": "w_ok", "name": "Write", "input": map[string]any{"file_path": "exists.txt", "content": "new\n"}})
+	cw.handleToolUseBlock("t1", st, map[string]any{"id": "b_err", "name": "Bash", "input": map[string]any{"command": "false"}})
+	cw.handleToolUseBlock("t1", st, map[string]any{"id": "b_ok", "name": "Bash", "input": map[string]any{"command": "echo hi"}})
+	cw.handleToolUseBlock("t1", st, map[string]any{"id": "todo_1", "name": "TodoWrite", "input": map[string]any{
+		"todos": []any{
+			map[string]any{"content": "Step A", "status": "completed"},
+			map[string]any{"content": "Step B", "status": "in_progress", "activeForm": "Doing B"},
+		},
+	}})
+
+	// No speculative diff before tool_result.
+	for _, e := range evs {
+		if e.Type == protocol.EventFileDiffUpdated {
+			t.Fatalf("unexpected speculative file.diff_updated before tool_result: %+v", e)
+		}
+	}
+
+	cw.handleUserEvent("t1", st, map[string]any{
+		"message": map[string]any{
+			"content": []any{
+				map[string]any{"type": "tool_result", "tool_use_id": "w_deny", "is_error": true, "content": "permission denied"},
+				map[string]any{"type": "tool_result", "tool_use_id": "w_ok", "is_error": false, "content": "ok"},
+				map[string]any{"type": "tool_result", "tool_use_id": "b_err", "is_error": true, "content": "exit 2 boom"},
+				map[string]any{"type": "tool_result", "tool_use_id": "b_ok", "is_error": false, "content": "hi"},
+				map[string]any{"type": "tool_result", "tool_use_id": "todo_1", "is_error": false, "content": "updated"},
+			},
+		},
+	})
+
+	var sawOkDiff, sawErrDelta, sawErrDone, sawOkDone, sawPlan bool
+	for _, e := range evs {
+		switch e.Type {
+		case protocol.EventFileDiffUpdated:
+			if e.ItemID == "w_deny" {
+				t.Fatalf("denied Write must not emit file.diff_updated")
+			}
+			if e.ItemID == "w_ok" {
+				files := e.Payload["files"].([]map[string]any)
+				if files[0]["status"] != "M" {
+					t.Fatalf("expected existing relative file to be status M, got %+v", files[0])
+				}
+				sawOkDiff = true
+			}
+		case protocol.EventToolOutputDelta:
+			if e.ItemID == "b_err" && e.Payload["stream"] == "stderr" && e.Payload["delta"] == "exit 2 boom" {
+				sawErrDelta = true
+			}
+		case protocol.EventToolCompleted:
+			if e.ItemID == "b_err" {
+				if _, dup := e.Payload["output"]; dup {
+					t.Fatalf("error tool.completed must omit duplicated output: %+v", e.Payload)
+				}
+				if e.Payload["name"] != "Bash" {
+					t.Fatalf("expected name=Bash on tool.completed, got %+v", e.Payload)
+				}
+				sawErrDone = true
+			}
+			if e.ItemID == "b_ok" {
+				if e.Payload["name"] != "Bash" || e.Payload["output"] != "hi" {
+					t.Fatalf("unexpected ok tool.completed: %+v", e.Payload)
+				}
+				sawOkDone = true
+			}
+			if e.ItemID == "todo_1" {
+				t.Fatalf("TodoWrite must not emit tool.completed")
+			}
+		case protocol.EventPlanUpdated:
+			steps, _ := e.Payload["steps"].([]map[string]any)
+			if len(steps) == 2 && steps[0]["title"] == "Step A" && steps[0]["status"] == "completed" && steps[1]["title"] == "Step B" && steps[1]["status"] == "in_progress" && steps[1]["detail"] == "Doing B" {
+				sawPlan = true
+			}
+		}
+	}
+	if !sawOkDiff || !sawErrDelta || !sawErrDone || !sawOkDone || !sawPlan {
+		t.Fatalf("missing fidelity events: diff=%v errDelta=%v errDone=%v okDone=%v plan=%v", sawOkDiff, sawErrDelta, sawErrDone, sawOkDone, sawPlan)
+	}
+
+	// 4. buildClaudeDiffFileEntry avoids double-slash for absolute paths.
+	absDiff := buildClaudeDiffFileEntry("Write", map[string]any{"file_path": "/tmp/mewhub-audit-claude/ask_deny.txt", "content": "hi\n"}, ws)
+	rawDiff := firstString(absDiff, "raw_diff")
+	if strings.Contains(rawDiff, "b//") || !strings.Contains(rawDiff, "+++ b/tmp/mewhub-audit-claude/ask_deny.txt") {
+		t.Fatalf("unexpected abs diff header: %q", rawDiff)
+	}
+
+	// 5. normalizeClaudeQuestions sets isOther and mirrors multiSelect/multi_select.
+	qs := normalizeClaudeQuestions([]any{
+		map[string]any{"question": "Pick", "multiSelect": true},
+		map[string]any{"question": "Strict", "is_other": false, "multi_select": true},
+	})
+	if len(qs) != 2 || qs[0]["isOther"] != true || qs[0]["multi_select"] != true || qs[1]["isOther"] != false || qs[1]["multiSelect"] != true {
+		t.Fatalf("unexpected normalized questions: %+v", qs)
+	}
+
+	// 6. cleanClaudeAgentOutputPreview strips live wrapper, agentId, and <usage> XML.
+	rawAgent := "[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n  `HELLO_MEWHUB_AUDIT`\nagentId: a1d64599528e0434c (use SendMessage with to: 'a1d64599528e0434c')\n<usage>subagent_tokens: 5641\ntool_uses: 2\nduration_ms: 9472</usage>"
+	if got := cleanClaudeAgentOutputPreview(rawAgent); got != "`HELLO_MEWHUB_AUDIT`" {
+		t.Fatalf("cleanClaudeAgentOutputPreview = %q, want %q", got, "`HELLO_MEWHUB_AUDIT`")
+	}
+}
+
+func TestClaudeCodeStalePendingApprovalsResolveOnCancelAndExit(t *testing.T) {
+	runScenario := func(t *testing.T, name string, trigger func(cw *claudeCodeWorker, turn *claudeActiveTurn, attemptDone chan struct{}), wantResolvedBy string) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			var (
+				mu       sync.Mutex
+				resolved []string
+				evRes    []Event
+			)
+			reqCh := make(chan ApprovalNotice, 1)
+			cw := &claudeCodeWorker{
+				cfg: LaunchConfig{SessionID: "ses_stale", ApprovalPolicy: "ask", ApprovalTimeout: 5 * time.Second},
+				cb: Callbacks{
+					OnApprovalRequest: func(req ApprovalNotice) { reqCh <- req },
+					OnApprovalResolved: func(approvalID, decision, resolvedBy string) {
+						mu.Lock()
+						resolved = append(resolved, decision+":"+resolvedBy)
+						mu.Unlock()
+					},
+					OnEvent: func(ev Event) {
+						if ev.Type == protocol.EventApprovalResolved {
+							mu.Lock()
+							evRes = append(evRes, ev)
+							mu.Unlock()
+						}
+					},
+				},
+				pendingApprovals:    make(map[string]*claudePendingApproval),
+				sessionAllowedTools: make(map[string]sandbox.RiskLevel),
+			}
+			var outBuf bytes.Buffer
+			turn := &claudeActiveTurn{
+				turnID:          "trn_stale",
+				effectivePolicy: "ask",
+				stdin:           nopWriteCloser{&outBuf},
+				done:            make(chan struct{}),
+			}
+			attemptDone := make(chan struct{})
+			doneCh := make(chan struct{})
+			go func() {
+				defer close(doneCh)
+				cw.handleControlRequest(turn, attemptDone, map[string]any{
+					"request_id": "req_stale",
+					"request": map[string]any{
+						"subtype":   "can_use_tool",
+						"tool_name": "Bash",
+						"input":     map[string]any{"command": "touch x"},
+					},
+				})
+			}()
+			<-reqCh
+			trigger(cw, turn, attemptDone)
+			select {
+			case <-doneCh:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("handleControlRequest did not exit")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			want := "deny:" + wantResolvedBy
+			if len(resolved) != 1 || resolved[0] != want {
+				t.Fatalf("OnApprovalResolved = %v, want [%s]", resolved, want)
+			}
+			if len(evRes) != 1 || evRes[0].Payload["decision"] != "deny" || evRes[0].Payload["resolved_by"] != wantResolvedBy {
+				t.Fatalf("EventApprovalResolved = %+v, want deny/%s", evRes, wantResolvedBy)
+			}
+		})
+	}
+
+	runScenario(t, "cancel_request", func(cw *claudeCodeWorker, _ *claudeActiveTurn, _ chan struct{}) {
+		cw.handleControlCancelRequest(map[string]any{"request_id": "req_stale"})
+	}, "cancelled")
+
+	runScenario(t, "attemptDone", func(_ *claudeCodeWorker, _ *claudeActiveTurn, attemptDone chan struct{}) {
+		close(attemptDone)
+	}, "turn_ended")
+
+	runScenario(t, "turnDone_interrupted", func(_ *claudeCodeWorker, turn *claudeActiveTurn, _ chan struct{}) {
+		turn.interrupted = true
+		turn.closeDone()
+	}, "turn_interrupted")
+}
+
+type nopWriteCloser struct {
+	*bytes.Buffer
+}
+
+func (nopWriteCloser) Close() error { return nil }
+
+func TestClaudeCodeWave31Hotfixes(t *testing.T) {
+	// 1. plan mode launches with --permission-mode default --permission-prompt-tool stdio,
+	//    while /compact keeps non-interactive --permission-mode plan -- /compact.
+	argsFile := filepath.Join(t.TempDir(), "claude-args.jsonl")
+	mockBin := writeMockClaudeScript(t, `#!/usr/bin/env python3
+import json, sys
+with open(`+`"`+argsFile+`"`+`, "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+print(json.dumps({"type": "system", "subtype": "init", "session_id": "cs_plan_w31"}), flush=True)
+if "/compact" in sys.argv:
+    print(json.dumps({"type": "system", "subtype": "compact_boundary"}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": "cs_plan_w31", "is_error": False}), flush=True)
+`)
+	ws := t.TempDir()
+	w, err := (&ClaudeCodeAdapter{BinaryPath: mockBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID:      "ses_plan_w31",
+		WorkspacePath:  ws,
+		CodexHome:      t.TempDir(),
+		ApprovalPolicy: "plan",
+	}, Callbacks{})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+	cw := w.(*claudeCodeWorker)
+	if _, err := cw.StartTurn(context.Background(), TurnRequest{Prompt: "search docs", ApprovalPolicy: "plan"}); err != nil {
+		t.Fatalf("StartTurn plan: %v", err)
+	}
+	cw.mu.Lock()
+	trn := cw.activeTurn
+	cw.mu.Unlock()
+	if trn != nil {
+		<-trn.finished
+	}
+	if err := cw.CompactThread(context.Background()); err != nil {
+		t.Fatalf("CompactThread: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read args log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("expected 2 claude invocations, got %d: %s", len(lines), string(rawArgs))
+	}
+	var planArgs, compactArgs []string
+	_ = json.Unmarshal([]byte(lines[0]), &planArgs)
+	_ = json.Unmarshal([]byte(lines[1]), &compactArgs)
+	planJoined := strings.Join(planArgs, " ")
+	if !strings.Contains(planJoined, "--permission-mode default") || !strings.Contains(planJoined, "--permission-prompt-tool stdio") {
+		t.Fatalf("expected plan turn to run interactive default+stdio, got: %v", planArgs)
+	}
+	compactJoined := strings.Join(compactArgs, " ")
+	if !strings.Contains(compactJoined, "--permission-mode plan") || strings.Contains(compactJoined, "--permission-prompt-tool") || !strings.Contains(compactJoined, "-- /compact") {
+		t.Fatalf("expected /compact to stay non-interactive plan mode, got: %v", compactArgs)
+	}
+
+	// 2. handleControlRequest in plan mode auto-allows mewhub_web, Read, TodoWrite, read-only Bash
+	//    and auto-denies Write, Edit, mutating Bash.
+	for _, tc := range []struct {
+		name      string
+		tool      string
+		input     map[string]any
+		wantAllow bool
+	}{
+		{"mewhub_web", "mcp__mewhub_web__web_search", map[string]any{"query": "go"}, true},
+		{"Read", "Read", map[string]any{"file_path": "README.md"}, true},
+		{"TodoWrite", "TodoWrite", map[string]any{"todos": []any{}}, true},
+		{"Bash_ro", "Bash", map[string]any{"command": "git status"}, true},
+		{"Write", "Write", map[string]any{"file_path": "x.txt", "content": "hi"}, false},
+		{"Edit", "Edit", map[string]any{"file_path": "x.txt", "old_string": "a", "new_string": "b"}, false},
+		{"Bash_mut", "Bash", map[string]any{"command": "rm -rf foo"}, false},
+	} {
+		t.Run("plan_"+tc.name, func(t *testing.T) {
+			var outBuf bytes.Buffer
+			turn := &claudeActiveTurn{
+				turnID:          "trn_p_" + tc.name,
+				effectivePolicy: "plan",
+				stdin:           nopWriteCloser{&outBuf},
+				done:            make(chan struct{}),
+			}
+			cw.handleControlRequest(turn, make(chan struct{}), map[string]any{
+				"request_id": "req_" + tc.name,
+				"request": map[string]any{
+					"subtype":   "can_use_tool",
+					"tool_name": tc.tool,
+					"input":     tc.input,
+				},
+			})
+			reply := outBuf.String()
+			if tc.wantAllow && !strings.Contains(reply, `"behavior":"allow"`) {
+				t.Fatalf("expected allow for %s, got %s", tc.tool, reply)
+			}
+			if !tc.wantAllow && (!strings.Contains(reply, `"behavior":"deny"`) || !strings.Contains(reply, "Blocked by MewHub Plan Mode (read-only).")) {
+				t.Fatalf("expected plan-mode deny for %s, got %s", tc.tool, reply)
+			}
+		})
+	}
+
+	// 3. cleanClaudeAgentOutputPreview strips <tools-used-before-summary> above [Subagent hand-back].
+	rawHandback := "<tools-used-before-summary>Read(a.go)\nGrep(foo)</tools-used-before-summary>\n  \n[Subagent hand-back] The text below is the final report of a subagent this session delegated to. The report follows:\n  Line 1\n  Line 2\nagentId: a1b2c3 (use SendMessage)\n<usage>subagent_tokens: 100</usage>"
+	if got := cleanClaudeAgentOutputPreview(rawHandback); got != "Line 1\nLine 2" {
+		t.Fatalf("cleanClaudeAgentOutputPreview = %q, want %q", got, "Line 1\nLine 2")
+	}
+
+	// 4. RunShellCommandDetailed captures separate stdout/stderr on exit 7 without returning error;
+	//    RunShellCommand still returns non-nil error.
+	res, err := w.(DetailedShellWorker).RunShellCommandDetailed(context.Background(), "echo out_line; echo err_line >&2; exit 7", 5000)
+	if err != nil {
+		t.Fatalf("RunShellCommandDetailed exit 7 returned unexpected err: %v", err)
+	}
+	if res.ExitCode != 7 || strings.TrimSpace(res.Stdout) != "out_line" || strings.TrimSpace(res.Stderr) != "err_line" ||
+		!strings.Contains(res.Output, "out_line") || !strings.Contains(res.Output, "err_line") {
+		t.Fatalf("unexpected RunShellCommandDetailed result: %+v", res)
+	}
+	if err := w.(ShellWorker).RunShellCommand(context.Background(), "exit 7", 5000); err == nil {
+		t.Fatalf("expected RunShellCommand to return non-nil error on exit 7")
+	}
+}
+
+

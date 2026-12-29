@@ -159,7 +159,7 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
 
   Future<void> _downloadActiveFile(WorkDiffFile file) async {
     final cb = widget.onDownloadFile;
-    if (cb == null || _downloading || file.status.toUpperCase() == 'D') return;
+    if (cb == null || _downloading || normalizeWorkDiffStatus(file.status) == 'D') return;
     setState(() => _downloading = true);
     try {
       await cb(file.path);
@@ -360,7 +360,7 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
                 onSelectionChanged: (set) => setState(() => _mode = set.first),
               ),
               const Spacer(),
-              if (widget.onDownloadFile != null && file != null && file.status.toUpperCase() != 'D')
+              if (widget.onDownloadFile != null && file != null && normalizeWorkDiffStatus(file.status) != 'D')
                 IconButton(
                   key: ValueKey('diff-download-${file.path}'),
                   tooltip: t('下载当前文件', 'Download file'),
@@ -498,7 +498,7 @@ class _DiffReviewerViewState extends State<DiffReviewerView> {
     final dark = theme.brightness == Brightness.dark;
 
     if (file.binary) {
-      final canDownload = widget.onDownloadFile != null && file.status.toUpperCase() != 'D';
+      final canDownload = widget.onDownloadFile != null && normalizeWorkDiffStatus(file.status) != 'D';
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),

@@ -406,6 +406,7 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
       if (hasSession) ('fork', Icons.call_split_rounded, t('分叉任务 (Fork)', 'Fork task'), false),
       ('sync', Icons.sync_rounded, t('刷新同步', 'Refresh sync'), false),
       if (hasSession) ('checkpoints', Icons.history_rounded, t('回滚检查点', 'Rollback checkpoint'), false),
+      if (hasSession && onExport != null) ('export', Icons.ios_share_rounded, t('导出记录', 'Export'), false),
       if (hasSession || isRunning) ('kill_switch', Icons.gpp_maybe_rounded, t('紧急急停', 'Kill Switch'), true),
     ];
 
@@ -439,6 +440,8 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
     if (!context.mounted || action == null) return;
     if (action == 'fork' && onFork != null) {
       onFork!();
+    } else if (action == 'export' && onExport != null) {
+      onExport!();
     } else {
       onMenu(action);
     }

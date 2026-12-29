@@ -234,6 +234,9 @@ class WorkSyncService {
   Map<String, String> lastSyncedHashes(String nodeId) =>
       Map<String, String>.unmodifiable(_lastSyncedHashesByNode[nodeId] ?? const {});
 
+  /// Returns true if [nodeId] has previously completed a sync (even if empty).
+  bool hasSyncedState(String nodeId) => _lastSyncedHashesByNode.containsKey(nodeId);
+
   /// Clears incremental sync state for [nodeId] so the next sync sends a full snapshot.
   void resetNodeSyncState(String nodeId) => _lastSyncedHashesByNode.remove(nodeId);
 
@@ -296,19 +299,18 @@ class WorkSyncService {
       localDuplicateKeysRemoved += provider.duplicateKeyCount;
 
       final providerSplit = splitSensitiveHeaders(provider.headers);
-      final combinedSecretHeaders = <String, String>{...providerSplit.secretHeaders};
+      final providerSecretHeaders = <String, String>{...providerSplit.secretHeaders};
+      final modelSecretHeaders = <String, Map<String, String>>{};
 
       final vaultModels = <Map<String, dynamic>>[];
       final configModels = <Map<String, dynamic>>[];
       for (final model in provider.models) {
         final modelSplit = splitSensitiveHeaders(model.headers);
         if (modelSplit.secretHeaders.isNotEmpty) {
-          for (final entry in modelSplit.secretHeaders.entries) {
-            combinedSecretHeaders[entry.key] = entry.value;
-          }
+          modelSecretHeaders[model.modelId] = Map<String, String>.from(modelSplit.secretHeaders);
         }
         final customBodies = _bodiesToMap(model.bodies);
-        final modelMap = <String, dynamic>{
+        final configModelMap = <String, dynamic>{
           'id': model.modelId,
           'local_id': model.id,
           'display_name': model.displayName,
@@ -316,8 +318,13 @@ class WorkSyncService {
           if (modelSplit.safeHeaders.isNotEmpty) 'headers': modelSplit.safeHeaders,
           if (customBodies.isNotEmpty) 'custom_bodies': customBodies,
         };
-        vaultModels.add(modelMap);
-        configModels.add(modelMap);
+        final combinedModelHeaders = <String, String>{...modelSplit.safeHeaders, ...modelSplit.secretHeaders};
+        final vaultModelMap = <String, dynamic>{
+          ...configModelMap,
+          if (combinedModelHeaders.isNotEmpty) 'headers': combinedModelHeaders,
+        };
+        vaultModels.add(vaultModelMap);
+        configModels.add(configModelMap);
       }
 
       // Resolve upstream proxy: per-node override wins; local-only phone proxies are filtered out.
@@ -359,12 +366,13 @@ class WorkSyncService {
 
       secretProviders[provider.id] = {
         'keys': provider.keys,
-        if (combinedSecretHeaders.isNotEmpty) 'secret_headers': combinedSecretHeaders,
+        if (providerSecretHeaders.isNotEmpty) 'secret_headers': providerSecretHeaders,
+        if (modelSecretHeaders.isNotEmpty) 'model_secret_headers': modelSecretHeaders,
       };
 
       final vaultProviderPayload = <String, dynamic>{
         ...configEntry,
-        if (combinedSecretHeaders.isNotEmpty) 'secret_headers': combinedSecretHeaders,
+        if (providerSecretHeaders.isNotEmpty) 'secret_headers': providerSecretHeaders,
         'keys': provider.keys,
         'models': vaultModels,
       };
@@ -671,10 +679,24 @@ class WorkSyncService {
 
   String _nextHlc(String deviceId) {
     _hlcCounter++;
-    return '${DateTime.now().millisecondsSinceEpoch}:$_hlcCounter:$deviceId';
+    final ts = DateTime.now().millisecondsSinceEpoch.toString().padLeft(16, '0');
+    final counter = _hlcCounter.toString().padLeft(16, '0');
+    return '$ts:$counter:$deviceId';
   }
 
-  static String _canonicalHash(Map<String, dynamic> payload) => sha256HexSync(utf8.encode(jsonEncode(payload)));
+  static String _canonicalHash(Map<String, dynamic> payload) =>
+      sha256HexSync(utf8.encode(jsonEncode(_canonicalizeJson(payload))));
+
+  static dynamic _canonicalizeJson(dynamic value) {
+    if (value is Map) {
+      final sortedKeys = value.keys.map((k) => k.toString()).toList()..sort();
+      return <String, dynamic>{for (final k in sortedKeys) k: _canonicalizeJson(value[k])};
+    }
+    if (value is List) {
+      return value.map(_canonicalizeJson).toList();
+    }
+    return value;
+  }
 
   static Map<String, dynamic> _bodiesToMap(List<CustomBody> bodies) {
     final out = <String, dynamic>{};

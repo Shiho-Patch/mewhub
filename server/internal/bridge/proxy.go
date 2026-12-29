@@ -45,18 +45,21 @@ type Proxy struct {
 
 	baseClient *http.Client
 	respCache  *boundedResponseCache
-	sigSide    *signatureSideTable
+	anthSigSide *signatureSideTable
+	gemSigSide  *signatureSideTable
 
 	proxyMu              sync.RWMutex
 	defaultUpstreamProxy string
 	proxyClients         map[string]*http.Client
+	proxyClientOrder     []string
 	webMCPOpts           WebMCPOptions
 
 	stickyMu  sync.Mutex
 	stickyIdx map[string]int
 
-	mcpRateMu  sync.Mutex
-	mcpRateWin map[string][]time.Time
+	mcpRateMu        sync.Mutex
+	mcpRateWin       map[string][]time.Time
+	mcpRateLastSweep time.Time
 
 	mux *http.ServeMux
 }
@@ -68,16 +71,19 @@ func NewProxy(
 	pricingPath string,
 	onUsage func(UsageEvent),
 ) *Proxy {
+	baseTr := http.DefaultTransport.(*http.Transport).Clone()
+	baseTr.ResponseHeaderTimeout = 10 * time.Minute
 	p := &Proxy{
 		store:   store,
 		tokens:  tokens,
 		pricing: loadPricingTable(pricingPath),
 		onUsage: onUsage,
 		baseClient: &http.Client{
-			Timeout: 10 * time.Minute,
+			Transport: baseTr,
 		},
 		respCache:    newBoundedResponseCache(512),
-		sigSide:      newSignatureSideTable(1024),
+		anthSigSide:  newSignatureSideTable(2048),
+		gemSigSide:   newSignatureSideTable(2048),
 		proxyClients: make(map[string]*http.Client),
 		stickyIdx:    make(map[string]int),
 		mcpRateWin:   make(map[string][]time.Time),
@@ -111,12 +117,12 @@ func (p *Proxy) SetDefaultUpstreamProxy(proxyURL string) {
 }
 
 // Handler returns the HTTP handler for direct use in unit tests.
-// It normalizes duplicate and trailing slashes on /p/ provider routes so clients
-// configured with a trailing-slash base URL do not receive 301 redirects or 404s
-// on POST requests.
+// It normalizes duplicate and trailing slashes on /p/ provider routes and
+// /mcp/mewhub_web/ so clients configured with a trailing-slash base URL do not
+// receive 301 redirects or 404s on POST requests.
 func (p *Proxy) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL != nil && strings.HasPrefix(r.URL.Path, "/p/") {
+		if r.URL != nil && (strings.HasPrefix(r.URL.Path, "/p/") || strings.HasPrefix(r.URL.Path, "/mcp/mewhub_web")) {
 			cleaned := normalizeProviderPath(r.URL.Path)
 			if cleaned != r.URL.Path {
 				u := *r.URL
@@ -236,6 +242,42 @@ func (p *Proxy) newScrubber() *vault.Scrubber {
 	return vault.NewScrubber(p.store.AllActiveSecrets())
 }
 
+const (
+	maxBridgeRequestBodyBytes = 32 << 20
+	maxUpstreamJSONBodyBytes  = 64 << 20
+)
+
+func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limit int64, scrubber *vault.Scrubber) ([]byte, bool) {
+	if r.Body == nil {
+		return nil, true
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeBridgeError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body exceeds maximum allowed size", scrubber)
+			return nil, false
+		}
+		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+		return nil, false
+	}
+	return bodyBytes, true
+}
+
+func readBoundedUpstreamBody(r io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("upstream response exceeds maximum allowed size (%d bytes)", limit)
+	}
+	return raw, nil
+}
+
+var errStreamErrorForwarded = errors.New("upstream stream error already forwarded")
+
 func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
 	scope, providerID, provider, ok := p.authorizeProviderRequest(w, r, scrubber)
@@ -243,9 +285,8 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+	bodyBytes, ok := readBoundedRequestBody(w, r, maxBridgeRequestBodyBytes, scrubber)
+	if !ok {
 		return
 	}
 	var req map[string]any
@@ -254,10 +295,10 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Expand previous_response_id from local bounded history cache into stateless
-	// input[] so store:false and non-OpenAI upstreams never break multi-turn chains.
+	// Expand previous_response_id from local session-scoped history cache into
+	// stateless input[] so store:false and non-OpenAI upstreams never break chains.
 	if prevID := asString(req["previous_response_id"]); prevID != "" {
-		if prevItems, found := p.respCache.Get(prevID); found {
+		if prevItems, found := p.respCache.GetForSession(scope.SessionID, prevID); found {
 			curItems := normalizeInputItems(req["input"])
 			merged := make([]any, 0, len(prevItems)+len(curItems))
 			merged = append(merged, prevItems...)
@@ -272,19 +313,39 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 	modelID, modelCfg := resolveModelConfig(provider, req)
 	stream := asBool(req["stream"], false)
 
-	upstreamResp, kind, kd, freeformTools, ok := p.dispatchUpstream(w, r, scope, providerID, provider, modelCfg, req, stream, scrubber)
+	upstreamResp, kind, kd, toolMap, ok := p.dispatchUpstreamForProtocol(w, r, scope, providerID, provider, modelCfg, req, stream, "responses", scrubber)
 	if !ok {
 		return
 	}
 	defer upstreamResp.Body.Close()
 
-	respID, outputItems, usage, transErr := p.runCanonicalTranslator(w, kind, upstreamResp.Body, modelID, kd, freeformTools, stream, scrubber)
-	if transErr != nil && !stream {
-		writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
+	respID, outputItems, usage, transErr := p.runCanonicalTranslator(w, kind, upstreamResp.Body, modelID, kd, toolMap, stream, scrubber)
+	if transErr != nil {
+		if !stream {
+			writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
+			return
+		}
+		if !errors.Is(transErr, errStreamErrorForwarded) {
+			flusher, _ := w.(http.Flusher)
+			writeScrubbedSSEData(w, flusher, "response.failed", map[string]any{
+				"type": "response.failed",
+				"response": map[string]any{
+					"id":     respID,
+					"object": "response",
+					"model":  modelID,
+					"status": "failed",
+					"error": map[string]any{
+						"code":    "upstream_stream_error",
+						"message": transErr.Error(),
+					},
+				},
+			}, scrubber)
+		}
+		p.recordUsage(scope, providerID, modelID, usage)
 		return
 	}
 
-	// Cache full turn items for future previous_response_id expansion.
+	// Cache full turn items scoped by session for future previous_response_id expansion.
 	if respID != "" {
 		inItems := normalizeInputItems(req["input"])
 		full := make([]any, 0, len(inItems)+len(outputItems))
@@ -292,7 +353,7 @@ func (p *Proxy) handleResponses(w http.ResponseWriter, r *http.Request) {
 			full = append(full, it)
 		}
 		full = append(full, outputItems...)
-		p.respCache.Put(respID, full)
+		p.respCache.PutForSession(scope.SessionID, respID, full)
 	}
 
 	// Record usage & notify callback.
@@ -308,12 +369,12 @@ func (p *Proxy) buildUpstreamRequest(
 	apiKey string,
 	keyDomain string,
 	stream bool,
-) (*http.Request, map[string]bool, error) {
+) (*http.Request, *outboundToolMap, error) {
 	modelID := asString(req["model"])
 	var (
-		targetURL     string
-		payload       map[string]any
-		freeformTools map[string]bool
+		targetURL string
+		payload   map[string]any
+		toolMap   *outboundToolMap
 	)
 
 	switch kind {
@@ -328,6 +389,8 @@ func (p *Proxy) buildUpstreamRequest(
 		if sanitized := sanitizeResponsesInputForUpstream(payload["input"]); sanitized != nil {
 			payload["input"] = sanitized
 		}
+		sanitizeResponsesPayloadStrictTools(payload)
+		reasoningActive := false
 		if reasoning, ok := payload["reasoning"].(map[string]any); ok {
 			effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
 			if effort == "none" {
@@ -339,6 +402,7 @@ func (p *Proxy) buildUpstreamRequest(
 					rClone["summary"] = "auto"
 				}
 				payload["reasoning"] = rClone
+				reasoningActive = true
 			}
 		} else if effort := normalizeOutboundReasoningEffort(asString(payload["reasoning_effort"])); effort != "" {
 			delete(payload, "reasoning_effort")
@@ -349,7 +413,12 @@ func (p *Proxy) buildUpstreamRequest(
 					"effort":  effort,
 					"summary": "auto",
 				}
+				reasoningActive = true
 			}
+		}
+		if reasoningActive {
+			delete(payload, "temperature")
+			delete(payload, "top_p")
 		}
 		mergeCustomBodies(payload, provider.CustomBodies)
 		if modelCfg != nil {
@@ -362,11 +431,11 @@ func (p *Proxy) buildUpstreamRequest(
 			path = "/chat/completions"
 		}
 		targetURL = joinBaseAndPath(provider.BaseURL, path)
-		payload, freeformTools = buildChatCompletionsRequest(req, provider, modelCfg)
+		payload, toolMap = buildChatCompletionsRequest(req, provider, modelCfg)
 
 	case "anthropic":
 		targetURL = joinBaseAndPath(provider.BaseURL, "/messages")
-		payload, freeformTools = buildAnthropicRequest(req, provider, modelCfg, keyDomain)
+		payload, toolMap = buildAnthropicRequest(req, provider, modelCfg, keyDomain)
 
 	case "google":
 		action := ":generateContent"
@@ -374,7 +443,7 @@ func (p *Proxy) buildUpstreamRequest(
 			action = ":streamGenerateContent?alt=sse"
 		}
 		targetURL = joinBaseAndPath(provider.BaseURL, "/models/"+url.PathEscape(modelID)+action)
-		payload, freeformTools = p.buildGeminiRequest(req, provider, modelCfg, keyDomain)
+		payload, toolMap = p.buildGeminiRequest(req, provider, modelCfg, keyDomain)
 
 	default:
 		return nil, nil, fmt.Errorf("unsupported kind %q", kind)
@@ -426,7 +495,7 @@ func (p *Proxy) buildUpstreamRequest(
 		}
 	}
 
-	return upReq, freeformTools, nil
+	return upReq, toolMap, nil
 }
 
 func (p *Proxy) passthroughResponsesStream(
@@ -437,23 +506,33 @@ func (p *Proxy) passthroughResponsesStream(
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 
+	sawFailed := false
 	err = readSSEStream(upstreamBody, func(frame sseFrame) error {
-		scrubbedData := string(scrubber.ScrubBytes([]byte(frame.Data)))
-		if frame.Event != "" {
-			_, _ = fmt.Fprintf(w, "event: %s\n", frame.Event)
-		}
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", scrubbedData)
+		scrubbedData := scrubber.ScrubBytes([]byte(frame.Data))
+		_ = writeSSEDataLines(w, frame.Event, scrubbedData)
 		if flusher != nil {
 			flusher.Flush()
 		}
 
-		// Parse completed event for usage & response cache.
-		if frame.Event == "response.completed" || strings.Contains(frame.Data, `"response.completed"`) {
-			var ev map[string]any
-			if json.Unmarshal([]byte(frame.Data), &ev) == nil {
+		trimmed := strings.TrimSpace(frame.Data)
+		if trimmed == "" || trimmed == "[DONE]" {
+			if frame.Event == "error" || frame.Event == "response.failed" {
+				sawFailed = true
+			}
+			return nil
+		}
+		var ev map[string]any
+		if json.Unmarshal([]byte(trimmed), &ev) == nil {
+			evType := asString(ev["type"])
+			if evType == "" {
+				evType = frame.Event
+			}
+			switch evType {
+			case "response.completed":
 				if resp, ok := ev["response"].(map[string]any); ok {
 					respID = asString(resp["id"])
 					if out, ok := resp["output"].([]any); ok {
@@ -463,10 +542,17 @@ func (p *Proxy) passthroughResponsesStream(
 						extractResponsesUsage(u, &usage)
 					}
 				}
+			case "response.failed", "error":
+				sawFailed = true
 			}
+		} else if frame.Event == "error" || frame.Event == "response.failed" {
+			sawFailed = true
 		}
 		return nil
 	})
+	if err == nil && sawFailed {
+		return respID, outputItems, usage, errStreamErrorForwarded
+	}
 	return respID, outputItems, usage, err
 }
 
@@ -497,19 +583,14 @@ func (p *Proxy) passthroughResponsesJSON(
 // third-party providers that lack remote compaction).
 func (p *Proxy) handleCompact(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
-	scope, ok := p.authenticateRequest(r)
+	scope, _, _, ok := p.authorizeProviderRequest(w, r, scrubber)
 	if !ok {
-		writeBridgeError(w, http.StatusUnauthorized, "unauthorized", "invalid or expired MewHub session token", scrubber)
 		return
 	}
-	if err := p.tokens.CheckBudget(scope.SessionID); err != nil {
-		writeBridgeError(w, http.StatusPaymentRequired, "mewhub_budget_exceeded", err.Error(), scrubber)
-		return
-	}
+	_ = scope
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+	bodyBytes, ok := readBoundedRequestBody(w, r, maxBridgeRequestBodyBytes, scrubber)
+	if !ok {
 		return
 	}
 	var req map[string]any
@@ -553,8 +634,49 @@ func compactConversationItems(items []map[string]any, instructions string) ([]an
 		return out, estIn, estIn
 	}
 
-	older := items[:len(items)-keepTail]
-	recent := items[len(items)-keepTail:]
+	// Walk cut backward so function_call / custom_tool_call items are never
+	// orphaned from their corresponding outputs in the kept tail.
+	callIdxByID := make(map[string]int, len(items))
+	for i, it := range items {
+		switch asString(it["type"]) {
+		case "function_call", "custom_tool_call":
+			cid := asString(it["call_id"])
+			if cid == "" {
+				cid = asString(it["id"])
+			}
+			if cid != "" {
+				callIdxByID[cid] = i
+			}
+		}
+	}
+	cut := len(items) - keepTail
+	for {
+		newCut := cut
+		for i := cut; i < len(items); i++ {
+			switch asString(items[i]["type"]) {
+			case "function_call_output", "custom_tool_call_output":
+				cid := asString(items[i]["call_id"])
+				if callPos, ok := callIdxByID[cid]; ok && callPos < newCut {
+					newCut = callPos
+				}
+			}
+		}
+		if newCut == cut || newCut <= 0 {
+			cut = newCut
+			break
+		}
+		cut = newCut
+	}
+	if cut <= 0 {
+		out := make([]any, 0, len(items))
+		for _, it := range items {
+			out = append(out, it)
+		}
+		return out, estIn, estIn
+	}
+
+	older := items[:cut]
+	recent := items[cut:]
 
 	var summary strings.Builder
 	summary.WriteString("[MewHub Context Compaction Summary]\n")
@@ -595,13 +717,12 @@ func compactConversationItems(items []map[string]any, instructions string) ([]an
 	out = append(out, map[string]any{
 		"id":     newID("msg_cmp"),
 		"type":   "message",
-		"role":   "assistant",
+		"role":   "user",
 		"status": "completed",
 		"content": []map[string]any{
 			{
-				"type":        "output_text",
-				"text":        summaryText,
-				"annotations": []any{},
+				"type": "input_text",
+				"text": summaryText,
 			},
 		},
 	})
@@ -613,9 +734,68 @@ func compactConversationItems(items []map[string]any, instructions string) ([]an
 	return out, estIn, estOut
 }
 
+func hopByHopHeaderSet(h http.Header) map[string]bool {
+	s := map[string]bool{
+		"connection":          true,
+		"keep-alive":          true,
+		"proxy-authenticate":  true,
+		"proxy-authorization": true,
+		"proxy-connection":    true,
+		"te":                  true,
+		"trailer":             true,
+		"transfer-encoding":   true,
+		"upgrade":             true,
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, tok := range strings.Split(connVal, ",") {
+			if t := strings.ToLower(strings.TrimSpace(tok)); t != "" {
+				s[t] = true
+			}
+		}
+	}
+	return s
+}
+
+func shouldStripMCPRequestHeader(name string, hop map[string]bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if hop[lower] || strings.HasPrefix(lower, "proxy-") {
+		return true
+	}
+	switch lower {
+	case "authorization", "x-api-key", "x-goog-api-key", "host", "content-length", "accept-encoding":
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldStripMCPResponseHeader(name string, hop map[string]bool) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if hop[lower] || strings.HasPrefix(lower, "proxy-") {
+		return true
+	}
+	switch lower {
+	case "content-length", "content-encoding", "transfer-encoding", "set-cookie":
+		return true
+	default:
+		return false
+	}
+}
+
+func canonicalRPCIDKey(raw any) string {
+	if raw == nil {
+		return ""
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Sprint(raw)
+	}
+	return string(b)
+}
+
 // handleMCP proxies ANY /mcp/{mcp_id} requests outside the sandbox, injecting
 // real MCPEntry.Headers and enforcing MCPEntry.DisabledTools on tools/list and
-// tools/call.
+// tools/call (including JSON-RPC batch arrays).
 func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
 	scope, ok := p.authenticateRequest(r)
@@ -645,11 +825,18 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	disabledSet := make(map[string]bool, len(mcp.DisabledTools))
 	for _, dt := range mcp.DisabledTools {
-		disabledSet[strings.TrimSpace(dt)] = true
+		if t := strings.TrimSpace(dt); t != "" {
+			disabledSet[t] = true
+		}
 	}
 
-	var reqBody []byte
-	var rpcMethod string
+	var (
+		reqBody          []byte
+		rpcMethod        string
+		isBatch          bool
+		toolsListBatchID = make(map[string]bool)
+		blockedBatchErrs []map[string]any
+	)
 	if r.Body != nil {
 		var err error
 		reqBody, err = io.ReadAll(io.LimitReader(r.Body, 16<<20))
@@ -657,9 +844,61 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
 			return
 		}
-		if len(reqBody) > 0 {
+		trimmed := bytes.TrimSpace(reqBody)
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			var batch []json.RawMessage
+			if json.Unmarshal(trimmed, &batch) == nil {
+				isBatch = true
+				kept := make([]json.RawMessage, 0, len(batch))
+				for _, elem := range batch {
+					var rpc map[string]any
+					if json.Unmarshal(elem, &rpc) != nil {
+						kept = append(kept, elem)
+						continue
+					}
+					method := asString(rpc["method"])
+					if method == "tools/list" {
+						if idKey := canonicalRPCIDKey(rpc["id"]); idKey != "" && idKey != "null" {
+							toolsListBatchID[idKey] = true
+						}
+					}
+					if method == "tools/call" && len(disabledSet) > 0 {
+						if params, ok := rpc["params"].(map[string]any); ok {
+							toolName := asString(params["name"])
+							if disabledSet[toolName] {
+								if rpc["id"] != nil {
+									blockedBatchErrs = append(blockedBatchErrs, map[string]any{
+										"jsonrpc": "2.0",
+										"id":      rpc["id"],
+										"error": map[string]any{
+											"code":    -32601,
+											"message": fmt.Sprintf("tool %q is disabled by MewHub MCP policy", toolName),
+										},
+									})
+								}
+								continue
+							}
+						}
+					}
+					kept = append(kept, elem)
+				}
+				if len(kept) == 0 {
+					if len(blockedBatchErrs) == 0 {
+						w.WriteHeader(http.StatusAccepted)
+						return
+					}
+					writeScrubbedJSON(w, http.StatusOK, blockedBatchErrs, scrubber)
+					return
+				}
+				if len(kept) != len(batch) {
+					if rebuilt, err := json.Marshal(kept); err == nil {
+						reqBody = rebuilt
+					}
+				}
+			}
+		} else if len(trimmed) > 0 {
 			var rpc map[string]any
-			if json.Unmarshal(reqBody, &rpc) == nil {
+			if json.Unmarshal(trimmed, &rpc) == nil {
 				rpcMethod = asString(rpc["method"])
 				if rpcMethod == "tools/call" && len(disabledSet) > 0 {
 					if params, ok := rpc["params"].(map[string]any); ok {
@@ -693,14 +932,23 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	client, err := p.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		writeBridgeError(w, http.StatusBadGateway, "invalid_upstream_proxy", err.Error(), scrubber)
+		return
+	}
+
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, bytes.NewReader(reqBody))
 	if err != nil {
 		writeBridgeError(w, http.StatusBadRequest, "invalid_mcp_url", err.Error(), scrubber)
 		return
 	}
-	// Copy safe headers while stripping MewHub pseudo-token Authorization.
+	// Strip MewHub credentials (Authorization, x-api-key, x-goog-api-key),
+	// Accept-Encoding (so Go transparently decompresses gzip before filtering
+	// and scrubbing), and hop-by-hop headers before forwarding externally.
+	reqHop := hopByHopHeaderSet(r.Header)
 	for k, vals := range r.Header {
-		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Host") || strings.EqualFold(k, "Content-Length") {
+		if shouldStripMCPRequestHeader(k, reqHop) {
 			continue
 		}
 		for _, v := range vals {
@@ -712,7 +960,7 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		upReq.Header.Set(k, v)
 	}
 
-	resp, err := p.baseClient.Do(upReq)
+	resp, err := client.Do(upReq)
 	if err != nil {
 		writeBridgeError(w, http.StatusBadGateway, "mcp_upstream_error", err.Error(), scrubber)
 		return
@@ -722,8 +970,9 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 	ct := resp.Header.Get("Content-Type")
 	isSSE := strings.Contains(strings.ToLower(ct), "text/event-stream")
 
+	respHop := hopByHopHeaderSet(resp.Header)
 	for k, vals := range resp.Header {
-		if strings.EqualFold(k, "Content-Length") {
+		if shouldStripMCPResponseHeader(k, respHop) {
 			continue
 		}
 		for _, v := range vals {
@@ -731,21 +980,31 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	filterPayload := func(raw []byte) []byte {
+		if len(disabledSet) == 0 && len(blockedBatchErrs) == 0 {
+			return raw
+		}
+		if isBatch {
+			if filtered, ok := filterMCPBatchResponseJSON(raw, toolsListBatchID, disabledSet, blockedBatchErrs); ok {
+				return filtered
+			}
+			return raw
+		}
+		if rpcMethod == "tools/list" && len(disabledSet) > 0 {
+			if filtered, ok := filterMCPToolsListJSON(raw, disabledSet); ok {
+				return filtered
+			}
+		}
+		return raw
+	}
+
 	if isSSE {
 		w.WriteHeader(resp.StatusCode)
 		flusher, _ := w.(http.Flusher)
 		_ = readSSEStream(resp.Body, func(frame sseFrame) error {
-			data := frame.Data
-			if rpcMethod == "tools/list" && len(disabledSet) > 0 {
-				if filtered, ok := filterMCPToolsListJSON([]byte(data), disabledSet); ok {
-					data = string(filtered)
-				}
-			}
-			scrubbed := scrubber.ScrubBytes([]byte(data))
-			if frame.Event != "" {
-				_, _ = fmt.Fprintf(w, "event: %s\n", frame.Event)
-			}
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", scrubbed)
+			data := filterPayload([]byte(frame.Data))
+			scrubbed := scrubber.ScrubBytes(data)
+			_ = writeSSEDataLines(w, frame.Event, scrubbed)
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -754,33 +1013,62 @@ func (p *Proxy) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rawResp, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
+	rawResp, err := readBoundedUpstreamBody(resp.Body, maxBridgeRequestBodyBytes)
 	if err != nil {
 		writeBridgeError(w, http.StatusBadGateway, "mcp_read_error", err.Error(), scrubber)
 		return
 	}
-	if rpcMethod == "tools/list" && len(disabledSet) > 0 {
-		if filtered, ok := filterMCPToolsListJSON(rawResp, disabledSet); ok {
-			rawResp = filtered
-		}
-	}
+	rawResp = filterPayload(rawResp)
 	cleaned := scrubber.ScrubBytes(rawResp)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(cleaned)
 }
 
-func filterMCPToolsListJSON(raw []byte, disabled map[string]bool) ([]byte, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+func filterMCPBatchResponseJSON(raw []byte, toolsListIDs map[string]bool, disabled map[string]bool, blockedErrs []map[string]any) ([]byte, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, false
 	}
+	var arr []any
+	if err := json.Unmarshal(trimmed, &arr); err != nil {
+		return nil, false
+	}
+	changed := false
+	for i, elem := range arr {
+		doc, ok := elem.(map[string]any)
+		if !ok {
+			continue
+		}
+		idKey := canonicalRPCIDKey(doc["id"])
+		if len(disabled) > 0 && (toolsListIDs[idKey] || len(toolsListIDs) == 0) {
+			if filterMCPToolsListDoc(doc, disabled) {
+				arr[i] = doc
+				changed = true
+			}
+		}
+	}
+	for _, be := range blockedErrs {
+		arr = append(arr, be)
+		changed = true
+	}
+	if !changed {
+		return nil, false
+	}
+	out, err := json.Marshal(arr)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+func filterMCPToolsListDoc(doc map[string]any, disabled map[string]bool) bool {
 	result, ok := doc["result"].(map[string]any)
 	if !ok {
-		return nil, false
+		return false
 	}
 	tools, ok := result["tools"].([]any)
 	if !ok {
-		return nil, false
+		return false
 	}
 	kept := make([]any, 0, len(tools))
 	for _, rt := range tools {
@@ -795,6 +1083,17 @@ func filterMCPToolsListJSON(raw []byte, disabled map[string]bool) ([]byte, bool)
 		kept = append(kept, rt)
 	}
 	result["tools"] = kept
+	return true
+}
+
+func filterMCPToolsListJSON(raw []byte, disabled map[string]bool) ([]byte, bool) {
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, false
+	}
+	if !filterMCPToolsListDoc(doc, disabled) {
+		return nil, false
+	}
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return nil, false
@@ -812,6 +1111,23 @@ func (p *Proxy) allowMCPRate(sessionID string) bool {
 
 	p.mcpRateMu.Lock()
 	defer p.mcpRateMu.Unlock()
+
+	if now.Sub(p.mcpRateLastSweep) >= window || len(p.mcpRateWin) > 128 {
+		p.mcpRateLastSweep = now
+		for sid, hits := range p.mcpRateWin {
+			kept := hits[:0]
+			for _, t := range hits {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(p.mcpRateWin, sid)
+			} else {
+				p.mcpRateWin[sid] = kept
+			}
+		}
+	}
 
 	ts := p.mcpRateWin[sessionID]
 	kept := ts[:0]
@@ -847,7 +1163,19 @@ func (p *Proxy) setStickyKeyIndex(sessionID, providerID string, idx int) {
 	p.stickyIdx[sessionID+":"+providerID] = idx
 }
 
-func (p *Proxy) clientForProvider(provider vault.ProviderEntry) *http.Client {
+func (p *Proxy) effectiveProxyURL(provider vault.ProviderEntry) string {
+	rawProxy := strings.TrimSpace(provider.UpstreamProxy)
+	if rawProxy != "" {
+		return rawProxy
+	}
+	p.proxyMu.RLock()
+	defer p.proxyMu.RUnlock()
+	return p.defaultUpstreamProxy
+}
+
+const maxCachedProxyClients = 64
+
+func (p *Proxy) clientForProvider(provider vault.ProviderEntry) (*http.Client, error) {
 	rawProxy := strings.TrimSpace(provider.UpstreamProxy)
 	p.proxyMu.RLock()
 	if rawProxy == "" {
@@ -855,30 +1183,39 @@ func (p *Proxy) clientForProvider(provider vault.ProviderEntry) *http.Client {
 	}
 	if rawProxy == "" {
 		p.proxyMu.RUnlock()
-		return p.baseClient
+		return p.baseClient, nil
 	}
 	if cached, ok := p.proxyClients[rawProxy]; ok {
 		p.proxyMu.RUnlock()
-		return cached
+		return cached, nil
 	}
 	p.proxyMu.RUnlock()
 
 	client, err := buildProxyClient(rawProxy)
 	if err != nil {
-		return p.baseClient
+		return nil, fmt.Errorf("invalid upstream proxy configuration: %w", err)
 	}
 
 	p.proxyMu.Lock()
 	defer p.proxyMu.Unlock()
 	if existing, ok := p.proxyClients[rawProxy]; ok {
 		client.CloseIdleConnections()
-		return existing
+		return existing, nil
 	}
 	if p.proxyClients == nil {
 		p.proxyClients = make(map[string]*http.Client)
 	}
 	p.proxyClients[rawProxy] = client
-	return client
+	p.proxyClientOrder = append(p.proxyClientOrder, rawProxy)
+	for len(p.proxyClientOrder) > maxCachedProxyClients {
+		evict := p.proxyClientOrder[0]
+		p.proxyClientOrder = p.proxyClientOrder[1:]
+		if old, ok := p.proxyClients[evict]; ok {
+			old.CloseIdleConnections()
+			delete(p.proxyClients, evict)
+		}
+	}
+	return client, nil
 }
 
 func buildProxyClient(rawURL string) (*http.Client, error) {
@@ -892,6 +1229,7 @@ func buildProxyClient(rawURL string) (*http.Client, error) {
 	}
 
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 10 * time.Minute
 	switch scheme {
 	case "http", "https":
 		tr.Proxy = http.ProxyURL(u)
@@ -931,7 +1269,6 @@ func buildProxyClient(rawURL string) (*http.Client, error) {
 
 	return &http.Client{
 		Transport: tr,
-		Timeout:   10 * time.Minute,
 	}, nil
 }
 
@@ -965,6 +1302,7 @@ func normalizeProviderKind(provider vault.ProviderEntry) string {
 func shouldFailoverStatus(code int) bool {
 	return code == http.StatusUnauthorized ||
 		code == http.StatusPaymentRequired ||
+		code == http.StatusForbidden ||
 		code == http.StatusTooManyRequests ||
 		code >= 500
 }
@@ -1021,8 +1359,9 @@ func normalizeInputItems(raw any) []map[string]any {
 }
 
 // sanitizeResponsesInputForUpstream drops reasoning items carrying foreign
-// MewHub signature envelopes (Anthropic/Gemini) or lacking both id and
-// encrypted_content, which OpenAI Responses rejects with 400 when store=false.
+// MewHub signature envelopes (Anthropic/Gemini), synthetic rs_* IDs without
+// encrypted_content, or lacking both id and encrypted_content, which OpenAI
+// Responses rejects with 400 when store=false.
 func sanitizeResponsesInputForUpstream(raw any) any {
 	items, ok := raw.([]any)
 	if !ok {
@@ -1035,7 +1374,7 @@ func sanitizeResponsesInputForUpstream(raw any) any {
 		if isMap && asString(m["type"]) == "reasoning" {
 			enc := asString(m["encrypted_content"])
 			id := asString(m["id"])
-			if strings.HasPrefix(enc, sigEnvelopePrefix) || (enc == "" && id == "") {
+			if strings.HasPrefix(enc, sigEnvelopePrefix) || (enc == "" && (id == "" || strings.HasPrefix(id, "rs_"))) {
 				drop = true
 			}
 		}
@@ -1144,7 +1483,7 @@ func parseJSONObjectOrEmpty(s string) map[string]any {
 	}
 	var m map[string]any
 	if err := json.Unmarshal([]byte(s), &m); err != nil || m == nil {
-		return map[string]any{}
+		return map[string]any{"_raw": s}
 	}
 	return m
 }
@@ -1262,5 +1601,3 @@ func truncateRunes(s string, max int) string {
 	}
 	return string(r[:max]) + "..."
 }
-
-var _ = errors.Is

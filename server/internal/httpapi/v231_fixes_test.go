@@ -66,8 +66,8 @@ func (w *spyWorker) ForkThread(context.Context, string) (string, error) { return
 func (w *spyWorker) StartTurn(context.Context, engine.TurnRequest) (string, error) {
 	return "trn_spy", nil
 }
-func (w *spyWorker) SteerTurn(context.Context, string, string) error              { return nil }
-func (w *spyWorker) InterruptTurn(context.Context, string) error                  { return nil }
+func (w *spyWorker) SteerTurn(context.Context, string, string) error               { return nil }
+func (w *spyWorker) InterruptTurn(context.Context, string) error                   { return nil }
 func (w *spyWorker) ResolveApproval(context.Context, string, string, string) error { return nil }
 func (w *spyWorker) Close() error {
 	w.mu.Lock()

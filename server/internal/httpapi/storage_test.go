@@ -34,13 +34,17 @@ type fakeNativeSlashWorker struct {
 	reviewErr    error
 }
 
-func (f *fakeNativeSlashWorker) EngineID() string                                           { return "fake-native" }
-func (f *fakeNativeSlashWorker) StartThread(context.Context) (string, error)                { return "thr_n1", nil }
-func (f *fakeNativeSlashWorker) ResumeThread(context.Context, string) error                 { return nil }
-func (f *fakeNativeSlashWorker) ForkThread(context.Context, string) (string, error)         { return "thr_n2", nil }
-func (f *fakeNativeSlashWorker) StartTurn(context.Context, engine.TurnRequest) (string, error) { return "trn_fb", nil }
-func (f *fakeNativeSlashWorker) SteerTurn(context.Context, string, string) error            { return nil }
-func (f *fakeNativeSlashWorker) InterruptTurn(context.Context, string) error                { return nil }
+func (f *fakeNativeSlashWorker) EngineID() string                            { return "fake-native" }
+func (f *fakeNativeSlashWorker) StartThread(context.Context) (string, error) { return "thr_n1", nil }
+func (f *fakeNativeSlashWorker) ResumeThread(context.Context, string) error  { return nil }
+func (f *fakeNativeSlashWorker) ForkThread(context.Context, string) (string, error) {
+	return "thr_n2", nil
+}
+func (f *fakeNativeSlashWorker) StartTurn(context.Context, engine.TurnRequest) (string, error) {
+	return "trn_fb", nil
+}
+func (f *fakeNativeSlashWorker) SteerTurn(context.Context, string, string) error { return nil }
+func (f *fakeNativeSlashWorker) InterruptTurn(context.Context, string) error     { return nil }
 func (f *fakeNativeSlashWorker) ResolveApproval(context.Context, string, string, string) error {
 	return nil
 }
@@ -174,8 +178,8 @@ func TestV22MetricsFeaturesAndScratchSecurity(t *testing.T) {
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.6.0" {
-		t.Fatalf("expected pack_version 2.6.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.7.0" {
+		t.Fatalf("expected pack_version 2.7.0, got %v", caps["pack_version"])
 	}
 	rawFeats, _ := caps["features"].([]any)
 	featSet := map[string]bool{}
@@ -439,6 +443,7 @@ func TestV22StorageOverviewCleanDeletePruneBulkDeleteAndSlash(t *testing.T) {
 	if compFB.StatusCode != http.StatusOK || compFBRes["mode"] != "turn_fallback" || compFBRes["turn_id"] == "" {
 		t.Fatalf("expected compact turn_fallback, got status=%d res=%+v", compFB.StatusCode, compFBRes)
 	}
+	_ = srv.hardKillSession(context.Background(), s3.SessionID)
 
 	revFB := doAuthed(http.MethodPost, "/api/v1/sessions/"+s3.SessionID+"/review", []byte(`{"instructions":"check races","base_branch":"main"}`))
 	var revFBRes map[string]any
@@ -447,6 +452,7 @@ func TestV22StorageOverviewCleanDeletePruneBulkDeleteAndSlash(t *testing.T) {
 	if revFB.StatusCode != http.StatusOK || revFBRes["mode"] != "turn_fallback" || revFBRes["turn_id"] == "" {
 		t.Fatalf("expected review turn_fallback, got status=%d res=%+v", revFB.StatusCode, revFBRes)
 	}
+	_ = srv.hardKillSession(context.Background(), s3.SessionID)
 
 	// Native Compact & Review via fakeNativeSlashWorker + RPCs.
 	fw := &fakeNativeSlashWorker{}
@@ -677,14 +683,6 @@ drainLoop:
 		t.Fatalf("expected image/png Content-Type, got %q", dlResp.Header.Get("Content-Type"))
 	}
 
-	// Default workspace "." resolves cleanly.
-	dotResp := doAuthed(http.MethodGet, "/api/v1/workspaces/./download?path="+url.QueryEscape(cnName), nil)
-	dotBytes, _ := io.ReadAll(dotResp.Body)
-	_ = dotResp.Body.Close()
-	if dotResp.StatusCode != http.StatusOK || !bytes.Equal(dotBytes, binData) {
-		t.Fatalf("dot workspace download failed: status=%d", dotResp.StatusCode)
-	}
-
 	// Directory, traversal, and symlink escape rejected.
 	if r := doAuthed(http.MethodGet, "/api/v1/workspaces/ws_reg/download?path=subdir", nil); r.StatusCode != http.StatusBadRequest {
 		_ = r.Body.Close()
@@ -700,11 +698,23 @@ drainLoop:
 		}
 	}
 
-	// Scratch download (both direct scratch endpoint and _none workspace alias) + traversal/symlink rejection.
+	// Scratch download (both direct scratch endpoint, _none, and "." alias) + traversal/symlink rejection.
 	scratchDir := filepath.Join(paths.DataDir, "scratch")
 	_ = os.MkdirAll(scratchDir, 0o755)
+	dotMiss := doAuthed(http.MethodGet, "/api/v1/workspaces/./download?path="+url.QueryEscape(cnName), nil)
+	_ = dotMiss.Body.Close()
+	if dotMiss.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected '.' to resolve to scratch (_none) instead of ws_reg, got %d", dotMiss.StatusCode)
+	}
 	_ = os.WriteFile(filepath.Join(scratchDir, cnName), binData, 0o644)
 	_ = os.Symlink(outside, filepath.Join(scratchDir, "escape.txt"))
+
+	dotResp := doAuthed(http.MethodGet, "/api/v1/workspaces/./download?path="+url.QueryEscape(cnName), nil)
+	dotBytes, _ := io.ReadAll(dotResp.Body)
+	_ = dotResp.Body.Close()
+	if dotResp.StatusCode != http.StatusOK || !bytes.Equal(dotBytes, binData) {
+		t.Fatalf("dot workspace scratch download failed: status=%d", dotResp.StatusCode)
+	}
 
 	scResp := doAuthed(http.MethodGet, "/api/v1/storage/scratch/download?path="+url.QueryEscape(cnName), nil)
 	scBytes, _ := io.ReadAll(scResp.Body)
@@ -726,4 +736,3 @@ drainLoop:
 		}
 	}
 }
-

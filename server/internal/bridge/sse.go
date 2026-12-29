@@ -106,10 +106,29 @@ func readSSEStream(r io.Reader, onFrame func(sseFrame) error) error {
 	}
 }
 
+func writeSSEDataLines(w io.Writer, eventName string, data []byte) error {
+	if eventName != "" {
+		cleanEvent := strings.ReplaceAll(strings.ReplaceAll(eventName, "\r", ""), "\n", "")
+		if _, err := fmt.Fprintf(w, "event: %s\n", cleanEvent); err != nil {
+			return err
+		}
+	}
+	s := strings.ReplaceAll(string(data), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	lines := strings.Split(s, "\n")
+	for _, line := range lines {
+		if _, err := fmt.Fprintf(w, "data: %s\n", line); err != nil {
+			return err
+		}
+	}
+	_, err := io.WriteString(w, "\n")
+	return err
+}
+
 // thinkSplitter is a streaming state machine that splits inline <think>...</think>
-// tags (common in DeepSeek/Qwen/third-party OpenAI-compatible gateways) into
-// separate reasoning and visible text chunks, safely handling tags split across
-// arbitrary streaming token boundaries.
+// tags (case-insensitively, common in DeepSeek/Qwen/third-party OpenAI-compatible
+// gateways) into separate reasoning and visible text chunks, safely handling tags
+// split across arbitrary streaming token boundaries.
 type thinkSplitter struct {
 	inThink bool
 	pending string
@@ -130,14 +149,14 @@ func (ts *thinkSplitter) Feed(chunk string) (reasoning string, text string) {
 	var rBuf, tBuf strings.Builder
 	for len(s) > 0 {
 		if !ts.inThink {
-			idx := strings.Index(s, openThinkTag)
+			idx := indexFoldASCII(s, openThinkTag)
 			if idx >= 0 {
 				tBuf.WriteString(s[:idx])
 				s = s[idx+len(openThinkTag):]
 				ts.inThink = true
 				continue
 			}
-			// Check if suffix of s is a partial prefix of "<think>".
+			// Check if suffix of s is a partial prefix of "<think>" (case-insensitive).
 			hold := partialTagSuffixLen(s, openThinkTag)
 			if hold > 0 {
 				tBuf.WriteString(s[:len(s)-hold])
@@ -148,7 +167,7 @@ func (ts *thinkSplitter) Feed(chunk string) (reasoning string, text string) {
 			break
 		}
 
-		idx := strings.Index(s, closeThinkTag)
+		idx := indexFoldASCII(s, closeThinkTag)
 		if idx >= 0 {
 			rBuf.WriteString(s[:idx])
 			s = s[idx+len(closeThinkTag):]
@@ -179,13 +198,48 @@ func (ts *thinkSplitter) Flush() (reasoning string, text string) {
 	return "", rem
 }
 
+func indexFoldASCII(s, tag string) int {
+	if len(tag) == 0 {
+		return 0
+	}
+	if len(s) < len(tag) {
+		return -1
+	}
+	limit := len(s) - len(tag)
+	for i := 0; i <= limit; i++ {
+		if equalFoldASCII(s[i:i+len(tag)], tag) {
+			return i
+		}
+	}
+	return -1
+}
+
+func equalFoldASCII(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func partialTagSuffixLen(s, tag string) int {
 	maxCheck := len(tag) - 1
 	if len(s) < maxCheck {
 		maxCheck = len(s)
 	}
 	for n := maxCheck; n >= 1; n-- {
-		if strings.HasSuffix(s, tag[:n]) {
+		if equalFoldASCII(s[len(s)-n:], tag[:n]) {
 			return n
 		}
 	}

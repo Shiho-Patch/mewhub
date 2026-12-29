@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +19,7 @@ func buildAnthropicRequest(
 	provider vault.ProviderEntry,
 	modelCfg *vault.ModelEntry,
 	keyDomain string,
-) (map[string]any, map[string]bool) {
+) (map[string]any, *outboundToolMap) {
 	model := asString(req["model"])
 	maxTokens := asInt64(req["max_output_tokens"])
 	if maxTokens <= 0 {
@@ -36,9 +37,20 @@ func buildAnthropicRequest(
 	if v, ok := req["top_p"]; ok {
 		out["top_p"] = v
 	}
+	if stops, ok := req["stop"].([]any); ok && len(stops) > 0 {
+		out["stop_sequences"] = stops
+	} else if stops, ok := req["stop"].([]string); ok && len(stops) > 0 {
+		out["stop_sequences"] = stops
+	}
 
+	var effort string
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
-		budget := effortToAnthropicBudget(asString(reasoning["effort"]))
+		effort = normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
+	} else {
+		effort = normalizeOutboundReasoningEffort(asString(req["reasoning_effort"]))
+	}
+	if effort != "" && effort != "none" {
+		budget := effortToAnthropicBudget(effort)
 		if budget > 0 {
 			if maxTokens <= budget {
 				maxTokens = budget + 4096
@@ -48,10 +60,13 @@ func buildAnthropicRequest(
 				"type":          "enabled",
 				"budget_tokens": budget,
 			}
-			// Anthropic forbids temperature != 1 when extended thinking is enabled.
+			// Anthropic forbids non-default temperature/top_p when extended thinking is enabled.
 			delete(out, "temperature")
+			delete(out, "top_p")
 		}
 	}
+
+	toolMap := collectResponsesTools(req)
 
 	systemBlocks := make([]map[string]any, 0, 2)
 	if inst := strings.TrimSpace(asString(req["instructions"])); inst != "" {
@@ -82,6 +97,10 @@ func buildAnthropicRequest(
 		role := asString(item["role"])
 
 		switch itemType {
+		case "additional_tools":
+			// Hoisted into out["tools"] by collectResponsesTools.
+			continue
+
 		case "reasoning":
 			enc := asString(item["encrypted_content"])
 			if sig, redacted, ok := unwrapSignatureEnvelope(enc, "anthropic", model, keyDomain); ok {
@@ -107,10 +126,11 @@ func buildAnthropicRequest(
 				callID = asString(item["id"])
 			}
 			inputObj := parseJSONObjectOrEmpty(asString(item["arguments"]))
+			flatName := toolMap.lookupFlat(asString(item["namespace"]), asString(item["name"]))
 			appendBlock("assistant", map[string]any{
 				"type":  "tool_use",
 				"id":    callID,
-				"name":  asString(item["name"]),
+				"name":  flatName,
 				"input": inputObj,
 			})
 
@@ -119,20 +139,61 @@ func buildAnthropicRequest(
 			if callID == "" {
 				callID = asString(item["id"])
 			}
+			flatName := toolMap.lookupFlat(asString(item["namespace"]), asString(item["name"]))
 			appendBlock("assistant", map[string]any{
 				"type":  "tool_use",
 				"id":    callID,
-				"name":  asString(item["name"]),
+				"name":  flatName,
 				"input": map[string]any{"input": asString(item["input"])},
 			})
 
 		case "function_call_output", "custom_tool_call_output":
 			callID := asString(item["call_id"])
-			appendBlock("user", map[string]any{
+			isErr := asBool(item["is_error"], false)
+			outText, images := splitToolOutputContent(item)
+			if !isErr && strings.HasPrefix(strings.TrimSpace(outText), "[ERROR]") {
+				isErr = true
+			}
+			trBlock := map[string]any{
 				"type":        "tool_result",
 				"tool_use_id": callID,
-				"content":     stringifyOutput(item["output"]),
-			})
+			}
+			if isErr {
+				trBlock["is_error"] = true
+			}
+			if len(images) > 0 {
+				contentBlocks := make([]map[string]any, 0, len(images)+1)
+				if outText != "" {
+					contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": outText})
+				}
+				for _, img := range images {
+					imgURL, _ := extractImageURLAndDetail(img)
+					if strings.HasPrefix(imgURL, "data:") {
+						if mt, b64, ok := parseDataURI(imgURL); ok {
+							contentBlocks = append(contentBlocks, map[string]any{
+								"type": "image",
+								"source": map[string]any{
+									"type":       "base64",
+									"media_type": mt,
+									"data":       b64,
+								},
+							})
+						}
+					} else if imgURL != "" {
+						contentBlocks = append(contentBlocks, map[string]any{
+							"type": "image",
+							"source": map[string]any{
+								"type": "url",
+								"url":  imgURL,
+							},
+						})
+					}
+				}
+				trBlock["content"] = contentBlocks
+			} else {
+				trBlock["content"] = outText
+			}
+			appendBlock("user", trBlock)
 
 		default:
 			if role == "system" || role == "developer" {
@@ -161,44 +222,30 @@ func buildAnthropicRequest(
 		}}, messages...)
 	}
 
-	freeformTools := make(map[string]bool)
 	var anthropicTools []map[string]any
-	if rawTools, ok := req["tools"].([]any); ok && len(rawTools) > 0 {
-		for _, rt := range rawTools {
-			tm, ok := rt.(map[string]any)
-			if !ok {
-				continue
-			}
-			tType := asString(tm["type"])
-			if isHostedOpenAITool(tType) {
-				continue
-			}
-			switch tType {
+	if len(toolMap.declaredArr) > 0 {
+		for _, t := range toolMap.declaredArr {
+			switch t.toolType {
 			case "function":
-				schema := tm["parameters"]
+				schema := t.parameters
 				if schema == nil {
 					schema = map[string]any{"type": "object", "properties": map[string]any{}}
 				}
 				tool := map[string]any{
-					"name":         asString(tm["name"]),
+					"name":         t.flatName,
 					"input_schema": schema,
 				}
-				if desc := asString(tm["description"]); desc != "" {
-					tool["description"] = desc
+				if t.description != "" {
+					tool["description"] = t.description
 				}
 				anthropicTools = append(anthropicTools, tool)
 			case "custom":
-				name := asString(tm["name"])
-				if name == "" {
-					continue
-				}
-				freeformTools[name] = true
-				desc := asString(tm["description"])
+				desc := t.description
 				if desc == "" {
 					desc = "Freeform tool downgraded to JSON schema input by MewHub bridge"
 				}
 				anthropicTools = append(anthropicTools, map[string]any{
-					"name":        name,
+					"name":        t.flatName,
 					"description": desc,
 					"input_schema": map[string]any{
 						"type": "object",
@@ -256,7 +303,8 @@ func buildAnthropicRequest(
 		case map[string]any:
 			if t := strings.ToLower(strings.TrimSpace(asString(v["type"]))); t == "function" || t == "custom" {
 				if name := asString(v["name"]); name != "" && len(anthropicTools) > 0 {
-					out["tool_choice"] = map[string]any{"type": "tool", "name": name}
+					flat := toolMap.lookupFlat(asString(v["namespace"]), name)
+					out["tool_choice"] = map[string]any{"type": "tool", "name": flat}
 				}
 			}
 		}
@@ -267,7 +315,7 @@ func buildAnthropicRequest(
 	if modelCfg != nil {
 		mergeCustomBodies(out, modelCfg.CustomBodies)
 	}
-	return out, freeformTools
+	return out, toolMap
 }
 
 func convertContentToAnthropic(content any) []map[string]any {
@@ -290,12 +338,7 @@ func convertContentToAnthropic(content any) []map[string]any {
 					blocks = append(blocks, map[string]any{"type": "text", "text": txt})
 				}
 			case "input_image":
-				imgURL := asString(m["image_url"])
-				if imgURL == "" {
-					if nested, ok := m["image_url"].(map[string]any); ok {
-						imgURL = asString(nested["url"])
-					}
-				}
+				imgURL, _ := extractImageURLAndDetail(m)
 				if strings.HasPrefix(imgURL, "data:") {
 					if mt, b64, ok := parseDataURI(imgURL); ok {
 						blocks = append(blocks, map[string]any{
@@ -329,6 +372,8 @@ type anthropicBlockState struct {
 	itemID     string
 	callID     string
 	name       string
+	localName  string
+	namespace  string
 	isFreeform bool
 	outputIdx  int
 	textBuf    strings.Builder
@@ -342,14 +387,14 @@ func (p *Proxy) streamAnthropicToResponses(
 	upstreamBody io.Reader,
 	model string,
 	keyDomain string,
-	freeformTools map[string]bool,
+	toolMap *outboundToolMap,
 	scrubber *vault.Scrubber,
 ) (respID string, outputItems []any, usage UsageEvent, err error) {
 	sw := newSSEWriter(w, scrubber)
 	respID = newID("resp")
 	createdAt := time.Now().Unix()
 
-	baseResp := func(status string, out []any, u map[string]any) map[string]any {
+	baseResp := func(status string, out []any, u map[string]any, incompleteDetails map[string]any) map[string]any {
 		r := map[string]any{
 			"id":         respID,
 			"object":     "response",
@@ -361,14 +406,18 @@ func (p *Proxy) streamAnthropicToResponses(
 		if u != nil {
 			r["usage"] = u
 		}
+		if incompleteDetails != nil {
+			r["incomplete_details"] = incompleteDetails
+		}
 		return r
 	}
 
-	_ = sw.Emit("response.created", map[string]any{"response": baseResp("in_progress", []any{}, nil)})
-	_ = sw.Emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []any{}, nil)})
+	_ = sw.Emit("response.created", map[string]any{"response": baseResp("in_progress", []any{}, nil, nil)})
+	_ = sw.Emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []any{}, nil, nil)})
 
 	blocks := make(map[int]*anthropicBlockState)
 	nextOutputIdx := 0
+	stopReason := ""
 
 	err = readSSEStream(upstreamBody, func(frame sseFrame) error {
 		data := strings.TrimSpace(frame.Data)
@@ -377,7 +426,13 @@ func (p *Proxy) streamAnthropicToResponses(
 		}
 		var ev map[string]any
 		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			if strings.EqualFold(frame.Event, "error") {
+				return errors.New(truncateRunes(data, 512))
+			}
 			return nil
+		}
+		if msg := extractSSEErrorMessage(frame, ev); msg != "" {
+			return errors.New(msg)
 		}
 		evType := asString(ev["type"])
 		if evType == "" {
@@ -442,13 +497,19 @@ func (p *Proxy) streamAnthropicToResponses(
 					st.callID = newID("call")
 				}
 				st.name = asString(cb["name"])
-				st.isFreeform = freeformTools[st.name]
+				localName, ns, isFF := toolMap.restore(st.name)
+				st.localName = localName
+				st.namespace = ns
+				st.isFreeform = isFF
 				item := map[string]any{
 					"id":      st.itemID,
 					"type":    "function_call",
 					"status":  "in_progress",
 					"call_id": st.callID,
-					"name":    st.name,
+					"name":    st.localName,
+				}
+				if st.namespace != "" {
+					item["namespace"] = st.namespace
 				}
 				if st.isFreeform {
 					item["type"] = "custom_tool_call"
@@ -589,8 +650,11 @@ func (p *Proxy) streamAnthropicToResponses(
 						"type":    "custom_tool_call",
 						"status":  "completed",
 						"call_id": st.callID,
-						"name":    st.name,
+						"name":    st.localName,
 						"input":   unwrapped,
+					}
+					if st.namespace != "" {
+						item["namespace"] = st.namespace
 					}
 					_ = sw.Emit("response.output_item.done", map[string]any{
 						"output_index": st.outputIdx,
@@ -608,8 +672,11 @@ func (p *Proxy) streamAnthropicToResponses(
 						"type":      "function_call",
 						"status":    "completed",
 						"call_id":   st.callID,
-						"name":      st.name,
+						"name":      st.localName,
 						"arguments": rawArgs,
+					}
+					if st.namespace != "" {
+						item["namespace"] = st.namespace
 					}
 					_ = sw.Emit("response.output_item.done", map[string]any{
 						"output_index": st.outputIdx,
@@ -620,6 +687,11 @@ func (p *Proxy) streamAnthropicToResponses(
 			}
 
 		case "message_delta":
+			if delta, ok := ev["delta"].(map[string]any); ok {
+				if sr := asString(delta["stop_reason"]); sr != "" {
+					stopReason = sr
+				}
+			}
 			if u, ok := ev["usage"].(map[string]any); ok {
 				extractAnthropicUsage(u, &usage)
 			}
@@ -630,8 +702,13 @@ func (p *Proxy) streamAnthropicToResponses(
 		return respID, outputItems, usage, err
 	}
 
-	_ = sw.Emit("response.completed", map[string]any{
-		"response": baseResp("completed", outputItems, formatResponsesUsage(usage)),
+	status, incompleteDetails := canonicalStatusFromFinish(stopReason)
+	termEvent := "response.completed"
+	if status == "incomplete" {
+		termEvent = "response.incomplete"
+	}
+	_ = sw.Emit(termEvent, map[string]any{
+		"response": baseResp(status, outputItems, formatResponsesUsage(usage), incompleteDetails),
 	})
 	return respID, outputItems, usage, nil
 }
@@ -641,7 +718,7 @@ func (p *Proxy) nonStreamAnthropicToResponses(
 	rawBody []byte,
 	model string,
 	keyDomain string,
-	freeformTools map[string]bool,
+	toolMap *outboundToolMap,
 	scrubber *vault.Scrubber,
 ) (respID string, outputItems []any, usage UsageEvent, err error) {
 	var parsed map[string]any
@@ -692,42 +769,59 @@ func (p *Proxy) nonStreamAnthropicToResponses(
 				},
 			})
 		case "tool_use":
-			name := asString(blk["name"])
+			rawName := asString(blk["name"])
+			localName, ns, isFF := toolMap.restore(rawName)
 			callID := asString(blk["id"])
 			if callID == "" {
 				callID = newID("call")
 			}
 			argsBytes, _ := json.Marshal(blk["input"])
-			if freeformTools[name] {
-				outputItems = append(outputItems, map[string]any{
+			argsStr := string(argsBytes)
+			if argsStr == "" || argsStr == "null" {
+				argsStr = "{}"
+			}
+			if isFF {
+				item := map[string]any{
 					"id":      newID("fc"),
 					"type":    "custom_tool_call",
 					"status":  "completed",
 					"call_id": callID,
-					"name":    name,
-					"input":   unwrapFreeformInput(string(argsBytes)),
-				})
+					"name":    localName,
+					"input":   unwrapFreeformInput(argsStr),
+				}
+				if ns != "" {
+					item["namespace"] = ns
+				}
+				outputItems = append(outputItems, item)
 			} else {
-				outputItems = append(outputItems, map[string]any{
+				item := map[string]any{
 					"id":        newID("fc"),
 					"type":      "function_call",
 					"status":    "completed",
 					"call_id":   callID,
-					"name":      name,
-					"arguments": string(argsBytes),
-				})
+					"name":      localName,
+					"arguments": argsStr,
+				}
+				if ns != "" {
+					item["namespace"] = ns
+				}
+				outputItems = append(outputItems, item)
 			}
 		}
 	}
 
+	status, incompleteDetails := canonicalStatusFromFinish(asString(parsed["stop_reason"]))
 	respObj := map[string]any{
 		"id":         respID,
 		"object":     "response",
 		"created_at": time.Now().Unix(),
 		"model":      model,
-		"status":     "completed",
+		"status":     status,
 		"output":     outputItems,
 		"usage":      formatResponsesUsage(usage),
+	}
+	if incompleteDetails != nil {
+		respObj["incomplete_details"] = incompleteDetails
 	}
 	writeScrubbedJSON(w, http.StatusOK, respObj, scrubber)
 	return respID, outputItems, usage, nil

@@ -26,7 +26,7 @@ type FileEntry struct {
 	Name    string `json:"name"`
 	IsDir   bool   `json:"is_dir"`
 	Size    int64  `json:"size"`
-	ModTime int64  `json:"mod_time"`
+	ModTime int64  `json:"mod_time"` // Unix milliseconds
 }
 
 // FileReadResult holds file bytes, metadata, and ETag for Range or full reads.
@@ -161,7 +161,7 @@ func ListTree(root, relPath string, maxDepth int) ([]FileEntry, error) {
 			Name:    info.Name(),
 			IsDir:   false,
 			Size:    info.Size(),
-			ModTime: info.ModTime().Unix(),
+			ModTime: info.ModTime().UnixMilli(),
 		}}, nil
 	}
 
@@ -196,7 +196,7 @@ func ListTree(root, relPath string, maxDepth int) ([]FileEntry, error) {
 				Name:    name,
 				IsDir:   fi.IsDir(),
 				Size:    fi.Size(),
-				ModTime: fi.ModTime().Unix(),
+				ModTime: fi.ModTime().UnixMilli(),
 			})
 			if fi.IsDir() && depth < maxDepth && name != "node_modules" && name != ".dart_tool" {
 				if err := walk(full, depth+1); err != nil {

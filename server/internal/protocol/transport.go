@@ -268,8 +268,10 @@ func (t *Transport) ServeSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targets := parseSSESubscriptions(r)
-	if len(targets) == 0 {
-		targets[NodeSessionID] = 0
+	if _, hasAll := targets["*"]; !hasAll {
+		if _, hasNode := targets[NodeSessionID]; !hasNode {
+			targets[NodeSessionID] = 0
+		}
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -386,7 +388,11 @@ func parseSSESubscriptions(r *http.Request) map[string]int64 {
 	}
 
 	if sid := strings.TrimSpace(r.URL.Query().Get("session_id")); sid != "" {
-		seq, _ := strconv.ParseInt(strings.TrimSpace(r.URL.Query().Get("last_seq")), 10, 64)
+		rawSeq := strings.TrimSpace(r.URL.Query().Get("last_seq"))
+		if rawSeq == "" {
+			rawSeq = strings.TrimSpace(r.URL.Query().Get("after_seq"))
+		}
+		seq, _ := strconv.ParseInt(rawSeq, 10, 64)
 		out[sid] = seq
 	}
 
@@ -435,10 +441,38 @@ func (t *Transport) ServeRPC(w http.ResponseWriter, r *http.Request, deviceID st
 
 	res, err := t.executeWithDedup(r.Context(), deviceID, frame)
 	if err != nil {
-		writeJSONResp(w, http.StatusBadRequest, RPCResponse{Type: "rpc.result", ID: frame.ID, OK: false, Error: err.Error()})
+		writeJSONResp(w, rpcHTTPStatus(err), RPCResponse{Type: "rpc.result", ID: frame.ID, OK: false, Error: err.Error()})
 		return
 	}
 	writeJSONResp(w, http.StatusOK, RPCResponse{Type: "rpc.result", ID: frame.ID, OK: true, Result: res})
+}
+
+func rpcHTTPStatus(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	var coded interface{ HTTPStatus() int }
+	if errors.As(err, &coded) {
+		if st := coded.HTTPStatus(); st >= 400 && st <= 599 {
+			return st
+		}
+	}
+	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrApprovalNotFound) || errors.Is(err, ErrQueueItemNotFound) {
+		return http.StatusNotFound
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "not found"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "already running") || strings.Contains(msg, "turn is active") ||
+		strings.Contains(msg, "empty idle session") || strings.Contains(msg, "conflict"):
+		return http.StatusConflict
+	case strings.Contains(msg, "internal") || strings.Contains(msg, "database") ||
+		strings.Contains(msg, "sqlite") || strings.Contains(msg, "not configured"):
+		return http.StatusInternalServerError
+	default:
+		return http.StatusBadRequest
+	}
 }
 
 func (t *Transport) executeWithDedup(ctx context.Context, deviceID string, frame ClientFrame) (any, error) {

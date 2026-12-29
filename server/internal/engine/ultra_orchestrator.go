@@ -280,15 +280,37 @@ func CleanCollabAgentName(raw string) string {
 	return strings.TrimSpace(s)
 }
 
+func isCollabControlTool(tool string) bool {
+	switch strings.ToLower(strings.TrimSpace(tool)) {
+	case "wait", "close_agent", "close", "send_input", "resume_agent", "list_agents":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCollabToolPlaceholder(name string) bool {
+	s := strings.ToLower(strings.TrimSpace(name))
+	return s == "spawn_agent" || s == "spawn" || isCollabControlTool(s)
+}
+
 func extractReceiverThreadIDs(item map[string]any) []string {
 	if item == nil {
 		return nil
 	}
 	var raw any
-	if v, ok := item["receiverThreadIds"]; ok && v != nil {
-		raw = v
-	} else if v, ok := item["receiver_thread_ids"]; ok && v != nil {
-		raw = v
+	for _, key := range []string{
+		"receiverThreadIds", "receiver_thread_ids",
+		"receiverThreadId", "receiver_thread_id",
+		"newThreadId", "new_thread_id",
+		"childThreadId", "child_thread_id",
+		"threadId", "thread_id",
+		"agentThreadId", "agent_thread_id",
+	} {
+		if v, ok := item[key]; ok && v != nil {
+			raw = v
+			break
+		}
 	}
 	var out []string
 	switch list := raw.(type) {
@@ -309,6 +331,18 @@ func extractReceiverThreadIDs(item map[string]any) []string {
 	case string:
 		if t := strings.TrimSpace(list); t != "" {
 			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		for _, key := range []string{"agentsStates", "agents_states"} {
+			if states, ok := item[key].(map[string]any); ok && len(states) == 1 {
+				for tid := range states {
+					if t := strings.TrimSpace(tid); t != "" {
+						out = append(out, t)
+					}
+				}
+				break
+			}
 		}
 	}
 	return out
@@ -337,17 +371,27 @@ func CanonicalCollabAgentID(itemID string, item map[string]any, fallbackName str
 func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]any, status string) map[string]any {
 	now := time.Now().UnixMilli()
 	agentPath := firstString(item, "agentPath", "agent_path")
-	name := CleanCollabAgentName(firstString(item, "name", "agentName", "agent_name", "role", "tool", "title", "agentPath", "agent_path"))
+	// Prefer explicit agent names and agentPath over tool names (e.g. "wait" / "send_input" / "spawn_agent").
+	name := CleanCollabAgentName(firstString(item, "name", "agentName", "agent_name", "agentPath", "agent_path", "role", "title"))
+	if name == "" {
+		if fallbackTool := CleanCollabAgentName(firstString(item, "tool")); fallbackTool != "" && !isCollabToolPlaceholder(fallbackTool) {
+			name = fallbackTool
+		}
+	}
 	if name == "" {
 		name = "Sub-Agent"
 	}
-	role := firstString(item, "role", "agentRole", "agent_role")
+	role := strings.ToLower(strings.TrimSpace(firstString(item, "role", "agentRole", "agent_role")))
 	if role == "" {
 		role = "helper"
 	}
+	parentAgentID := firstString(item, "parentAgentId", "parent_agent_id")
+	if parentAgentID == "" {
+		parentAgentID = "agent_main"
+	}
 	prompt := firstString(item, "prompt", "task", "description", "summary", "query")
 	summary := firstString(item, "task", "prompt", "description", "summary", "query")
-	action := firstString(item, "status", "action", "current_action")
+	action := firstString(item, "action", "current_action", "tool", "status")
 	if action == "" {
 		action = status
 	}
@@ -360,7 +404,7 @@ func BuildCollabAgentPayload(sessionID, turnID, itemID string, item map[string]a
 		"agent_id":        agentID,
 		"session_id":      sessionID,
 		"turn_id":         turnID,
-		"parent_agent_id": "agent_main",
+		"parent_agent_id": parentAgentID,
 		"name":            name,
 		"role":            role,
 		"status":          status,

@@ -454,19 +454,24 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                           color: scheme.primary,
                         ),
                         const SizedBox(height: 6),
-                        for (final agent in runningAgents) ...[
-                          _AgentCard(
-                            agent: agent,
-                            modelLabel: agent.modelRef.isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef),
-                            expanded: _expandedAgentIds.contains(agent.agentId),
-                            cancelling: _cancellingIds.contains(agent.agentId),
-                            onOpenChat: () => _openAgentChat(agent),
-                            onToggleExpand: () => setState(() {
-                              if (!_expandedAgentIds.add(agent.agentId)) {
-                                _expandedAgentIds.remove(agent.agentId);
-                              }
-                            }),
-                            onCancel: ctrl != null && isOnline ? () => unawaited(_cancelAgent(agent)) : null,
+                        for (final item in _flattenAgentsByParent(runningAgents)) ...[
+                          Padding(
+                            padding: EdgeInsets.only(left: item.depth * 16.0),
+                            child: _AgentCard(
+                              agent: item.agent,
+                              modelLabel: item.agent.modelRef.isEmpty
+                                  ? ''
+                                  : formatWorkModelLabel(settings, item.agent.modelRef),
+                              expanded: _expandedAgentIds.contains(item.agent.agentId),
+                              cancelling: _cancellingIds.contains(item.agent.agentId),
+                              onOpenChat: () => _openAgentChat(item.agent),
+                              onToggleExpand: () => setState(() {
+                                if (!_expandedAgentIds.add(item.agent.agentId)) {
+                                  _expandedAgentIds.remove(item.agent.agentId);
+                                }
+                              }),
+                              onCancel: ctrl != null && isOnline ? () => unawaited(_cancelAgent(item.agent)) : null,
+                            ),
                           ),
                           const SizedBox(height: 8),
                         ],
@@ -480,18 +485,23 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                           color: scheme.onSurfaceVariant,
                         ),
                         const SizedBox(height: 6),
-                        for (final agent in completedAgents) ...[
-                          _AgentCard(
-                            agent: agent,
-                            modelLabel: agent.modelRef.isEmpty ? '' : formatWorkModelLabel(settings, agent.modelRef),
-                            expanded: _expandedAgentIds.contains(agent.agentId),
-                            cancelling: false,
-                            onOpenChat: () => _openAgentChat(agent),
-                            onToggleExpand: () => setState(() {
-                              if (!_expandedAgentIds.add(agent.agentId)) {
-                                _expandedAgentIds.remove(agent.agentId);
-                              }
-                            }),
+                        for (final item in _flattenAgentsByParent(completedAgents)) ...[
+                          Padding(
+                            padding: EdgeInsets.only(left: item.depth * 16.0),
+                            child: _AgentCard(
+                              agent: item.agent,
+                              modelLabel: item.agent.modelRef.isEmpty
+                                  ? ''
+                                  : formatWorkModelLabel(settings, item.agent.modelRef),
+                              expanded: _expandedAgentIds.contains(item.agent.agentId),
+                              cancelling: false,
+                              onOpenChat: () => _openAgentChat(item.agent),
+                              onToggleExpand: () => setState(() {
+                                if (!_expandedAgentIds.add(item.agent.agentId)) {
+                                  _expandedAgentIds.remove(item.agent.agentId);
+                                }
+                              }),
+                            ),
                           ),
                           const SizedBox(height: 8),
                         ],
@@ -506,6 +516,39 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
       ),
     );
   }
+}
+
+List<({WorkAgentInfo agent, int depth})> _flattenAgentsByParent(List<WorkAgentInfo> agents) {
+  final ids = {for (final a in agents) a.agentId};
+  final childrenByParent = <String, List<WorkAgentInfo>>{};
+  final roots = <WorkAgentInfo>[];
+  for (final agent in agents) {
+    final pid = agent.parentAgentId.trim();
+    if (pid.isNotEmpty && pid != agent.agentId && ids.contains(pid)) {
+      childrenByParent.putIfAbsent(pid, () => []).add(agent);
+    } else {
+      roots.add(agent);
+    }
+  }
+  final out = <({WorkAgentInfo agent, int depth})>[];
+  final visited = <String>{};
+  void visit(WorkAgentInfo node, int depth) {
+    if (!visited.add(node.agentId)) return;
+    out.add((agent: node, depth: depth.clamp(0, 4)));
+    for (final child in childrenByParent[node.agentId] ?? const <WorkAgentInfo>[]) {
+      visit(child, depth + 1);
+    }
+  }
+
+  for (final root in roots) {
+    visit(root, 0);
+  }
+  for (final agent in agents) {
+    if (!visited.contains(agent.agentId)) {
+      visit(agent, 0);
+    }
+  }
+  return out;
 }
 
 class _RosterSectionHeader extends StatelessWidget {
@@ -674,13 +717,23 @@ class _AgentCard extends StatelessWidget {
         : WorkReasoningEffort.fromWire(agent.reasoningEffort).label;
     final hasOutput = agent.outputPreview.trim().isNotEmpty;
 
+    final lowerStatus = agent.status.trim().toLowerCase();
+    final isFailed = lowerStatus == 'failed' || lowerStatus == 'error';
+    final isCancelled = lowerStatus == 'cancelled' || lowerStatus == 'canceled';
+
     return Material(
       key: ValueKey('agent-card-${agent.agentId}'),
       color: mew.cardSurface,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(18),
         side: BorderSide(
-          color: agent.isActive ? scheme.primary.withValues(alpha: 0.36) : mew.cardBorder.withValues(alpha: 0.9),
+          color: isFailed
+              ? scheme.error.withValues(alpha: 0.45)
+              : isCancelled
+              ? mew.warning.withValues(alpha: 0.45)
+              : agent.isActive
+              ? scheme.primary.withValues(alpha: 0.36)
+              : mew.cardBorder.withValues(alpha: 0.9),
           width: 0.8,
         ),
       ),

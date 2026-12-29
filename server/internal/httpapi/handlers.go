@@ -580,6 +580,8 @@ func (s *Server) handleCompactSession(w http.ResponseWriter, r *http.Request, _ 
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
 			status = http.StatusNotFound
+		} else if errors.Is(err, ErrTurnAlreadyActive) {
+			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error())
 		return
@@ -605,6 +607,8 @@ func (s *Server) handleReviewSession(w http.ResponseWriter, r *http.Request, _ *
 		status := http.StatusBadRequest
 		if errors.Is(err, protocol.ErrSessionNotFound) {
 			status = http.StatusNotFound
+		} else if errors.Is(err, ErrTurnAlreadyActive) {
+			status = http.StatusConflict
 		}
 		writeError(w, status, err.Error())
 		return
@@ -649,16 +653,18 @@ func (s *Server) handleBudgetTopUp(w http.ResponseWriter, r *http.Request, _ *au
 func (s *Server) handleApprovalRespondREST(w http.ResponseWriter, r *http.Request, dev *auth.Device) {
 	aid := r.PathValue("aid")
 	var req struct {
-		SessionID string              `json:"session_id"`
-		Decision  string              `json:"decision"`
-		SteerText string              `json:"steer_text"`
-		Answers   map[string][]string `json:"answers"`
+		SessionID   string              `json:"session_id"`
+		Decision    string              `json:"decision"`
+		SteerText   string              `json:"steer_text"`
+		Feedback    string              `json:"feedback"`
+		RulePattern string              `json:"rule_pattern"`
+		Answers     map[string][]string `json:"answers"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if err := s.respondApprovalWithAnswers(r.Context(), aid, req.SessionID, req.Decision, req.SteerText, dev.DeviceID, req.Answers); err != nil {
+	if err := s.respondApprovalFull(r.Context(), aid, req.SessionID, req.Decision, firstNonEmpty(req.SteerText, req.Feedback), dev.DeviceID, req.Answers, req.RulePattern); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -703,8 +709,15 @@ func (s *Server) openSyncEntities(w http.ResponseWriter, r *http.Request, dev *a
 	if env.Ciphertext == "" || env.EphemeralPub == "" || env.Sig == "" {
 		return nil, errors.New("e2ee envelope fields (ephemeral_pub, nonce, ciphertext, sig) are required")
 	}
-	if env.DeviceID != "" && env.DeviceID != dev.DeviceID {
+	if strings.TrimSpace(env.DeviceID) == "" {
+		return nil, errors.New("envelope device_id is required")
+	}
+	if env.DeviceID != dev.DeviceID {
 		return nil, errors.New("envelope device_id mismatch")
+	}
+	expectedAAD := fmt.Sprintf("%s:%s:sync:v1", s.cfg.NodeID, dev.DeviceID)
+	if env.AAD != expectedAAD {
+		return nil, errors.New("envelope aad mismatch")
 	}
 
 	nodeXPriv, err := s.cfg.X25519PrivateKey()
@@ -838,6 +851,7 @@ func (s *Server) handleSyncRevoke(w http.ResponseWriter, r *http.Request, _ *aut
 	if s.tokens != nil {
 		s.tokens.RevokeAll()
 	}
+	s.materializeVaultSkills()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "summary": s.vault.Summary()})
 }
 
@@ -872,24 +886,94 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request, _
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "summary": s.vault.Summary()})
 }
 
+func collapseDuplicateTopHeading(body string) string {
+	for strings.HasPrefix(body, "# ") {
+		nl := strings.IndexByte(body, '\n')
+		if nl < 0 {
+			break
+		}
+		firstLine := strings.TrimRight(body[:nl], " \t")
+		trimmedRest := strings.TrimLeft(body[nl+1:], "\n")
+		nextLine := trimmedRest
+		if nextNL := strings.IndexByte(trimmedRest, '\n'); nextNL >= 0 {
+			nextLine = trimmedRest[:nextNL]
+		}
+		if strings.TrimRight(nextLine, " \t") == firstLine {
+			body = trimmedRest
+			continue
+		}
+		break
+	}
+	return body
+}
+
 func (s *Server) materializeVaultSkills() {
 	if s.vault == nil || s.paths.SkillsDir == "" {
 		return
 	}
+	s.skillsMu.Lock()
+	defer s.skillsMu.Unlock()
+
+	if err := os.MkdirAll(s.paths.SkillsDir, 0o755); err != nil {
+		return
+	}
+	wantDirs := make(map[string]bool)
 	for _, sk := range s.vault.ListSkills() {
-		slug := sk.Slug
+		slug := strings.TrimSpace(sk.Slug)
 		if slug == "" {
-			slug = sk.ID
+			slug = strings.TrimSpace(sk.ID)
 		}
 		if slug == "" || strings.ContainsAny(slug, `/\..`) {
 			continue
 		}
-		dir := filepath.Join(s.paths.SkillsDir, "mewhub-"+slug)
+		dirName := "mewhub-" + slug
+		wantDirs[dirName] = true
+		dir := filepath.Join(s.paths.SkillsDir, dirName)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			continue
 		}
-		md := fmt.Sprintf("# %s\n\n%s\n", sk.Title, sk.Content)
+		normalized := collapseDuplicateTopHeading(strings.ReplaceAll(sk.Content, "\r\n", "\n"))
+		if strings.HasPrefix(normalized, "# ") {
+			if nl := strings.IndexByte(normalized, '\n'); nl >= 0 && strings.HasPrefix(normalized[nl+1:], "\n") {
+				rest := strings.TrimLeft(normalized[nl+1:], "\n")
+				if strings.HasPrefix(rest, "---\n") && !strings.HasPrefix(rest[4:], "\n") && strings.Contains(rest[4:], "\n---") {
+					normalized = rest
+				}
+			}
+		}
+		var md string
+		if strings.HasPrefix(normalized, "---\n") && strings.Contains(normalized[4:], "\n---") {
+			if closeIdx := strings.Index(normalized[4:], "\n---"); closeIdx >= 0 {
+				afterClose := normalized[4+closeIdx+4:]
+				if strings.HasPrefix(afterClose, "\n") {
+					prefix := normalized[:4+closeIdx+4]
+					bodyStart := strings.TrimLeft(afterClose, "\n")
+					leadingNL := afterClose[:len(afterClose)-len(bodyStart)]
+					normalized = prefix + leadingNL + collapseDuplicateTopHeading(bodyStart)
+				}
+			}
+			md = normalized
+			if !strings.HasSuffix(md, "\n") {
+				md += "\n"
+			}
+		} else {
+			desc := strings.TrimSpace(sk.Title)
+			if desc == "" {
+				desc = slug
+			}
+			md = formatSkillMarkdown(slug, desc, normalized)
+		}
 		_ = os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(md), 0o644)
+	}
+	if entries, err := os.ReadDir(s.paths.SkillsDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "mewhub-") {
+				continue
+			}
+			if !wantDirs[e.Name()] {
+				_ = os.RemoveAll(filepath.Join(s.paths.SkillsDir, e.Name()))
+			}
+		}
 	}
 }
 
@@ -1373,6 +1457,7 @@ func (s *Server) handleAddWorkspace(w http.ResponseWriter, r *http.Request, _ *a
 	}
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 
 	writeJSON(w, http.StatusCreated, enrichWorkspace(r.Context(), ws))
@@ -1607,6 +1692,7 @@ func (s *Server) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request, _
 	}
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"workspace": enrichWorkspace(r.Context(), updated)})
@@ -1697,6 +1783,7 @@ func (s *Server) handleAdoptWorkspace(w http.ResponseWriter, r *http.Request, _ 
 			}
 			if s.metrics != nil {
 				s.metrics.InvalidateDirSizeCache()
+				s.invalidateStorageOverviewCache()
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"workspace":         enrichWorkspace(r.Context(), existing),
@@ -1744,6 +1831,7 @@ func (s *Server) handleAdoptWorkspace(w http.ResponseWriter, r *http.Request, _ 
 			}
 			if s.metrics != nil {
 				s.metrics.InvalidateDirSizeCache()
+				s.invalidateStorageOverviewCache()
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"workspace":         enrichWorkspace(r.Context(), existing),
@@ -1771,6 +1859,7 @@ func (s *Server) handleAdoptWorkspace(w http.ResponseWriter, r *http.Request, _ 
 	}
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"workspace":         enrichWorkspace(r.Context(), ws),
@@ -1946,8 +2035,8 @@ func (s *Server) handleWorkspaceFileRead(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) handleWorkspaceFileDownload(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	wid := r.PathValue("wid")
-	if wid == "." {
-		wid = ""
+	if wid == "." || (wid == "" && r.URL.Path == "/api/v1/workspaces/./download") {
+		wid = NoProjectWorkspaceID
 	}
 	ws, err := s.resolveWorkspace(wid)
 	if err != nil {
@@ -2135,13 +2224,29 @@ func (s *Server) handleWorkspaceUpload(w http.ResponseWriter, r *http.Request, _
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) resolveGitRoot(r *http.Request) (string, error) {
+	wid := r.PathValue("wid")
+	ws, err := s.resolveWorkspace(wid)
+	if err != nil {
+		return "", err
+	}
+	if r != nil && s.store != nil {
+		if sid := strings.TrimSpace(r.URL.Query().Get("session_id")); sid != "" {
+			if sess, sErr := s.store.GetSession(sid); sErr == nil && sess != nil && strings.TrimSpace(sess.WorktreePath) != "" {
+				return sess.WorktreePath, nil
+			}
+		}
+	}
+	return ws.Path, nil
+}
+
 func (s *Server) handleWorkspaceGitStatus(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	st, err := workspace.GitStatus(r.Context(), ws.Path)
+	st, err := workspace.GitStatus(r.Context(), root)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2150,12 +2255,12 @@ func (s *Server) handleWorkspaceGitStatus(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleWorkspaceGitDiff(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
-	st, stErr := workspace.GitStatus(r.Context(), ws.Path)
+	st, stErr := workspace.GitStatus(r.Context(), root)
 	if stErr == nil && !st.IsGitRepo {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"is_git_repo":     false,
@@ -2167,7 +2272,7 @@ func (s *Server) handleWorkspaceGitDiff(w http.ResponseWriter, r *http.Request, 
 		})
 		return
 	}
-	diffRes, err := workspace.GitDiff(r.Context(), ws.Path, r.URL.Query().Get("path"))
+	diffRes, err := workspace.GitDiff(r.Context(), root, r.URL.Query().Get("path"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2189,13 +2294,13 @@ func (s *Server) handleWorkspaceGitDiff(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) handleWorkspaceGitLog(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	commits, err := workspace.GitLog(r.Context(), ws.Path, limit)
+	commits, err := workspace.GitLog(r.Context(), root, limit)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -2204,7 +2309,7 @@ func (s *Server) handleWorkspaceGitLog(w http.ResponseWriter, r *http.Request, _
 }
 
 func (s *Server) handleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -2216,7 +2321,7 @@ func (s *Server) handleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 	if req.TurnID == "" {
 		req.TurnID = "cp_" + uuid.NewString()[:8]
 	}
-	cp, err := workspace.CreateShadowCheckpoint(r.Context(), ws.Path, req.TurnID)
+	cp, err := workspace.CreateShadowCheckpoint(r.Context(), root, req.TurnID)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -2225,7 +2330,7 @@ func (s *Server) handleWorkspaceCheckpoint(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleWorkspaceRollback(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -2242,7 +2347,7 @@ func (s *Server) handleWorkspaceRollback(w http.ResponseWriter, r *http.Request,
 	if id == "" {
 		id = req.CheckpointID
 	}
-	if err := workspace.RollbackShadowCheckpoint(r.Context(), ws.Path, id); err != nil {
+	if err := workspace.RollbackShadowCheckpoint(r.Context(), root, id); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2250,7 +2355,7 @@ func (s *Server) handleWorkspaceRollback(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleWorkspaceRevertHunk(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
-	ws, err := s.resolveWorkspace(r.PathValue("wid"))
+	root, err := s.resolveGitRoot(r)
 	if err != nil {
 		writeError(w, http.StatusNotFound, err.Error())
 		return
@@ -2263,7 +2368,7 @@ func (s *Server) handleWorkspaceRevertHunk(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid json body")
 		return
 	}
-	if err := workspace.RevertHunk(r.Context(), ws.Path, req.Path, req.HunkIndex); err != nil {
+	if err := workspace.RevertHunk(r.Context(), root, req.Path, req.HunkIndex); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2934,30 +3039,41 @@ func (s *Server) revertSession(ctx context.Context, sessionID, beforeTurnID stri
 	}
 	beforeTurnID = strings.TrimSpace(beforeTurnID)
 
-	s.workMu.Lock()
-	w := s.workers[sessionID]
-	s.workMu.Unlock()
+	meta := parseSessionMeta(sess.MetaJSON)
+	engineTurnID := beforeTurnID
+	checkpointID := ""
 
-	nativeReverted := false
-	if rw, ok := w.(engine.RevertibleWorker); ok {
-		if err := rw.RevertThread(ctx, beforeTurnID); err != nil {
-			return nil, err
+	if beforeTurnID != "" {
+		if mappedCP := strings.TrimSpace(meta.TurnCheckpoints[beforeTurnID]); mappedCP != "" {
+			// Caller passed an engine turn ID (or self-mapped checkpoint ID).
+			checkpointID = mappedCP
+		} else {
+			// Reverse lookup: caller passed a synthetic shadow checkpoint ID (trn_*).
+			for engID, cpID := range meta.TurnCheckpoints {
+				if cpID == beforeTurnID {
+					checkpointID = beforeTurnID
+					if engID != beforeTurnID {
+						engineTurnID = engID
+					}
+					break
+				}
+			}
 		}
-		nativeReverted = true
+		if checkpointID == "" {
+			checkpointID = beforeTurnID
+		}
 	}
 
-	filesReverted := false
-	checkpointID := ""
+	var workPath string
 	if revertFiles {
 		ws, err := s.resolveWorkspace(sess.WorkspaceID)
 		if err != nil {
 			return nil, err
 		}
-		workPath := ws.Path
+		workPath = ws.Path
 		if sess.WorktreePath != "" {
 			workPath = sess.WorktreePath
 		}
-		checkpointID = beforeTurnID
 		if checkpointID == "" {
 			if evs, evErr := s.store.ListEventsByTypePrefixes(sessionID, []string{protocol.EventCheckpointCreated}); evErr == nil && len(evs) > 0 {
 				last := evs[len(evs)-1]
@@ -2969,14 +3085,52 @@ func (s *Server) revertSession(ctx context.Context, sessionID, beforeTurnID stri
 				checkpointID = firstNonEmpty(cpPayload.CheckpointID, cpPayload.TurnID, last.TurnID)
 			}
 		}
-		if checkpointID == "" {
-			if cps, cpErr := workspace.ListShadowCheckpoints(ctx, workPath); cpErr == nil && len(cps) > 0 {
-				checkpointID = cps[len(cps)-1].TurnID
-			}
+		cps, _ := workspace.ListShadowCheckpoints(ctx, workPath)
+		if checkpointID == "" && len(cps) > 0 {
+			checkpointID = cps[len(cps)-1].TurnID
 		}
 		if checkpointID == "" {
 			return nil, errors.New("no shadow checkpoint available to revert files")
 		}
+		// Validate the target shadow checkpoint exists BEFORE mutating the live Codex thread.
+		foundCP := false
+		for _, cp := range cps {
+			if cp.TurnID == checkpointID {
+				foundCP = true
+				break
+			}
+		}
+		if !foundCP {
+			return nil, fmt.Errorf("shadow checkpoint %s not found", checkpointID)
+		}
+		if engineTurnID == "" && checkpointID != "" {
+			for engID, cpID := range meta.TurnCheckpoints {
+				if cpID == checkpointID && engID != checkpointID {
+					engineTurnID = engID
+					break
+				}
+			}
+		}
+	}
+
+	s.workMu.Lock()
+	w := s.workers[sessionID]
+	s.workMu.Unlock()
+
+	nativeReverted := false
+	if rw, ok := w.(engine.RevertibleWorker); ok {
+		targetTurn := engineTurnID
+		if targetTurn == "" {
+			targetTurn = beforeTurnID
+		}
+		if err := rw.RevertThread(ctx, targetTurn); err != nil {
+			return nil, err
+		}
+		nativeReverted = true
+	}
+
+	filesReverted := false
+	if revertFiles {
 		if err := workspace.RollbackShadowCheckpoint(ctx, workPath, checkpointID); err != nil {
 			return nil, err
 		}
@@ -2989,17 +3143,45 @@ func (s *Server) revertSession(ctx context.Context, sessionID, beforeTurnID stri
 			"severity":       "info",
 			"code":           "thread_reverted",
 			"before_turn_id": checkpointID,
-			"message":        fmt.Sprintf("Restored workspace files to checkpoint %s.", checkpointID),
+			"message":        fmt.Sprintf("Restored workspace files to checkpoint %s (native conversation revert is unsupported on this engine).", checkpointID),
 		})
 	}
-	return map[string]any{
+	res := map[string]any{
 		"ok":              true,
 		"session_id":      sessionID,
 		"before_turn_id":  beforeTurnID,
+		"engine_turn_id":  engineTurnID,
 		"native_reverted": nativeReverted,
 		"files_reverted":  filesReverted,
 		"checkpoint_id":   checkpointID,
-	}, nil
+	}
+	if !nativeReverted && !filesReverted {
+		res["warning"] = "Native conversation revert is not supported on this engine. Pass revert_files: true to restore workspace files from a shadow checkpoint."
+	} else if !nativeReverted && filesReverted {
+		res["warning"] = "Workspace files were restored, but native conversation history was not reverted because this engine does not support thread revert."
+	}
+	return res, nil
+}
+
+func exitCodeFromShellErr(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode(), true
+	}
+	const prefix = "exit status "
+	msg := strings.TrimSpace(err.Error())
+	if idx := strings.LastIndex(msg, prefix); idx >= 0 {
+		numStr := strings.TrimSpace(msg[idx+len(prefix):])
+		if fields := strings.Fields(numStr); len(fields) > 0 {
+			if code, pErr := strconv.Atoi(fields[0]); pErr == nil {
+				return code, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (s *Server) handleSessionShell(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
@@ -3039,13 +3221,83 @@ func (s *Server) runSessionShell(ctx context.Context, sessionID, command string,
 	turnID := s.activeTurns[sessionID]
 	s.workMu.Unlock()
 
-	if sw, ok := w.(engine.ShellWorker); ok {
+	if dsw, ok := w.(engine.DetailedShellWorker); ok {
+		res, err := dsw.RunShellCommandDetailed(ctx, command, timeoutMs)
+		if err == nil {
+			status := "completed"
+			if res.ExitCode != 0 {
+				status = "failed"
+			}
+			return map[string]any{
+				"ok":        res.ExitCode == 0,
+				"mode":      "native",
+				"command":   command,
+				"status":    status,
+				"exit_code": res.ExitCode,
+				"stdout":    res.Stdout,
+				"stderr":    res.Stderr,
+				"output":    res.Output,
+			}, nil
+		}
+		if !strings.Contains(err.Error(), "-32601") {
+			if code, isExit := exitCodeFromShellErr(err); isExit {
+				stderrStr := res.Stderr
+				if stderrStr == "" {
+					var ee *exec.ExitError
+					if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+						stderrStr = string(ee.Stderr)
+					}
+				}
+				outStr := res.Output
+				if outStr == "" {
+					if stderrStr != "" {
+						outStr = stderrStr
+					} else {
+						outStr = err.Error()
+					}
+				}
+				return map[string]any{
+					"ok":        false,
+					"mode":      "native",
+					"command":   command,
+					"status":    "failed",
+					"exit_code": code,
+					"stdout":    res.Stdout,
+					"stderr":    stderrStr,
+					"output":    outStr,
+				}, nil
+			}
+			return nil, err
+		}
+	} else if sw, ok := w.(engine.ShellWorker); ok {
 		err := sw.RunShellCommand(ctx, command, timeoutMs)
 		if err == nil {
 			return map[string]any{
-				"ok":      true,
-				"mode":    "native",
-				"command": command,
+				"ok":        true,
+				"mode":      "native",
+				"command":   command,
+				"status":    "completed",
+				"exit_code": 0,
+			}, nil
+		}
+		if code, isExit := exitCodeFromShellErr(err); isExit {
+			stderrStr := ""
+			var ee *exec.ExitError
+			if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+				stderrStr = string(ee.Stderr)
+			}
+			outStr := stderrStr
+			if outStr == "" {
+				outStr = err.Error()
+			}
+			return map[string]any{
+				"ok":        false,
+				"mode":      "native",
+				"command":   command,
+				"status":    "failed",
+				"exit_code": code,
+				"stderr":    stderrStr,
+				"output":    outStr,
 			}, nil
 		}
 		if !strings.Contains(err.Error(), "-32601") {
@@ -3155,11 +3407,13 @@ func (s *Server) runSessionShell(ctx context.Context, sessionID, command string,
 	})
 
 	return map[string]any{
-		"ok":        true,
+		"ok":        exitCode == 0,
 		"mode":      "workspace_shell",
 		"command":   command,
 		"status":    status,
 		"exit_code": exitCode,
+		"stdout":    stdoutStr,
+		"stderr":    stderrStr,
 		"output":    outText,
 	}, nil
 }
@@ -3185,6 +3439,8 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 func (b *cappedBuffer) String() string { return b.buf.String() }
+
+var builtinMewHubWebTools = []string{"web_search", "web_fetch", "academic_search"}
 
 func (s *Server) handleSessionMCPStatus(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
 	sid := r.PathValue("sid")
@@ -3256,20 +3512,36 @@ func (s *Server) collectSessionMCPStatus(ctx context.Context, sessionID string, 
 	}
 
 	merged := make([]map[string]any, 0)
+	sawWeb := false
+	webExplicitlyDisabled := false
 	if s.vault != nil {
 		for _, m := range s.vault.ListMCPs() {
+			if m.ID == "mewhub_web" {
+				sawWeb = true
+				if !m.Enabled {
+					webExplicitlyDisabled = true
+				}
+			}
 			status := "configured"
 			if !m.Enabled {
 				status = "disabled"
 			}
+			itemURL := m.URL
+			if itemURL == "" && s.proxyAddr != "" && m.ID == "mewhub_web" {
+				itemURL = fmt.Sprintf("http://%s/mcp/mewhub_web", s.proxyAddr)
+			}
+			var initTools []string = []string{}
+			if m.ID == "mewhub_web" {
+				initTools = append([]string(nil), builtinMewHubWebTools...)
+			}
 			item := map[string]any{
 				"id":          m.ID,
 				"name":        m.Name,
-				"url":         m.URL,
+				"url":         itemURL,
 				"enabled":     m.Enabled,
 				"status":      status,
 				"auth_status": "",
-				"tools":       []string{},
+				"tools":       initTools,
 				"tools_error": "",
 			}
 			var match map[string]any
@@ -3298,10 +3570,19 @@ func (s *Server) collectSessionMCPStatus(ctx context.Context, sessionID string, 
 			continue
 		}
 		name := firstNonEmpty(strFromAny(entry["name"]), strFromAny(entry["id"]))
+		id := firstNonEmpty(strFromAny(entry["id"]), name)
+		isWeb := strings.EqualFold(id, "mewhub_web") || strings.EqualFold(name, "mewhub_web")
+		if isWeb {
+			sawWeb = true
+		}
+		itemURL := strFromAny(entry["url"])
+		if itemURL == "" && isWeb && s.proxyAddr != "" {
+			itemURL = fmt.Sprintf("http://%s/mcp/mewhub_web", s.proxyAddr)
+		}
 		item := map[string]any{
-			"id":          firstNonEmpty(strFromAny(entry["id"]), name),
+			"id":          id,
 			"name":        name,
-			"url":         strFromAny(entry["url"]),
+			"url":         itemURL,
 			"enabled":     true,
 			"status":      "connected",
 			"auth_status": "",
@@ -3309,7 +3590,24 @@ func (s *Server) collectSessionMCPStatus(ctx context.Context, sessionID string, 
 			"tools_error": "",
 		}
 		mergeLiveMCPFields(item, entry)
+		if isWeb {
+			if tools, _ := item["tools"].([]string); len(tools) == 0 {
+				item["tools"] = append([]string(nil), builtinMewHubWebTools...)
+			}
+		}
 		merged = append(merged, item)
+	}
+	if !sawWeb && !webExplicitlyDisabled && s.proxyAddr != "" {
+		merged = append(merged, map[string]any{
+			"id":          "mewhub_web",
+			"name":        "MewHub Web & Research",
+			"url":         fmt.Sprintf("http://%s/mcp/mewhub_web", s.proxyAddr),
+			"enabled":     true,
+			"status":      "configured",
+			"auth_status": "",
+			"tools":       append([]string(nil), builtinMewHubWebTools...),
+			"tools_error": "",
+		})
 	}
 
 	out := map[string]any{
@@ -3328,6 +3626,11 @@ func (s *Server) collectSessionMCPStatus(ctx context.Context, sessionID string, 
 }
 
 func mergeLiveMCPFields(dst, live map[string]any) {
+	if strFromAny(dst["url"]) == "" {
+		if u := strFromAny(live["url"]); u != "" {
+			dst["url"] = u
+		}
+	}
 	if authSt := firstNonEmpty(strFromAny(live["authStatus"]), strFromAny(live["auth_status"])); authSt != "" {
 		dst["auth_status"] = authSt
 	}
@@ -3342,7 +3645,9 @@ func mergeLiveMCPFields(dst, live map[string]any) {
 		dst["tools_error"] = te
 	}
 	tools := extractMCPToolNames(live["tools"])
-	dst["tools"] = tools
+	if len(tools) > 0 || !strings.EqualFold(strFromAny(dst["id"]), "mewhub_web") {
+		dst["tools"] = tools
+	}
 }
 
 func extractMCPToolNames(v any) []string {

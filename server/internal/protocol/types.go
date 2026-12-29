@@ -93,32 +93,32 @@ type EventEnvelope struct {
 
 // Session represents a persistent work session in SQLite.
 type Session struct {
-	SessionID         string  `json:"session_id"`
-	WorkspaceID       string  `json:"workspace_id"`
-	WorkspaceName     string  `json:"workspace_name,omitempty"`
-	WorkspacePath     string  `json:"workspace_path,omitempty"`
-	GitBranch         string  `json:"git_branch,omitempty"`
-	Title             string  `json:"title"`
-	EngineID          string  `json:"engine_id"`
-	ThreadID          string  `json:"thread_id,omitempty"`
-	State             string  `json:"state"`
-	ModelRef          string  `json:"model_ref,omitempty"`
-	ApprovalPolicy    string  `json:"approval_policy"`
-	ReasoningEffort   string  `json:"reasoning_effort,omitempty"`
-	ExecutionTier     string  `json:"execution_tier,omitempty"`
-	Pinned            bool    `json:"pinned"`
-	WorktreePath      string  `json:"worktree_path,omitempty"`
-	LastSeq           int64   `json:"last_seq"`
-	TotalInputTokens  int64   `json:"total_input_tokens"`
-	TotalOutputTokens int64   `json:"total_output_tokens"`
-	EstimatedUSD      float64 `json:"estimated_usd"`
-	LastPreview       string  `json:"last_preview,omitempty"`
-	ActiveAgentCount  int     `json:"active_agent_count"`
-	FilesChanged      int     `json:"files_changed"`
-	Additions         int     `json:"additions"`
-	Deletions         int     `json:"deletions"`
-	CreatedAt         int64   `json:"created_at"`
-	UpdatedAt         int64   `json:"updated_at"`
+	SessionID           string  `json:"session_id"`
+	WorkspaceID         string  `json:"workspace_id"`
+	WorkspaceName       string  `json:"workspace_name,omitempty"`
+	WorkspacePath       string  `json:"workspace_path,omitempty"`
+	GitBranch           string  `json:"git_branch,omitempty"`
+	Title               string  `json:"title"`
+	EngineID            string  `json:"engine_id"`
+	ThreadID            string  `json:"thread_id,omitempty"`
+	State               string  `json:"state"`
+	ModelRef            string  `json:"model_ref,omitempty"`
+	ApprovalPolicy      string  `json:"approval_policy"`
+	ReasoningEffort     string  `json:"reasoning_effort,omitempty"`
+	ExecutionTier       string  `json:"execution_tier,omitempty"`
+	Pinned              bool    `json:"pinned"`
+	WorktreePath        string  `json:"worktree_path,omitempty"`
+	LastSeq             int64   `json:"last_seq"`
+	TotalInputTokens    int64   `json:"total_input_tokens"`
+	TotalOutputTokens   int64   `json:"total_output_tokens"`
+	EstimatedUSD        float64 `json:"estimated_usd"`
+	LastPreview         string  `json:"last_preview,omitempty"`
+	ActiveAgentCount    int     `json:"active_agent_count"`
+	FilesChanged        int     `json:"files_changed"`
+	Additions           int     `json:"additions"`
+	Deletions           int     `json:"deletions"`
+	CreatedAt           int64   `json:"created_at"`
+	UpdatedAt           int64   `json:"updated_at"`
 	Archived            bool    `json:"archived"`
 	LastCompletedSeq    int64   `json:"last_completed_seq"`
 	LastCompletedAt     int64   `json:"last_completed_at"`
@@ -168,22 +168,28 @@ type AgentRecord struct {
 
 // PendingApproval represents a persisted interactive approval request awaiting mobile decision.
 type PendingApproval struct {
-	ApprovalID  string   `json:"approval_id"`
-	SessionID   string   `json:"session_id"`
-	TurnID      string   `json:"turn_id,omitempty"`
-	RPCID       string   `json:"rpc_id,omitempty"`
-	Kind        string   `json:"kind"` // command | file_change | network | mcp_tool | permission_escalation
-	RiskLevel   string   `json:"risk_level"`
-	RiskReasons []string `json:"risk_reasons,omitempty"`
-	Command     string   `json:"command,omitempty"`
-	DiffPreview string   `json:"diff_preview,omitempty"`
-	BlastRadius any      `json:"blast_radius,omitempty"`
-	Status      string   `json:"status"` // pending | resolved | expired | aborted_on_restart
-	Decision    string   `json:"decision,omitempty"`
-	ResolvedBy  string   `json:"resolved_by,omitempty"`
-	ExpiresAt   int64    `json:"expires_at"`
-	CreatedAt   int64    `json:"created_at"`
-	ResolvedAt  int64    `json:"resolved_at,omitempty"`
+	ApprovalID       string           `json:"approval_id"`
+	SessionID        string           `json:"session_id"`
+	TurnID           string           `json:"turn_id,omitempty"`
+	RPCID            string           `json:"rpc_id,omitempty"`
+	Kind             string           `json:"kind"` // command | file_change | network | mcp_tool | permission_escalation
+	RiskLevel        string           `json:"risk_level"`
+	RiskReasons      []string         `json:"risk_reasons,omitempty"`
+	Command          string           `json:"command,omitempty"`
+	DiffPreview      string           `json:"diff_preview,omitempty"`
+	BlastRadius      any              `json:"blast_radius,omitempty"`
+	Title            string           `json:"title,omitempty"`
+	CallID           string           `json:"call_id,omitempty"`
+	MCPArgs          any              `json:"mcp_args,omitempty"`
+	Rationale        string           `json:"rationale,omitempty"`
+	AllowedDecisions []string         `json:"allowed_decisions,omitempty"`
+	Questions        []map[string]any `json:"questions,omitempty"`
+	Status           string           `json:"status"` // pending | resolved | expired | aborted_on_restart
+	Decision         string           `json:"decision,omitempty"`
+	ResolvedBy       string           `json:"resolved_by,omitempty"`
+	ExpiresAt        int64            `json:"expires_at"`
+	CreatedAt        int64            `json:"created_at"`
+	ResolvedAt       int64            `json:"resolved_at,omitempty"`
 }
 
 // ClientFrame is an uplink command sent over WSS or POST /api/v1/rpc.

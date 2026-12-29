@@ -190,7 +190,7 @@ func TestEndToEndAuthE2EESyncSessionTurnApprovalAndWipe(t *testing.T) {
 			Payload:  providerJSON,
 		}},
 	})
-	env, err := vault.SealEnvelope(syncPayload, "sync:snapshot:1", devID, nodeXPub, devEdPriv)
+	env, err := vault.SealEnvelope(syncPayload, cfg.NodeID+":"+devID+":sync:v1", devID, nodeXPub, devEdPriv)
 	if err != nil {
 		t.Fatalf("SealEnvelope: %v", err)
 	}
@@ -785,13 +785,13 @@ func TestV210AgentsSkillsWorkspacesGitPRAndWorkerRestart(t *testing.T) {
 		return r
 	}
 
-	// 1. Capabilities reports default PackVersion 2.6.0 & new features.
+	// 1. Capabilities reports default PackVersion 2.7.0 & new features.
 	capResp := doAuthed(http.MethodGet, "/api/v1/node/capabilities", nil)
 	var caps map[string]any
 	_ = json.NewDecoder(capResp.Body).Decode(&caps)
 	_ = capResp.Body.Close()
-	if caps["pack_version"] != "2.6.0" {
-		t.Fatalf("expected pack_version 2.6.0, got %v", caps["pack_version"])
+	if caps["pack_version"] != "2.7.0" {
+		t.Fatalf("expected pack_version 2.7.0, got %v", caps["pack_version"])
 	}
 
 	// 2. _none scratch workspace works automatically when no workspaces exist.
@@ -1616,7 +1616,7 @@ func TestE2EEMultiDeviceSyncMergeInventoryAndReplace(t *testing.T) {
 	pushSealed := func(dev testDev, path string, entities []vault.SyncEntity) map[string]any {
 		t.Helper()
 		payload, _ := json.Marshal(map[string]any{"entities": entities})
-		env, err := vault.SealEnvelope(payload, "sync:"+path, dev.id, dev.nodeX, dev.priv)
+		env, err := vault.SealEnvelope(payload, cfg.NodeID+":"+dev.id+":sync:v1", dev.id, dev.nodeX, dev.priv)
 		if err != nil {
 			t.Fatalf("SealEnvelope: %v", err)
 		}
@@ -2206,4 +2206,3 @@ drainLoop:
 	}
 	_ = url.PathEscape("ok")
 }
-

@@ -515,7 +515,15 @@ abstract final class WorkEventReducer {
 
   static bool _isReadOnlyKind(String kind) {
     final lower = kind.trim().toLowerCase();
-    return lower == 'file_read' || lower == 'read' || lower == 'search' || lower == 'grep' || lower == 'list_files';
+    return lower == 'file_read' ||
+        lower == 'read' ||
+        lower == 'search' ||
+        lower == 'grep' ||
+        lower == 'list_files' ||
+        lower == 'glob' ||
+        lower == 'ls' ||
+        lower == 'web_search' ||
+        lower == 'web_fetch';
   }
 }
 
@@ -838,6 +846,29 @@ class WorkEventReducerAccumulator {
     _entries.add(notice);
   }
 
+  void _expirePendingApprovals(WorkEvent ev, {required String note}) {
+    final turnId = ev.turnId?.trim() ?? '';
+    for (final entry in _approvalsById.entries.toList()) {
+      final req = entry.value;
+      if (req.resolved) continue;
+      final reqTurnId = req.turnId?.trim() ?? '';
+      if (turnId.isNotEmpty && reqTurnId.isNotEmpty && reqTurnId != turnId) continue;
+      final updated = req.copyWith(resolved: true, decision: WorkApprovalDecision.deny, resolvedNote: note);
+      _approvalsById[entry.key] = updated;
+      _approvalsDirty = true;
+      final idx = _approvalEntryIndex[entry.key];
+      if (idx != null) {
+        _entries[idx] = ApprovalEntry(
+          id: 'approval:${entry.key}',
+          turnId: updated.turnId,
+          seq: ev.seq,
+          tsMs: ev.tsMs,
+          request: updated,
+        );
+      }
+    }
+  }
+
   void _applyToolCallUpdate(String callId, WorkToolCall Function(WorkToolCall existing) transform) {
     final loc = _toolLocByCallId[callId];
     if (loc == null) return;
@@ -887,7 +918,13 @@ class WorkEventReducerAccumulator {
         if (snapState != null) {
           _sessionState = WorkSessionState.fromWire(snapState, _sessionState);
         }
-        final snapSteps = p['plan_steps'] ?? p['steps'] ?? snapSession['plan_steps'] ?? snapSession['steps'];
+        final snapSteps =
+            p['plan_steps'] ??
+            p['steps'] ??
+            p['plan'] ??
+            snapSession['plan_steps'] ??
+            snapSession['steps'] ??
+            snapSession['plan'];
         if (snapSteps != null) {
           _planSteps = mapList(snapSteps, WorkPlanStep.fromJson);
         }
@@ -1034,7 +1071,7 @@ class WorkEventReducerAccumulator {
                 seq: ev.seq,
                 tsMs: ev.tsMs,
                 text: text,
-                attachments: asList(p['attachments']).map((e) => e.toString()).toList(),
+                attachments: asList(p['attachments'] ?? p['images']).map((e) => e.toString()).toList(),
                 clientMsgId: clientMsgId,
               ),
             );
@@ -1090,7 +1127,10 @@ class WorkEventReducerAccumulator {
 
       case 'turn.interrupted':
         _clearRetrying(ev.turnId);
-        if (_sessionState == WorkSessionState.running || _sessionState == WorkSessionState.waitingApproval) {
+        _expirePendingApprovals(ev, note: 'Turn interrupted');
+        if (_sessionState == WorkSessionState.running ||
+            _sessionState == WorkSessionState.waitingApproval ||
+            _sessionState == WorkSessionState.waitingInput) {
           _sessionState = WorkSessionState.idle;
         }
         final reason = WorkEventReducer._extractErrorMessage(p['reason'] ?? p['message']);
@@ -1110,6 +1150,7 @@ class WorkEventReducerAccumulator {
 
       case 'turn.failed':
         _clearRetrying(ev.turnId);
+        _expirePendingApprovals(ev, note: 'Turn failed');
         _sessionState = WorkSessionState.error;
         final turnMap = asMap(p['turn']);
         var msg = WorkEventReducer._extractErrorMessage(p['error']);
@@ -1130,7 +1171,7 @@ class WorkEventReducerAccumulator {
         );
 
       case 'plan.updated':
-        _planSteps = mapList(p['steps'], WorkPlanStep.fromJson);
+        _planSteps = mapList(p['steps'] ?? p['plan'], WorkPlanStep.fromJson);
 
       case 'reasoning.delta':
       case 'thinking.delta':
@@ -1289,14 +1330,30 @@ class WorkEventReducerAccumulator {
         final riskLevel = p['risk_level'] != null || p['riskLevel'] != null
             ? WorkRiskLevel.fromWire(p['risk_level'] ?? p['riskLevel'], defaultRisk)
             : defaultRisk;
+        final title = asStr(p['title'] ?? p['name'], kind);
+        final argsPreview = asStr(p['args_preview'] ?? p['argsPreview'] ?? p['command']);
+        final args = asMap(p['args']);
+        if (_toolLocByCallId.containsKey(callId)) {
+          _applyToolCallUpdate(
+            callId,
+            (existing) => existing.copyWith(
+              kind: kind,
+              title: title.isNotEmpty ? title : existing.title,
+              argsPreview: argsPreview.isNotEmpty ? argsPreview : existing.argsPreview,
+              args: args.isNotEmpty ? args : existing.args,
+              riskLevel: riskLevel,
+            ),
+          );
+          break;
+        }
         final call = WorkToolCall(
           callId: callId,
           itemId: ev.itemId,
           turnId: ev.turnId,
           kind: kind,
-          title: asStr(p['title'] ?? p['name'], kind),
-          argsPreview: asStr(p['args_preview'] ?? p['argsPreview'] ?? p['command']),
-          args: asMap(p['args']),
+          title: title,
+          argsPreview: argsPreview,
+          args: args,
           riskLevel: riskLevel,
           startedAtMs: ev.tsMs,
           parentCallId: asStrOrNull(p['parent_call_id'] ?? p['parentCallId']),
@@ -1360,22 +1417,34 @@ class WorkEventReducerAccumulator {
         if (itemType == 'usermessage' || itemType == 'user_message') break;
         final callId = asStr(p['call_id'] ?? p['callId'] ?? ev.itemId);
         final exitCode = asIntOrNull(p['exit_code'] ?? p['exitCode']);
+        final rawStatus = asStr(p['status']).trim().toLowerCase();
         final isError = asBool(p['is_error'] ?? p['isError']) || (exitCode != null && exitCode != 0);
-        final status = asStr(p['status'], isError ? 'failed' : 'completed');
+        final isTerminalNonFailed =
+            rawStatus == 'denied' || rawStatus == 'declined' || rawStatus == 'cancelled' || rawStatus == 'canceled';
+        final status = isError
+            ? (isTerminalNonFailed ? rawStatus : 'failed')
+            : (rawStatus.isNotEmpty ? rawStatus : 'completed');
         final durationMs = asIntOrNull(p['duration_ms'] ?? p['durationMs']);
         final summary = asStrOrNull(p['summary']);
         final fullOutput = asStrOrNull(p['output']);
-        _applyToolCallUpdate(
-          callId,
-          (existing) => existing.copyWith(
+        _applyToolCallUpdate(callId, (existing) {
+          final trimmedFull = fullOutput?.trim() ?? '';
+          final trimmedStderr = existing.stderr.trim();
+          final isDupStderr =
+              isError && trimmedFull.isNotEmpty && trimmedStderr.isNotEmpty && trimmedFull == trimmedStderr;
+          final nextOutput = (fullOutput != null && fullOutput.isNotEmpty && !isDupStderr)
+              ? fullOutput
+              : existing.output;
+          return existing.copyWith(
             status: status,
+            isError: isError,
             exitCode: exitCode ?? existing.exitCode,
             durationMs: durationMs ?? (ev.tsMs - existing.startedAtMs).clamp(0, 1 << 30),
             summary: summary ?? existing.summary,
-            output: fullOutput != null && fullOutput.isNotEmpty ? fullOutput : existing.output,
+            output: nextOutput,
             completedAtMs: ev.tsMs,
-          ),
-        );
+          );
+        });
 
       case 'approval.requested':
         final req = WorkApprovalRequest.fromJson(p, sessionId: ev.sessionId, seq: ev.seq);
@@ -1432,8 +1501,10 @@ class WorkEventReducerAccumulator {
 
       case 'file.diff_updated':
       case 'file.diff':
+        final hasFilesList = p['files'] is List;
+        final isSummaryOnly = !hasFilesList && p['path'] == null;
         final files = <WorkDiffFile>[];
-        if (p['files'] is List) {
+        if (hasFilesList) {
           files.addAll(mapList(p['files'], WorkDiffFile.fromJson));
         } else if (p['path'] != null) {
           files.add(WorkDiffFile.fromJson(p));
@@ -1442,24 +1513,31 @@ class WorkEventReducerAccumulator {
           _diffsByPath[file.path] = file;
           _diffsDirty = true;
         }
-        final hasExplicitSummary =
-            p.containsKey('files_changed') ||
-            p.containsKey('filesChanged') ||
+        final hasExplicitFilesChanged = p.containsKey('files_changed') || p.containsKey('filesChanged');
+        final hasExplicitAdd =
             p.containsKey('total_additions') ||
-            p.containsKey('additions') ||
+            p.containsKey('totalAdditions') ||
+            ((hasFilesList || isSummaryOnly) && p.containsKey('additions'));
+        final hasExplicitDel =
             p.containsKey('total_deletions') ||
-            p.containsKey('deletions');
+            p.containsKey('totalDeletions') ||
+            ((hasFilesList || isSummaryOnly) && p.containsKey('deletions'));
+        final hasExplicitSummary = hasExplicitFilesChanged || hasExplicitAdd || hasExplicitDel;
         if (hasExplicitSummary) {
-          if (p.containsKey('files_changed') || p.containsKey('filesChanged')) {
+          if (hasExplicitFilesChanged) {
             _explicitFilesChanged = asIntOrNull(p['files_changed'] ?? p['filesChanged']);
             _diffsDirty = true;
           }
-          if (p.containsKey('total_additions') || p.containsKey('additions')) {
-            _explicitAdditions = asIntOrNull(p['total_additions'] ?? p['additions']);
+          if (hasExplicitAdd) {
+            _explicitAdditions = asIntOrNull(
+              p['total_additions'] ?? p['totalAdditions'] ?? ((hasFilesList || isSummaryOnly) ? p['additions'] : null),
+            );
             _diffsDirty = true;
           }
-          if (p.containsKey('total_deletions') || p.containsKey('deletions')) {
-            _explicitDeletions = asIntOrNull(p['total_deletions'] ?? p['deletions']);
+          if (hasExplicitDel) {
+            _explicitDeletions = asIntOrNull(
+              p['total_deletions'] ?? p['totalDeletions'] ?? ((hasFilesList || isSummaryOnly) ? p['deletions'] : null),
+            );
             _diffsDirty = true;
           }
         } else if (files.isNotEmpty) {

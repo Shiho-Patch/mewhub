@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -142,76 +143,341 @@ func (p *Proxy) dispatchUpstream(
 	req map[string]any,
 	stream bool,
 	scrubber *vault.Scrubber,
-) (upstreamResp *http.Response, kind string, keyDomain string, freeformTools map[string]bool, ok bool) {
+) (upstreamResp *http.Response, kind string, keyDomain string, toolMap *outboundToolMap, ok bool) {
+	return p.dispatchUpstreamForProtocol(w, r, scope, providerID, provider, modelCfg, req, stream, "responses", scrubber)
+}
+
+func reqReasoningEffort(req map[string]any) string {
+	if rm, ok := req["reasoning"].(map[string]any); ok {
+		if e := normalizeOutboundReasoningEffort(asString(rm["effort"])); e != "" {
+			return e
+		}
+	}
+	return normalizeOutboundReasoningEffort(asString(req["reasoning_effort"]))
+}
+
+func cloneReqWithEffort(req map[string]any, newEffort string) map[string]any {
+	cp := shallowCloneMap(req)
+	if rm, ok := req["reasoning"].(map[string]any); ok {
+		rmCopy := shallowCloneMap(rm)
+		rmCopy["effort"] = newEffort
+		cp["reasoning"] = rmCopy
+	} else {
+		cp["reasoning"] = map[string]any{"effort": newEffort, "summary": "auto"}
+		delete(cp, "reasoning_effort")
+	}
+	return cp
+}
+
+func isUnsupportedMinimalEffortError(status int, rawErr []byte) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(rawErr))
+	if !strings.Contains(lower, "minimal") {
+		return false
+	}
+	return strings.Contains(lower, "effort") ||
+		strings.Contains(lower, "reasoning") ||
+		strings.Contains(lower, "thinking") ||
+		strings.Contains(lower, "not support") ||
+		strings.Contains(lower, "unsupported")
+}
+
+func isModelNotFoundError(status int, rawErr []byte) bool {
+	if status != http.StatusNotFound {
+		return false
+	}
+	lower := strings.ToLower(string(rawErr))
+	return strings.Contains(lower, "model_not_found") ||
+		strings.Contains(lower, "not supported by any configured account") ||
+		(strings.Contains(lower, "model") && strings.Contains(lower, "not found"))
+}
+
+func fallbackConfiguredModel(provider vault.ProviderEntry, requested string) (string, *vault.ModelEntry, bool) {
+	if len(provider.Models) == 0 {
+		return "", nil, false
+	}
+	reqTrim := strings.TrimSpace(requested)
+	for i := range provider.Models {
+		m := provider.Models[i]
+		if m.ID == reqTrim || (m.LocalID != "" && m.LocalID == reqTrim) || slices.Contains(m.AliasLocalIDs, reqTrim) {
+			return "", nil, false // Explicitly configured; never rewrite to a different model.
+		}
+	}
+	for i := range provider.Models {
+		m := provider.Models[i]
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			id = strings.TrimSpace(m.LocalID)
+		}
+		if id != "" {
+			mCopy := m
+			return id, &mCopy, true
+		}
+	}
+	return "", nil, false
+}
+
+func isTransientStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable
+}
+
+func waitTransientBackoff(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func extractUpstreamErrorInfo(status int, ct string, body []byte) (msg, errType, errCode string) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		// Use json.Decoder so hybrid JSON+SSE error bodies (e.g. `{...}event: response.failed\n...`)
+		// parse the leading JSON object cleanly.
+		var doc map[string]any
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if err := dec.Decode(&doc); err == nil {
+			if eObj, ok := doc["error"].(map[string]any); ok {
+				msg = strings.TrimSpace(asString(eObj["message"]))
+				errType = strings.TrimSpace(asString(eObj["type"]))
+				errCode = strings.TrimSpace(asString(eObj["code"]))
+			} else if eStr := strings.TrimSpace(asString(doc["error"])); eStr != "" {
+				msg = eStr
+			} else {
+				msg = strings.TrimSpace(asString(doc["message"]))
+				errType = strings.TrimSpace(asString(doc["type"]))
+			}
+		}
+	}
+	if msg == "" {
+		rawText := string(trimmed)
+		lowerCT := strings.ToLower(ct)
+		if strings.Contains(lowerCT, "html") || looksLikeHTML(trimmed) {
+			if title := extractHTMLTitle(rawText); title != "" {
+				msg = title
+			} else {
+				msg = stripHTMLToText(rawText)
+			}
+		} else {
+			msg = rawText
+		}
+		msg = strings.TrimSpace(truncateRunes(msg, 400))
+	}
+	if msg == "" {
+		msg = fmt.Sprintf("upstream returned HTTP %d", status)
+	}
+	if errType == "" {
+		switch status {
+		case http.StatusBadRequest:
+			errType = "invalid_request_error"
+		case http.StatusUnauthorized:
+			errType = "authentication_error"
+		case http.StatusForbidden:
+			errType = "permission_error"
+		case http.StatusNotFound:
+			errType = "not_found_error"
+		case http.StatusTooManyRequests:
+			errType = "rate_limit_error"
+		default:
+			if status >= 500 {
+				errType = "upstream_error"
+			} else {
+				errType = "api_error"
+			}
+		}
+	}
+	if errCode == "" {
+		errCode = errType
+	}
+	return msg, errType, errCode
+}
+
+func geminiStatusFromHTTP(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
+	default:
+		if status >= 500 {
+			return "UNAVAILABLE"
+		}
+		return "INTERNAL"
+	}
+}
+
+func writeNormalizedUpstreamError(
+	w http.ResponseWriter,
+	protocol string,
+	status int,
+	ct string,
+	scrubbedBody []byte,
+	scrubber *vault.Scrubber,
+) {
+	msg, errType, errCode := extractUpstreamErrorInfo(status, ct, scrubbedBody)
+	switch protocol {
+	case "anthropic":
+		writeScrubbedJSON(w, status, map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    errType,
+				"message": msg,
+			},
+		}, scrubber)
+	case "gemini":
+		writeScrubbedJSON(w, status, map[string]any{
+			"error": map[string]any{
+				"code":    status,
+				"message": msg,
+				"status":  geminiStatusFromHTTP(status),
+			},
+		}, scrubber)
+	default:
+		writeScrubbedJSON(w, status, map[string]any{
+			"error": map[string]any{
+				"code":    errCode,
+				"type":    errType,
+				"message": msg,
+			},
+		}, scrubber)
+	}
+}
+
+func (p *Proxy) dispatchUpstreamForProtocol(
+	w http.ResponseWriter,
+	r *http.Request,
+	scope vault.TokenScope,
+	providerID string,
+	provider vault.ProviderEntry,
+	modelCfg *vault.ModelEntry,
+	req map[string]any,
+	stream bool,
+	inboundProtocol string,
+	scrubber *vault.Scrubber,
+) (upstreamResp *http.Response, kind string, keyDomain string, toolMap *outboundToolMap, ok bool) {
 	kind = normalizeProviderKind(provider)
 	keys := provider.Keys
 	if len(keys) == 0 {
 		keys = []string{""}
 	}
-	startIdx := p.stickyKeyIndex(scope.SessionID, providerID, len(keys))
-	client := p.clientForProvider(provider)
+	client, clientErr := p.clientForProvider(provider)
+	if clientErr != nil {
+		writeBridgeError(w, http.StatusBadGateway, "invalid_upstream_proxy", clientErr.Error(), scrubber)
+		return nil, "", "", nil, false
+	}
 
-	var (
-		usedKey    string
-		usedKeyIdx int
-	)
+	curReq := req
+	curModelCfg := modelCfg
+	retriedMinimal := false
+	retriedModelFallback := false
+	retriedTransient := false
 
-	for attempt := 0; attempt < len(keys); attempt++ {
-		idx := (startIdx + attempt) % len(keys)
-		apiKey := keys[idx]
-		kd := keyDomainHash(providerID, apiKey)
+	for {
+		startIdx := p.stickyKeyIndex(scope.SessionID, providerID, len(keys))
+		var (
+			usedKey    string
+			usedKeyIdx int
+		)
+		upstreamResp = nil
 
-		upReq, ff, buildErr := p.buildUpstreamRequest(r.Context(), kind, provider, modelCfg, req, apiKey, kd, stream)
-		if buildErr != nil {
-			writeBridgeError(w, http.StatusBadRequest, "build_request_failed", buildErr.Error(), scrubber)
-			return nil, "", "", nil, false
-		}
-		freeformTools = ff
+		for attempt := 0; attempt < len(keys); attempt++ {
+			idx := (startIdx + attempt) % len(keys)
+			apiKey := keys[idx]
+			kd := keyDomainHash(providerID, apiKey)
 
-		resp, doErr := client.Do(upReq)
-		if doErr != nil {
-			if attempt+1 < len(keys) {
+			upReq, tm, buildErr := p.buildUpstreamRequest(r.Context(), kind, provider, curModelCfg, curReq, apiKey, kd, stream)
+			if buildErr != nil {
+				writeBridgeError(w, http.StatusBadRequest, "build_request_failed", buildErr.Error(), scrubber)
+				return nil, "", "", nil, false
+			}
+			toolMap = tm
+
+			resp, doErr := client.Do(upReq)
+			if doErr != nil {
+				if attempt+1 < len(keys) {
+					continue
+				}
+				writeBridgeError(w, http.StatusBadGateway, "upstream_unreachable", doErr.Error(), scrubber)
+				return nil, "", "", nil, false
+			}
+
+			if shouldFailoverStatus(resp.StatusCode) && attempt+1 < len(keys) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
 				continue
 			}
-			writeBridgeError(w, http.StatusBadGateway, "upstream_unreachable", doErr.Error(), scrubber)
+
+			upstreamResp = resp
+			usedKey = apiKey
+			usedKeyIdx = idx
+			break
+		}
+
+		if upstreamResp == nil {
+			writeBridgeError(w, http.StatusBadGateway, "upstream_failed", "no upstream response available", scrubber)
 			return nil, "", "", nil, false
 		}
 
-		if shouldFailoverStatus(resp.StatusCode) && attempt+1 < len(keys) {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
+		if upstreamResp.StatusCode < 400 {
+			// Only update sticky key index when the key returned a healthy response.
+			p.setStickyKeyIndex(scope.SessionID, providerID, usedKeyIdx)
+			return upstreamResp, kind, keyDomainHash(providerID, usedKey), toolMap, true
+		}
+
+		// Retry once on transient 502/503 with bounded backoff.
+		if isTransientStatus(upstreamResp.StatusCode) && !retriedTransient {
+			_, _ = io.Copy(io.Discard, io.LimitReader(upstreamResp.Body, 4096))
+			_ = upstreamResp.Body.Close()
+			retriedTransient = true
+			if waitTransientBackoff(r.Context(), 150*time.Millisecond) {
+				continue
+			}
+			writeBridgeError(w, http.StatusBadGateway, "upstream_canceled", "request canceled while retrying transient upstream error", scrubber)
+			return nil, "", "", nil, false
+		}
+
+		rawErr, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 1<<20))
+		ct := upstreamResp.Header.Get("Content-Type")
+		status := upstreamResp.StatusCode
+		_ = upstreamResp.Body.Close()
+
+		// Retry once mapping reasoning effort "minimal" -> "low" when upstream rejects "minimal".
+		if !retriedMinimal && reqReasoningEffort(curReq) == "minimal" && isUnsupportedMinimalEffortError(status, rawErr) {
+			retriedMinimal = true
+			curReq = cloneReqWithEffort(curReq, "low")
 			continue
 		}
 
-		upstreamResp = resp
-		usedKey = apiKey
-		usedKeyIdx = idx
-		break
-	}
-
-	if upstreamResp == nil {
-		writeBridgeError(w, http.StatusBadGateway, "upstream_failed", "no upstream response available", scrubber)
-		return nil, "", "", nil, false
-	}
-
-	// Update sticky key index so subsequent turns stay warm on the healthy key.
-	p.setStickyKeyIndex(scope.SessionID, providerID, usedKeyIdx)
-
-	if upstreamResp.StatusCode >= 400 {
-		rawErr, _ := io.ReadAll(io.LimitReader(upstreamResp.Body, 1<<20))
-		_ = upstreamResp.Body.Close()
-		scrubbedErr := scrubber.ScrubBytes(rawErr)
-		ct := upstreamResp.Header.Get("Content-Type")
-		if ct == "" {
-			ct = "application/json; charset=utf-8"
+		// Retry once using the first configured model if upstream reports 404 model_not_found
+		// for an unconfigured helper model alias.
+		if !retriedModelFallback && isModelNotFoundError(status, rawErr) {
+			if fbID, fbCfg, found := fallbackConfiguredModel(provider, asString(curReq["model"])); found {
+				retriedModelFallback = true
+				cp := shallowCloneMap(curReq)
+				cp["model"] = fbID
+				curReq = cp
+				curModelCfg = fbCfg
+				continue
+			}
 		}
-		w.Header().Set("Content-Type", ct)
-		w.WriteHeader(upstreamResp.StatusCode)
-		_, _ = w.Write(scrubbedErr)
+
+		scrubbedErr := scrubber.ScrubBytes(rawErr)
+		writeNormalizedUpstreamError(w, inboundProtocol, status, ct, scrubbedErr, scrubber)
 		return nil, "", "", nil, false
 	}
-
-	return upstreamResp, kind, keyDomainHash(providerID, usedKey), freeformTools, true
 }
 
 func (p *Proxy) recordUsage(scope vault.TokenScope, providerID, modelID string, usage UsageEvent) {
@@ -233,7 +499,7 @@ func (p *Proxy) runCanonicalTranslator(
 	upstreamBody io.Reader,
 	modelID string,
 	keyDomain string,
-	freeformTools map[string]bool,
+	toolMap *outboundToolMap,
 	stream bool,
 	scrubber *vault.Scrubber,
 ) (respID string, outputItems []any, usage UsageEvent, transErr error) {
@@ -242,38 +508,38 @@ func (p *Proxy) runCanonicalTranslator(
 		if stream {
 			return p.passthroughResponsesStream(dst, upstreamBody, scrubber)
 		}
-		raw, readErr := io.ReadAll(upstreamBody)
+		raw, readErr := readBoundedUpstreamBody(upstreamBody, maxUpstreamJSONBodyBytes)
 		if readErr != nil {
 			return "", nil, usage, readErr
 		}
 		return p.passthroughResponsesJSON(dst, raw, scrubber)
 	case "openai_chat":
 		if stream {
-			return p.streamChatToResponses(dst, upstreamBody, modelID, freeformTools, scrubber)
+			return p.streamChatToResponses(dst, upstreamBody, modelID, toolMap, scrubber)
 		}
-		raw, readErr := io.ReadAll(upstreamBody)
+		raw, readErr := readBoundedUpstreamBody(upstreamBody, maxUpstreamJSONBodyBytes)
 		if readErr != nil {
 			return "", nil, usage, readErr
 		}
-		return p.nonStreamChatToResponses(dst, raw, modelID, freeformTools, scrubber)
+		return p.nonStreamChatToResponses(dst, raw, modelID, toolMap, scrubber)
 	case "anthropic":
 		if stream {
-			return p.streamAnthropicToResponses(dst, upstreamBody, modelID, keyDomain, freeformTools, scrubber)
+			return p.streamAnthropicToResponses(dst, upstreamBody, modelID, keyDomain, toolMap, scrubber)
 		}
-		raw, readErr := io.ReadAll(upstreamBody)
+		raw, readErr := readBoundedUpstreamBody(upstreamBody, maxUpstreamJSONBodyBytes)
 		if readErr != nil {
 			return "", nil, usage, readErr
 		}
-		return p.nonStreamAnthropicToResponses(dst, raw, modelID, keyDomain, freeformTools, scrubber)
+		return p.nonStreamAnthropicToResponses(dst, raw, modelID, keyDomain, toolMap, scrubber)
 	case "google":
 		if stream {
-			return p.streamGeminiToResponses(dst, upstreamBody, modelID, keyDomain, freeformTools, scrubber)
+			return p.streamGeminiToResponses(dst, upstreamBody, modelID, keyDomain, toolMap, scrubber)
 		}
-		raw, readErr := io.ReadAll(upstreamBody)
+		raw, readErr := readBoundedUpstreamBody(upstreamBody, maxUpstreamJSONBodyBytes)
 		if readErr != nil {
 			return "", nil, usage, readErr
 		}
-		return p.nonStreamGeminiToResponses(dst, raw, modelID, keyDomain, freeformTools, scrubber)
+		return p.nonStreamGeminiToResponses(dst, raw, modelID, keyDomain, toolMap, scrubber)
 	default:
 		return "", nil, usage, fmt.Errorf("unsupported provider kind %q", kind)
 	}
@@ -413,7 +679,9 @@ func writeScrubbedSSEData(w http.ResponseWriter, flusher http.Flusher, eventName
 }
 
 // handleModels implements GET /p/{provider_id}/v1/models returning an
-// OpenAI-compatible list of the vaulted provider's models.
+// OpenAI-compatible list of the vaulted provider's models. When provider.Models
+// is unpopulated, it attempts a best-effort GET /models proxy against the
+// upstream provider and falls back to an empty list if unreachable.
 func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request) {
 	scrubber := p.newScrubber()
 	_, providerID, provider, ok := p.authorizeProviderRequest(w, r, scrubber)
@@ -437,10 +705,74 @@ func (p *Proxy) handleModels(w http.ResponseWriter, r *http.Request) {
 			"owned_by": providerID,
 		})
 	}
+	if len(data) == 0 && strings.TrimSpace(provider.BaseURL) != "" {
+		if fetched := p.fetchUpstreamModelsFallback(r.Context(), provider); len(fetched) > 0 {
+			data = fetched
+		}
+	}
 	writeScrubbedJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   data,
 	}, scrubber)
+}
+
+func (p *Proxy) fetchUpstreamModelsFallback(ctx context.Context, provider vault.ProviderEntry) []map[string]any {
+	client, err := p.clientForProvider(provider)
+	if err != nil {
+		return nil
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	modelsURL := joinBaseAndPath(provider.BaseURL, "/models")
+	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, modelsURL, nil)
+	if err != nil {
+		return nil
+	}
+	kind := normalizeProviderKind(provider)
+	var apiKey string
+	if len(provider.Keys) > 0 {
+		apiKey = provider.Keys[0]
+	}
+	for k, v := range provider.Headers {
+		upReq.Header.Set(k, v)
+	}
+	for k, v := range provider.SecretHeaders {
+		upReq.Header.Set(k, v)
+	}
+	if apiKey != "" {
+		switch kind {
+		case "anthropic":
+			upReq.Header.Set("anthropic-version", anthropicAPIVersion)
+			upReq.Header.Set("x-api-key", apiKey)
+		case "google":
+			if provider.Vertex {
+				upReq.Header.Set("Authorization", "Bearer "+apiKey)
+			} else {
+				upReq.Header.Set("x-goog-api-key", apiKey)
+			}
+		default:
+			upReq.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+	}
+	resp, err := client.Do(upReq)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Data []map[string]any `json:"data"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return nil
+	}
+	return doc.Data
 }
 
 // handleChatCompletions implements POST /p/{provider_id}/v1/chat/completions
@@ -454,9 +786,8 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+	bodyBytes, ok := readBoundedRequestBody(w, r, maxBridgeRequestBodyBytes, scrubber)
+	if !ok {
 		return
 	}
 	var chatReq map[string]any
@@ -469,7 +800,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	modelID, modelCfg := resolveModelConfig(provider, req)
 	stream := asBool(req["stream"], false)
 
-	upstreamResp, kind, kd, freeformTools, ok := p.dispatchUpstream(w, r, scope, providerID, provider, modelCfg, req, stream, scrubber)
+	upstreamResp, kind, kd, toolMap, ok := p.dispatchUpstreamForProtocol(w, r, scope, providerID, provider, modelCfg, req, stream, "chat", scrubber)
 	if !ok {
 		return
 	}
@@ -477,7 +808,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	if !stream {
 		capW := newCanonicalResponseCapture()
-		respID, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, freeformTools, false, scrubber)
+		respID, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, toolMap, false, scrubber)
 		if transErr != nil {
 			writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
 			return
@@ -494,7 +825,13 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if respID == "" && canonical != nil {
 			respID = asString(canonical["id"])
 		}
-		chatResp := responsesObjToChatJSON(respID, modelID, outputItems, usage)
+		var status string
+		var incompleteDetails map[string]any
+		if canonical != nil {
+			status = asString(canonical["status"])
+			incompleteDetails, _ = canonical["incomplete_details"].(map[string]any)
+		}
+		chatResp := responsesObjToChatJSON(respID, modelID, outputItems, usage, status, incompleteDetails)
 		writeScrubbedJSON(w, http.StatusOK, chatResp, scrubber)
 		p.recordUsage(scope, providerID, modelID, usage)
 		return
@@ -503,9 +840,9 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	flusher := initSSEHeaders(w)
 	adapter := newChatSSEAdapter(w, flusher, modelID, scrubber)
 	cbWriter := newCallbackSSEWriter(adapter.HandleEvent)
-	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, freeformTools, true, scrubber)
+	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, toolMap, true, scrubber)
 	cbWriter.FlushPending()
-	if transErr != nil {
+	if transErr != nil && !adapter.failed {
 		writeScrubbedSSEData(w, flusher, "", map[string]any{
 			"error": map[string]any{
 				"code":    "stream_error",
@@ -513,7 +850,7 @@ func (p *Proxy) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				"message": transErr.Error(),
 			},
 		}, scrubber)
-	} else {
+	} else if !adapter.failed {
 		adapter.Finish(usage)
 	}
 	p.recordUsage(scope, providerID, modelID, usage)
@@ -538,15 +875,18 @@ func chatCompletionsToResponsesReq(chatReq map[string]any) map[string]any {
 	if v, ok := chatReq["parallel_tool_calls"]; ok {
 		out["parallel_tool_calls"] = v
 	}
+	if v, ok := chatReq["stop"]; ok && v != nil {
+		out["stop"] = v
+	}
 
-	if re := normalizeReasoningEffort(asString(chatReq["reasoning_effort"])); re != "" {
+	if re := normalizeOutboundReasoningEffort(asString(chatReq["reasoning_effort"])); re != "" {
 		if re == "none" {
 			out["reasoning"] = map[string]any{"effort": "none"}
 		} else {
 			out["reasoning"] = map[string]any{"effort": re, "summary": "auto"}
 		}
 	} else if rm, ok := chatReq["reasoning"].(map[string]any); ok {
-		if re := normalizeReasoningEffort(asString(rm["effort"])); re != "" {
+		if re := normalizeOutboundReasoningEffort(asString(rm["effort"])); re != "" {
 			if re == "none" {
 				out["reasoning"] = map[string]any{"effort": "none"}
 			} else {
@@ -715,17 +1055,16 @@ func convertInboundContentToResponses(content any, textType string) any {
 					})
 				}
 			case "image_url", "input_image":
-				imgURL := asString(m["image_url"])
-				if imgURL == "" {
-					if nested, ok := m["image_url"].(map[string]any); ok {
-						imgURL = asString(nested["url"])
-					}
-				}
+				imgURL, detail := extractImageURLAndDetail(m)
 				if imgURL != "" {
-					parts = append(parts, map[string]any{
+					part := map[string]any{
 						"type":      "input_image",
 						"image_url": imgURL,
-					})
+					}
+					if detail != "" {
+						part["detail"] = detail
+					}
+					parts = append(parts, part)
 				}
 			}
 		}
@@ -749,7 +1088,52 @@ func isEmptyConvertedContent(c any) bool {
 	}
 }
 
-func responsesObjToChatJSON(respID, model string, outputItems []any, usage UsageEvent) map[string]any {
+func chatFinishReasonFromCanonical(status string, incompleteDetails map[string]any, hasToolCalls bool) string {
+	if hasToolCalls {
+		return "tool_calls"
+	}
+	if strings.EqualFold(status, "incomplete") {
+		reason := strings.ToLower(strings.TrimSpace(asString(incompleteDetails["reason"])))
+		switch reason {
+		case "max_output_tokens":
+			return "length"
+		case "content_filter":
+			return "content_filter"
+		}
+	}
+	return "stop"
+}
+
+func anthropicStopReasonFromCanonical(status string, incompleteDetails map[string]any, hasToolUse bool) string {
+	if hasToolUse {
+		return "tool_use"
+	}
+	if strings.EqualFold(status, "incomplete") {
+		reason := strings.ToLower(strings.TrimSpace(asString(incompleteDetails["reason"])))
+		switch reason {
+		case "max_output_tokens":
+			return "max_tokens"
+		case "content_filter":
+			return "refusal"
+		}
+	}
+	return "end_turn"
+}
+
+func geminiFinishReasonFromCanonical(status string, incompleteDetails map[string]any) string {
+	if strings.EqualFold(status, "incomplete") {
+		reason := strings.ToLower(strings.TrimSpace(asString(incompleteDetails["reason"])))
+		switch reason {
+		case "max_output_tokens":
+			return "MAX_TOKENS"
+		case "content_filter":
+			return "SAFETY"
+		}
+	}
+	return "STOP"
+}
+
+func responsesObjToChatJSON(respID, model string, outputItems []any, usage UsageEvent, status string, incompleteDetails map[string]any) map[string]any {
 	id := respID
 	if id == "" {
 		id = newID("chatcmpl")
@@ -830,11 +1214,10 @@ func responsesObjToChatJSON(respID, model string, outputItems []any, usage Usage
 	if reasoningBuf.Len() > 0 {
 		msg["reasoning_content"] = reasoningBuf.String()
 	}
-	finishReason := "stop"
 	if len(toolCalls) > 0 {
 		msg["tool_calls"] = toolCalls
-		finishReason = "tool_calls"
 	}
+	finishReason := chatFinishReasonFromCanonical(status, incompleteDetails, len(toolCalls) > 0)
 
 	return map[string]any{
 		"id":      id,
@@ -883,26 +1266,31 @@ type chatSSEAdapter struct {
 	model    string
 	created  int64
 
-	sentRole   bool
-	finished   bool
-	sawReason  map[string]bool
-	sawText    map[string]bool
-	toolCount  int
-	toolsByKey map[string]*chatStreamToolState
-	usage      UsageEvent
+	sentRole          bool
+	finished          bool
+	failed            bool
+	termStatus        string
+	incompleteDetails map[string]any
+	sawReason         map[string]bool
+	sawText           map[string]bool
+	toolCount         int
+	toolsByKey        map[string]*chatStreamToolState
+	callIDToKey       map[string]string
+	usage             UsageEvent
 }
 
 func newChatSSEAdapter(w http.ResponseWriter, flusher http.Flusher, model string, scrubber *vault.Scrubber) *chatSSEAdapter {
 	return &chatSSEAdapter{
-		w:          w,
-		flusher:    flusher,
-		scrubber:   scrubber,
-		id:         newID("chatcmpl"),
-		model:      model,
-		created:    time.Now().Unix(),
-		sawReason:  make(map[string]bool),
-		sawText:    make(map[string]bool),
-		toolsByKey: make(map[string]*chatStreamToolState),
+		w:           w,
+		flusher:     flusher,
+		scrubber:    scrubber,
+		id:          newID("chatcmpl"),
+		model:       model,
+		created:     time.Now().Unix(),
+		sawReason:   make(map[string]bool),
+		sawText:     make(map[string]bool),
+		toolsByKey:  make(map[string]*chatStreamToolState),
+		callIDToKey: make(map[string]string),
 	}
 }
 
@@ -932,24 +1320,59 @@ func (a *chatSSEAdapter) emitChunk(delta map[string]any, finishReason any, usage
 	writeScrubbedSSEData(a.w, a.flusher, "", chunk, a.scrubber)
 }
 
-func (a *chatSSEAdapter) getOrCreateTool(itemID string, callID, name string, isFreeform bool) *chatStreamToolState {
-	key := itemID
-	if key == "" {
-		key = callID
+func (a *chatSSEAdapter) emitUsageOnlyChunk(usage map[string]any) {
+	chunk := map[string]any{
+		"id":      a.id,
+		"object":  "chat.completion.chunk",
+		"created": a.created,
+		"model":   a.model,
+		"choices": []any{},
+		"usage":   usage,
 	}
-	if st, ok := a.toolsByKey[key]; ok {
+	writeScrubbedSSEData(a.w, a.flusher, "", chunk, a.scrubber)
+}
+
+func (a *chatSSEAdapter) getOrCreateTool(itemID, callID, name string, outputIdx int, hasOutputIdx, isFreeform bool) *chatStreamToolState {
+	key := itemID
+	if key == "" && callID != "" {
+		if mapped, ok := a.callIDToKey[callID]; ok {
+			key = mapped
+		} else {
+			key = "call:" + callID
+		}
+	}
+	if key == "" && hasOutputIdx {
+		key = fmt.Sprintf("out:%d", outputIdx)
+	}
+	if key == "" {
+		key = newID("anon_tc")
+	}
+	st, ok := a.toolsByKey[key]
+	if !ok && callID != "" {
+		if mapped, exists := a.callIDToKey[callID]; exists {
+			key = mapped
+			st, ok = a.toolsByKey[key]
+		}
+	}
+	if ok {
 		if callID != "" && st.callID == "" {
 			st.callID = callID
 		}
+		if callID != "" {
+			a.callIDToKey[callID] = key
+		}
 		if name != "" && st.name == "" {
 			st.name = name
+		}
+		if isFreeform {
+			st.isFreeform = true
 		}
 		return st
 	}
 	if callID == "" {
 		callID = newID("call")
 	}
-	st := &chatStreamToolState{
+	st = &chatStreamToolState{
 		index:      a.toolCount,
 		callID:     callID,
 		name:       name,
@@ -957,6 +1380,7 @@ func (a *chatSSEAdapter) getOrCreateTool(itemID string, callID, name string, isF
 	}
 	a.toolCount++
 	a.toolsByKey[key] = st
+	a.callIDToKey[callID] = key
 	return st
 }
 
@@ -978,6 +1402,20 @@ func (a *chatSSEAdapter) ensureToolHeader(st *chatStreamToolState) {
 			},
 		},
 	}, nil, nil)
+}
+
+func (a *chatSSEAdapter) captureTerminalMeta(ev map[string]any) {
+	if resp, ok := ev["response"].(map[string]any); ok {
+		if st := asString(resp["status"]); st != "" {
+			a.termStatus = st
+		}
+		if inc, ok := resp["incomplete_details"].(map[string]any); ok {
+			a.incompleteDetails = inc
+		}
+		if u, ok := resp["usage"].(map[string]any); ok {
+			extractResponsesUsage(u, &a.usage)
+		}
+	}
 }
 
 func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
@@ -1009,13 +1447,15 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 		}
 		t := asString(item["type"])
 		if t == "function_call" || t == "custom_tool_call" {
-			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), t == "custom_tool_call")
+			_, hasOut := ev["output_index"]
+			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), int(asInt64(ev["output_index"])), hasOut, t == "custom_tool_call")
 			a.ensureToolHeader(st)
 		}
 	case "response.function_call_arguments.delta":
 		itemID := asString(ev["item_id"])
 		if delta := asString(ev["delta"]); delta != "" {
-			st := a.getOrCreateTool(itemID, "", "", false)
+			_, hasOut := ev["output_index"]
+			st := a.getOrCreateTool(itemID, "", "", int(asInt64(ev["output_index"])), hasOut, false)
 			a.ensureToolHeader(st)
 			st.sentArgs = true
 			a.emitChunk(map[string]any{
@@ -1029,7 +1469,8 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 		}
 	case "response.custom_tool_call_input.done":
 		itemID := asString(ev["item_id"])
-		st := a.getOrCreateTool(itemID, "", "", true)
+		_, hasOut := ev["output_index"]
+		st := a.getOrCreateTool(itemID, "", "", int(asInt64(ev["output_index"])), hasOut, true)
 		a.ensureToolHeader(st)
 		if !st.sentArgs {
 			st.sentArgs = true
@@ -1049,6 +1490,8 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 			return
 		}
 		itemID := asString(item["id"])
+		_, hasOut := ev["output_index"]
+		outIdx := int(asInt64(ev["output_index"]))
 		switch asString(item["type"]) {
 		case "reasoning":
 			if !a.sawReason[itemID] && !a.sawReason[""] {
@@ -1065,7 +1508,7 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 				}
 			}
 		case "function_call":
-			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), false)
+			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), outIdx, hasOut, false)
 			a.ensureToolHeader(st)
 			if !st.sentArgs {
 				st.sentArgs = true
@@ -1083,7 +1526,7 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 				}, nil, nil)
 			}
 		case "custom_tool_call":
-			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), true)
+			st := a.getOrCreateTool(asString(item["id"]), asString(item["call_id"]), asString(item["name"]), outIdx, hasOut, true)
 			a.ensureToolHeader(st)
 			if !st.sentArgs {
 				st.sentArgs = true
@@ -1098,29 +1541,39 @@ func (a *chatSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 				}, nil, nil)
 			}
 		}
-	case "response.completed":
-		if resp, ok := ev["response"].(map[string]any); ok {
-			if u, ok := resp["usage"].(map[string]any); ok {
-				extractResponsesUsage(u, &a.usage)
-			}
-		}
+	case "response.completed", "response.incomplete":
+		a.captureTerminalMeta(ev)
 		a.Finish(a.usage)
+	case "response.failed", "error":
+		if a.failed || a.finished {
+			return
+		}
+		a.failed = true
+		msg := extractErrorObjMessage(ev["error"], ev)
+		if resp, ok := ev["response"].(map[string]any); ok {
+			msg = extractErrorObjMessage(resp["error"], resp)
+		}
+		writeScrubbedSSEData(a.w, a.flusher, "", map[string]any{
+			"error": map[string]any{
+				"code":    "stream_error",
+				"type":    "upstream_stream_error",
+				"message": msg,
+			},
+		}, a.scrubber)
 	}
 }
 
 func (a *chatSSEAdapter) Finish(usage UsageEvent) {
-	if a.finished {
+	if a.finished || a.failed {
 		return
 	}
 	a.finished = true
 	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.ReasoningTokens > 0 {
 		a.usage = usage
 	}
-	finishReason := "stop"
-	if a.toolCount > 0 {
-		finishReason = "tool_calls"
-	}
-	a.emitChunk(map[string]any{}, finishReason, formatChatUsage(a.usage))
+	finishReason := chatFinishReasonFromCanonical(a.termStatus, a.incompleteDetails, a.toolCount > 0)
+	a.emitChunk(map[string]any{}, finishReason, nil)
+	a.emitUsageOnlyChunk(formatChatUsage(a.usage))
 	_, _ = fmt.Fprint(a.w, "data: [DONE]\n\n")
 	if a.flusher != nil {
 		a.flusher.Flush()
@@ -1312,9 +1765,8 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+	bodyBytes, ok := readBoundedRequestBody(w, r, maxBridgeRequestBodyBytes, scrubber)
+	if !ok {
 		return
 	}
 	var anthReq map[string]any
@@ -1323,11 +1775,11 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	req := anthropicToResponsesReq(anthReq, p.sigSide)
+	req := anthropicToResponsesReq(anthReq, p.anthSigSide)
 	modelID, modelCfg := resolveModelConfig(provider, req)
 	stream := asBool(req["stream"], false)
 
-	upstreamResp, kind, kd, freeformTools, ok := p.dispatchUpstream(w, r, scope, providerID, provider, modelCfg, req, stream, scrubber)
+	upstreamResp, kind, kd, toolMap, ok := p.dispatchUpstreamForProtocol(w, r, scope, providerID, provider, modelCfg, req, stream, "anthropic", scrubber)
 	if !ok {
 		return
 	}
@@ -1335,7 +1787,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 
 	if !stream {
 		capW := newCanonicalResponseCapture()
-		respID, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, freeformTools, false, scrubber)
+		respID, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, toolMap, false, scrubber)
 		if transErr != nil {
 			writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
 			return
@@ -1352,18 +1804,24 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 		if respID == "" && canonical != nil {
 			respID = asString(canonical["id"])
 		}
-		anthResp := responsesObjToAnthropicJSON(respID, modelID, outputItems, usage, p.sigSide)
+		var status string
+		var incompleteDetails map[string]any
+		if canonical != nil {
+			status = asString(canonical["status"])
+			incompleteDetails, _ = canonical["incomplete_details"].(map[string]any)
+		}
+		anthResp := responsesObjToAnthropicJSON(respID, modelID, outputItems, usage, status, incompleteDetails, p.anthSigSide)
 		writeScrubbedJSON(w, http.StatusOK, anthResp, scrubber)
 		p.recordUsage(scope, providerID, modelID, usage)
 		return
 	}
 
 	flusher := initSSEHeaders(w)
-	adapter := newAnthropicSSEAdapter(w, flusher, modelID, scrubber, p.sigSide)
+	adapter := newAnthropicSSEAdapter(w, flusher, modelID, scrubber, p.anthSigSide)
 	cbWriter := newCallbackSSEWriter(adapter.HandleEvent)
-	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, freeformTools, true, scrubber)
+	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, toolMap, true, scrubber)
 	cbWriter.FlushPending()
-	if transErr != nil {
+	if transErr != nil && !adapter.failed {
 		writeScrubbedSSEData(w, flusher, "error", map[string]any{
 			"type": "error",
 			"error": map[string]any{
@@ -1371,7 +1829,7 @@ func (p *Proxy) handleAnthropicMessages(w http.ResponseWriter, r *http.Request) 
 				"message": transErr.Error(),
 			},
 		}, scrubber)
-	} else {
+	} else if !adapter.failed {
 		adapter.Finish(usage)
 	}
 	p.recordUsage(scope, providerID, modelID, usage)
@@ -1391,6 +1849,11 @@ func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable
 	if v, ok := anthReq["top_p"]; ok {
 		out["top_p"] = v
 	}
+	if stops, ok := anthReq["stop_sequences"].([]any); ok && len(stops) > 0 {
+		out["stop"] = stops
+	}
+
+	thinkingDisabled := false
 	if thinking, ok := anthReq["thinking"].(map[string]any); ok {
 		switch strings.ToLower(strings.TrimSpace(asString(thinking["type"]))) {
 		case "enabled":
@@ -1398,23 +1861,41 @@ func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable
 			effort := anthropicBudgetToEffort(budget)
 			if effort == "none" {
 				out["reasoning"] = map[string]any{"effort": "none"}
+				thinkingDisabled = true
 			} else {
 				out["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 			}
 		case "disabled":
 			out["reasoning"] = map[string]any{"effort": "none"}
+			thinkingDisabled = true
 		case "adaptive":
 			effort := "high"
 			if oc, ok := anthReq["output_config"].(map[string]any); ok {
-				if e := normalizeReasoningEffort(asString(oc["effort"])); e != "" {
+				if e := normalizeOutboundReasoningEffort(asString(oc["effort"])); e != "" {
 					effort = e
 				}
 			}
 			if effort == "none" {
 				out["reasoning"] = map[string]any{"effort": "none"}
+				thinkingDisabled = true
 			} else {
 				out["reasoning"] = map[string]any{"effort": effort, "summary": "auto"}
 			}
+		}
+	} else if oc, ok := anthReq["output_config"].(map[string]any); ok {
+		if e := normalizeOutboundReasoningEffort(asString(oc["effort"])); e != "" {
+			if e == "none" {
+				out["reasoning"] = map[string]any{"effort": "none"}
+				thinkingDisabled = true
+			} else {
+				out["reasoning"] = map[string]any{"effort": e, "summary": "auto"}
+			}
+		}
+	}
+	if !thinkingDisabled {
+		if rm, ok := out["reasoning"].(map[string]any); ok && asString(rm["effort"]) != "" && asString(rm["effort"]) != "none" {
+			delete(out, "temperature")
+			delete(out, "top_p")
 		}
 	}
 
@@ -1469,26 +1950,17 @@ func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable
 						if txt := asString(blk["text"]); txt != "" {
 							msgParts = append(msgParts, map[string]any{"type": textType, "text": txt})
 						}
-					case "image":
-						if src, ok := blk["source"].(map[string]any); ok {
-							switch asString(src["type"]) {
-							case "base64":
-								mt := asString(src["media_type"])
-								data := asString(src["data"])
-								if mt != "" && data != "" {
-									msgParts = append(msgParts, map[string]any{
-										"type":      "input_image",
-										"image_url": "data:" + mt + ";base64," + data,
-									})
-								}
-							case "url":
-								if u := asString(src["url"]); u != "" {
-									msgParts = append(msgParts, map[string]any{
-										"type":      "input_image",
-										"image_url": u,
-									})
-								}
+					case "document":
+						if src, ok := blk["source"].(map[string]any); ok && asString(src["type"]) == "text" {
+							if data := asString(src["data"]); data != "" {
+								msgParts = append(msgParts, map[string]any{"type": textType, "text": data})
 							}
+						} else if title := asString(blk["title"]); title != "" {
+							msgParts = append(msgParts, map[string]any{"type": textType, "text": "[Document: " + title + "]"})
+						}
+					case "image":
+						if imgPart := anthropicImageBlockToInputImage(blk); imgPart != nil {
+							msgParts = append(msgParts, imgPart)
 						}
 					case "thinking":
 						flushParts()
@@ -1545,24 +2017,85 @@ func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable
 					case "tool_result":
 						flushParts()
 						callID := asString(blk["tool_use_id"])
-						outStr := ""
-						switch c := blk["content"].(type) {
-						case string:
-							outStr = c
-						case []any:
-							if txt := extractPlainText(c); txt != "" {
-								outStr = txt
-							} else {
-								outStr = stringifyOutput(c)
-							}
-						default:
-							outStr = stringifyOutput(c)
-						}
-						items = append(items, map[string]any{
+						isErr := asBool(blk["is_error"], false)
+						outItem := map[string]any{
 							"type":    "function_call_output",
 							"call_id": callID,
-							"output":  outStr,
-						})
+						}
+						switch c := blk["content"].(type) {
+						case string:
+							txt := c
+							if isErr && !strings.HasPrefix(txt, "[ERROR]") {
+								if txt == "" {
+									txt = "[ERROR]"
+								} else {
+									txt = "[ERROR]\n" + txt
+								}
+							}
+							outItem["output"] = txt
+						case []any:
+							var textParts []string
+							var imgParts []any
+							hasUnknown := false
+							for _, sub := range c {
+								sm, ok := sub.(map[string]any)
+								if !ok {
+									hasUnknown = true
+									continue
+								}
+								switch asString(sm["type"]) {
+								case "text":
+									if txt := asString(sm["text"]); txt != "" {
+										textParts = append(textParts, txt)
+									}
+								case "image":
+									if imgPart := anthropicImageBlockToInputImage(sm); imgPart != nil {
+										imgParts = append(imgParts, imgPart)
+									}
+								default:
+									hasUnknown = true
+								}
+							}
+							if len(imgParts) > 0 {
+								mm := make([]any, 0, len(imgParts)+1)
+								joined := strings.Join(textParts, "\n")
+								if isErr && !strings.HasPrefix(joined, "[ERROR]") {
+									if joined == "" {
+										joined = "[ERROR]"
+									} else {
+										joined = "[ERROR]\n" + joined
+									}
+								}
+								if joined != "" {
+									mm = append(mm, map[string]any{"type": "input_text", "text": joined})
+								}
+								mm = append(mm, imgParts...)
+								outItem["output"] = mm
+							} else if len(textParts) > 0 && !hasUnknown {
+								joined := strings.Join(textParts, "\n")
+								if isErr && !strings.HasPrefix(joined, "[ERROR]") {
+									joined = "[ERROR]\n" + joined
+								}
+								outItem["output"] = joined
+							} else {
+								txt := stringifyOutput(c)
+								if isErr && !strings.HasPrefix(txt, "[ERROR]") {
+									txt = "[ERROR]\n" + txt
+								}
+								outItem["output"] = txt
+							}
+						default:
+							txt := stringifyOutput(c)
+							if isErr && !strings.HasPrefix(txt, "[ERROR]") {
+								if txt == "" {
+									txt = "[ERROR]"
+								} else {
+									txt = "[ERROR]\n" + txt
+								}
+							}
+							outItem["output"] = txt
+						}
+						items = append(items, outItem)
 					}
 				}
 				flushParts()
@@ -1616,6 +2149,32 @@ func anthropicToResponsesReq(anthReq map[string]any, sigSide *signatureSideTable
 	return out
 }
 
+func anthropicImageBlockToInputImage(blk map[string]any) map[string]any {
+	src, ok := blk["source"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	switch asString(src["type"]) {
+	case "base64":
+		mt := asString(src["media_type"])
+		data := asString(src["data"])
+		if mt != "" && data != "" {
+			return map[string]any{
+				"type":      "input_image",
+				"image_url": "data:" + mt + ";base64," + data,
+			}
+		}
+	case "url":
+		if u := asString(src["url"]); u != "" {
+			return map[string]any{
+				"type":      "input_image",
+				"image_url": u,
+			}
+		}
+	}
+	return nil
+}
+
 func decodeEnvelopeByKind(encoded, wantKind string) (sigBlob string, redacted bool, ok bool) {
 	if !strings.HasPrefix(encoded, sigEnvelopePrefix) {
 		return "", false, false
@@ -1635,7 +2194,7 @@ func decodeEnvelopeByKind(encoded, wantKind string) (sigBlob string, redacted bo
 	return ws.SigBlob, ws.Redacted, true
 }
 
-func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage UsageEvent, sigSide *signatureSideTable) map[string]any {
+func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage UsageEvent, status string, incompleteDetails map[string]any, sigSide *signatureSideTable) map[string]any {
 	id := respID
 	if id == "" {
 		id = newID("msg")
@@ -1710,10 +2269,7 @@ func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage 
 		}
 	}
 
-	stopReason := "end_turn"
-	if hasToolUse {
-		stopReason = "tool_use"
-	}
+	stopReason := anthropicStopReasonFromCanonical(status, incompleteDetails, hasToolUse)
 	nonCachedIn := usage.InputTokens - usage.CachedTokens
 	if nonCachedIn < 0 {
 		nonCachedIn = 0
@@ -1739,6 +2295,21 @@ func responsesObjToAnthropicJSON(respID, model string, outputItems []any, usage 
 	}
 }
 
+type anthStreamItem struct {
+	itemID     string
+	kind       string // "thinking", "redacted_thinking", "text", "tool_use"
+	callID     string
+	name       string
+	isFreeform bool
+	buf        strings.Builder
+	sig        string
+	sigEnv     string
+	redacted   string
+	hasDeltas  bool
+	done       bool
+	flushed    bool
+}
+
 type anthropicSSEAdapter struct {
 	w        http.ResponseWriter
 	flusher  http.Flusher
@@ -1747,34 +2318,45 @@ type anthropicSSEAdapter struct {
 	id       string
 	model    string
 
-	started      bool
-	finished     bool
-	nextIdx      int
-	activeOpen   bool
-	activeIdx    int
-	activeType   string // "thinking", "redacted_thinking", "text", "tool_use"
-	activeItemID string
-	hasToolUse   bool
-	sawReason    map[string]bool
-	sawText      map[string]bool
-	sawArgs      map[string]bool
-	closedItems  map[string]bool
-	usage        UsageEvent
+	started           bool
+	finished          bool
+	failed            bool
+	termStatus        string
+	incompleteDetails map[string]any
+	nextIdx           int
+	activeOpen        bool
+	activeIdx         int
+	activeType        string // "thinking", "redacted_thinking", "text", "tool_use"
+	activeItemID      string
+	hasToolUse        bool
+	items             map[string]*anthStreamItem
+	order             []string
+	usage             UsageEvent
 }
 
 func newAnthropicSSEAdapter(w http.ResponseWriter, flusher http.Flusher, model string, scrubber *vault.Scrubber, sigSide *signatureSideTable) *anthropicSSEAdapter {
 	return &anthropicSSEAdapter{
-		w:           w,
-		flusher:     flusher,
-		scrubber:    scrubber,
-		sigSide:     sigSide,
-		id:          newID("msg"),
-		model:       model,
-		sawReason:   make(map[string]bool),
-		sawText:     make(map[string]bool),
-		sawArgs:     make(map[string]bool),
-		closedItems: make(map[string]bool),
+		w:        w,
+		flusher:  flusher,
+		scrubber: scrubber,
+		sigSide:  sigSide,
+		id:       newID("msg"),
+		model:    model,
+		items:    make(map[string]*anthStreamItem),
 	}
+}
+
+func (a *anthropicSSEAdapter) getOrCreateItem(itemID, kind string) *anthStreamItem {
+	if it, ok := a.items[itemID]; ok {
+		if it.kind == "" && kind != "" {
+			it.kind = kind
+		}
+		return it
+	}
+	it := &anthStreamItem{itemID: itemID, kind: kind}
+	a.items[itemID] = it
+	a.order = append(a.order, itemID)
+	return it
 }
 
 func (a *anthropicSSEAdapter) recordAnthSig(rawSig, wrappedEnvelope string) {
@@ -1793,6 +2375,17 @@ func (a *anthropicSSEAdapter) ensureMessageStart() {
 		return
 	}
 	a.started = true
+	nonCachedIn := a.usage.InputTokens - a.usage.CachedTokens
+	if nonCachedIn < 0 {
+		nonCachedIn = 0
+	}
+	startUsage := map[string]any{
+		"input_tokens":  nonCachedIn,
+		"output_tokens": 0,
+	}
+	if a.usage.CachedTokens > 0 {
+		startUsage["cache_read_input_tokens"] = a.usage.CachedTokens
+	}
 	a.emitEvent("message_start", map[string]any{
 		"message": map[string]any{
 			"id":            a.id,
@@ -1802,10 +2395,7 @@ func (a *anthropicSSEAdapter) ensureMessageStart() {
 			"model":         a.model,
 			"stop_reason":   nil,
 			"stop_sequence": nil,
-			"usage": map[string]any{
-				"input_tokens":  0,
-				"output_tokens": 0,
-			},
+			"usage":         startUsage,
 		},
 	})
 }
@@ -1817,8 +2407,8 @@ func (a *anthropicSSEAdapter) closeActiveBlock() {
 	a.emitEvent("content_block_stop", map[string]any{
 		"index": a.activeIdx,
 	})
-	if a.activeItemID != "" {
-		a.closedItems[a.activeItemID] = true
+	if it, ok := a.items[a.activeItemID]; ok {
+		it.flushed = true
 	}
 	a.activeOpen = false
 	a.activeType = ""
@@ -1839,9 +2429,137 @@ func (a *anthropicSSEAdapter) startBlock(blockType, itemID string, contentBlock 
 	})
 }
 
+func (a *anthropicSSEAdapter) emitBufferedItem(it *anthStreamItem, keepOpenIfInProgress bool) {
+	if it.flushed {
+		return
+	}
+	switch it.kind {
+	case "redacted_thinking":
+		if it.redacted == "" {
+			it.flushed = true
+			return
+		}
+		a.recordAnthSig(it.redacted, it.sigEnv)
+		a.startBlock("redacted_thinking", it.itemID, map[string]any{
+			"type": "redacted_thinking",
+			"data": it.redacted,
+		})
+		a.closeActiveBlock()
+	case "thinking":
+		if it.buf.Len() == 0 && !it.done {
+			return
+		}
+		a.startBlock("thinking", it.itemID, map[string]any{"type": "thinking", "thinking": ""})
+		if it.buf.Len() > 0 {
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": it.buf.String()},
+			})
+			it.buf.Reset()
+			it.hasDeltas = true
+		}
+		if it.done {
+			if it.sig != "" {
+				a.recordAnthSig(it.sig, it.sigEnv)
+				a.emitEvent("content_block_delta", map[string]any{
+					"index": a.activeIdx,
+					"delta": map[string]any{"type": "signature_delta", "signature": it.sig},
+				})
+			}
+			a.closeActiveBlock()
+		} else if !keepOpenIfInProgress {
+			a.closeActiveBlock()
+		}
+	case "text":
+		if it.buf.Len() == 0 && !it.done {
+			return
+		}
+		a.startBlock("text", it.itemID, map[string]any{"type": "text", "text": ""})
+		if it.buf.Len() > 0 {
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "text_delta", "text": it.buf.String()},
+			})
+			it.buf.Reset()
+			it.hasDeltas = true
+		}
+		if it.done || !keepOpenIfInProgress {
+			a.closeActiveBlock()
+		}
+	case "tool_use":
+		a.hasToolUse = true
+		callID := it.callID
+		if callID == "" {
+			callID = newID("toolu")
+			it.callID = callID
+		}
+		a.startBlock("tool_use", it.itemID, map[string]any{
+			"type":  "tool_use",
+			"id":    callID,
+			"name":  it.name,
+			"input": map[string]any{},
+		})
+		if it.buf.Len() > 0 {
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": it.buf.String()},
+			})
+			it.buf.Reset()
+			it.hasDeltas = true
+		} else if it.done || !keepOpenIfInProgress {
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": "{}"},
+			})
+			it.hasDeltas = true
+		}
+		if it.done || !keepOpenIfInProgress {
+			a.closeActiveBlock()
+		}
+	}
+}
+
+func (a *anthropicSSEAdapter) drainQueuedItems(keepOpenLast bool) {
+	if a.activeOpen {
+		return
+	}
+	for _, id := range a.order {
+		it := a.items[id]
+		if it == nil || it.flushed {
+			continue
+		}
+		if it.done {
+			a.emitBufferedItem(it, false)
+			continue
+		}
+		if keepOpenLast {
+			a.emitBufferedItem(it, true)
+			if a.activeOpen {
+				return
+			}
+		} else {
+			a.emitBufferedItem(it, false)
+		}
+	}
+}
+
+func (a *anthropicSSEAdapter) captureTerminalMeta(ev map[string]any) {
+	if resp, ok := ev["response"].(map[string]any); ok {
+		if st := asString(resp["status"]); st != "" {
+			a.termStatus = st
+		}
+		if inc, ok := resp["incomplete_details"].(map[string]any); ok {
+			a.incompleteDetails = inc
+		}
+		if u, ok := resp["usage"].(map[string]any); ok {
+			extractResponsesUsage(u, &a.usage)
+		}
+	}
+}
+
 func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 	switch eventType {
-	case "response.created":
+	case "response.created", "response.in_progress":
 		if resp, ok := ev["response"].(map[string]any); ok {
 			if id := asString(resp["id"]); id != "" && !a.started {
 				if strings.HasPrefix(id, "resp_") {
@@ -1850,8 +2568,13 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 					a.id = id
 				}
 			}
+			if u, ok := resp["usage"].(map[string]any); ok {
+				extractResponsesUsage(u, &a.usage)
+			}
 		}
-		a.ensureMessageStart()
+		if eventType == "response.created" {
+			a.ensureMessageStart()
+		}
 
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		delta := asString(ev["delta"])
@@ -1859,14 +2582,28 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 			return
 		}
 		itemID := asString(ev["item_id"])
-		a.sawReason[itemID] = true
-		if !a.activeOpen || a.activeType != "thinking" || (itemID != "" && a.activeItemID != itemID) {
-			a.startBlock("thinking", itemID, map[string]any{"type": "thinking", "thinking": ""})
+		if itemID == "" {
+			itemID = "_anon_reason"
 		}
-		a.emitEvent("content_block_delta", map[string]any{
-			"index": a.activeIdx,
-			"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
-		})
+		it := a.getOrCreateItem(itemID, "thinking")
+		if a.activeOpen && a.activeItemID == itemID && a.activeType == "thinking" {
+			it.hasDeltas = true
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
+			})
+			return
+		}
+		if !a.activeOpen {
+			it.hasDeltas = true
+			a.startBlock("thinking", itemID, map[string]any{"type": "thinking", "thinking": ""})
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "thinking_delta", "thinking": delta},
+			})
+			return
+		}
+		it.buf.WriteString(delta)
 
 	case "response.output_text.delta":
 		delta := asString(ev["delta"])
@@ -1874,14 +2611,30 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 			return
 		}
 		itemID := asString(ev["item_id"])
-		a.sawText[itemID] = true
-		if !a.activeOpen || a.activeType != "text" || (itemID != "" && a.activeItemID != itemID) {
-			a.startBlock("text", itemID, map[string]any{"type": "text", "text": ""})
+		if itemID == "" {
+			itemID = "_anon_text"
 		}
-		a.emitEvent("content_block_delta", map[string]any{
-			"index": a.activeIdx,
-			"delta": map[string]any{"type": "text_delta", "text": delta},
-		})
+		it := a.getOrCreateItem(itemID, "text")
+		if a.activeOpen && a.activeItemID == itemID && a.activeType == "text" {
+			it.hasDeltas = true
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "text_delta", "text": delta},
+			})
+			return
+		}
+		if !a.activeOpen {
+			it.hasDeltas = true
+			a.startBlock("text", itemID, map[string]any{"type": "text", "text": ""})
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "text_delta", "text": delta},
+			})
+			return
+		}
+		// Buffer text while another block (e.g. thinking awaiting signature_delta
+		// or an active tool_use) is still open.
+		it.buf.WriteString(delta)
 
 	case "response.output_item.added":
 		item, ok := ev["item"].(map[string]any)
@@ -1891,16 +2644,29 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 		t := asString(item["type"])
 		if t == "function_call" || t == "custom_tool_call" {
 			a.hasToolUse = true
+			itemID := asString(item["id"])
+			if itemID == "" {
+				itemID = asString(item["call_id"])
+			}
+			if itemID == "" {
+				itemID = newID("anon_fc")
+			}
 			callID := asString(item["call_id"])
 			if callID == "" {
 				callID = newID("toolu")
 			}
-			a.startBlock("tool_use", asString(item["id"]), map[string]any{
-				"type":  "tool_use",
-				"id":    callID,
-				"name":  asString(item["name"]),
-				"input": map[string]any{},
-			})
+			it := a.getOrCreateItem(itemID, "tool_use")
+			it.callID = callID
+			it.name = asString(item["name"])
+			it.isFreeform = t == "custom_tool_call"
+			if !a.activeOpen {
+				a.startBlock("tool_use", itemID, map[string]any{
+					"type":  "tool_use",
+					"id":    it.callID,
+					"name":  it.name,
+					"input": map[string]any{},
+				})
+			}
 		}
 
 	case "response.function_call_arguments.delta":
@@ -1909,30 +2675,45 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 			return
 		}
 		itemID := asString(ev["item_id"])
-		if !a.activeOpen || a.activeType != "tool_use" || (itemID != "" && a.activeItemID != itemID) {
-			a.hasToolUse = true
-			a.startBlock("tool_use", itemID, map[string]any{
-				"type":  "tool_use",
-				"id":    newID("toolu"),
-				"name":  "",
-				"input": map[string]any{},
-			})
+		if itemID == "" {
+			if a.activeOpen && a.activeType == "tool_use" {
+				itemID = a.activeItemID
+			} else {
+				itemID = "_anon_tool"
+			}
 		}
-		a.sawArgs[itemID] = true
-		a.emitEvent("content_block_delta", map[string]any{
-			"index": a.activeIdx,
-			"delta": map[string]any{"type": "input_json_delta", "partial_json": delta},
-		})
+		it := a.getOrCreateItem(itemID, "tool_use")
+		a.hasToolUse = true
+		if a.activeOpen && a.activeItemID == itemID && a.activeType == "tool_use" {
+			it.hasDeltas = true
+			a.emitEvent("content_block_delta", map[string]any{
+				"index": a.activeIdx,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": delta},
+			})
+			return
+		}
+		// Never close an active parallel tool_use block; buffer per itemID cleanly.
+		it.buf.WriteString(delta)
 
 	case "response.custom_tool_call_input.done":
 		itemID := asString(ev["item_id"])
-		if a.activeOpen && a.activeType == "tool_use" && a.activeItemID == itemID && !a.sawArgs[itemID] {
-			a.sawArgs[itemID] = true
-			argsBytes, _ := json.Marshal(map[string]string{"input": asString(ev["input"])})
+		if itemID == "" {
+			return
+		}
+		it := a.getOrCreateItem(itemID, "tool_use")
+		if it.hasDeltas {
+			return
+		}
+		argsBytes, _ := json.Marshal(map[string]string{"input": asString(ev["input"])})
+		if a.activeOpen && a.activeItemID == itemID && a.activeType == "tool_use" {
+			it.hasDeltas = true
 			a.emitEvent("content_block_delta", map[string]any{
 				"index": a.activeIdx,
 				"delta": map[string]any{"type": "input_json_delta", "partial_json": string(argsBytes)},
 			})
+		} else {
+			it.buf.Reset()
+			it.buf.Write(argsBytes)
 		}
 
 	case "response.output_item.done":
@@ -1943,139 +2724,226 @@ func (a *anthropicSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 		itemID := asString(item["id"])
 		switch asString(item["type"]) {
 		case "reasoning":
+			if itemID == "" {
+				itemID = "_anon_reason"
+			}
 			enc := asString(item["encrypted_content"])
 			sig, redacted, hasAnthSig := decodeEnvelopeByKind(enc, "anthropic")
 			if hasAnthSig && redacted {
-				if a.activeOpen {
-					a.closeActiveBlock()
-				}
-				if sig != "" {
-					a.recordAnthSig(sig, enc)
-					a.startBlock("redacted_thinking", itemID, map[string]any{
-						"type": "redacted_thinking",
-						"data": sig,
-					})
-					a.closeActiveBlock()
+				it := a.getOrCreateItem(itemID, "redacted_thinking")
+				it.redacted = sig
+				it.sigEnv = enc
+				it.done = true
+				if !a.activeOpen {
+					a.emitBufferedItem(it, false)
+					a.drainQueuedItems(true)
 				}
 				return
 			}
-			if !a.sawReason[itemID] && !a.sawReason[""] {
+			it := a.getOrCreateItem(itemID, "thinking")
+			it.done = true
+			if hasAnthSig && !redacted && sig != "" {
+				it.sig = sig
+				it.sigEnv = enc
+			}
+			if !it.hasDeltas && it.buf.Len() == 0 {
 				if txt := extractReasoningText(item); txt != "" {
-					a.sawReason[itemID] = true
-					a.startBlock("thinking", itemID, map[string]any{"type": "thinking", "thinking": ""})
-					a.emitEvent("content_block_delta", map[string]any{
-						"index": a.activeIdx,
-						"delta": map[string]any{"type": "thinking_delta", "thinking": txt},
-					})
+					it.buf.WriteString(txt)
 				}
 			}
-			if a.activeOpen && a.activeType == "thinking" {
-				if hasAnthSig && !redacted && sig != "" {
-					a.recordAnthSig(sig, enc)
+			if a.activeOpen && a.activeItemID == itemID && a.activeType == "thinking" {
+				if it.buf.Len() > 0 {
 					a.emitEvent("content_block_delta", map[string]any{
 						"index": a.activeIdx,
-						"delta": map[string]any{"type": "signature_delta", "signature": sig},
+						"delta": map[string]any{"type": "thinking_delta", "thinking": it.buf.String()},
+					})
+					it.buf.Reset()
+					it.hasDeltas = true
+				}
+				if it.sig != "" {
+					a.recordAnthSig(it.sig, it.sigEnv)
+					a.emitEvent("content_block_delta", map[string]any{
+						"index": a.activeIdx,
+						"delta": map[string]any{"type": "signature_delta", "signature": it.sig},
 					})
 				}
 				a.closeActiveBlock()
+				a.drainQueuedItems(true)
+			} else if !a.activeOpen {
+				a.emitBufferedItem(it, false)
+				a.drainQueuedItems(true)
 			}
+
 		case "message":
-			if !a.sawText[itemID] && !a.sawText[""] {
+			if itemID == "" {
+				itemID = "_anon_text"
+			}
+			it := a.getOrCreateItem(itemID, "text")
+			it.done = true
+			if !it.hasDeltas && it.buf.Len() == 0 {
 				if txt := extractPlainText(item["content"]); txt != "" {
-					a.sawText[itemID] = true
-					a.startBlock("text", itemID, map[string]any{"type": "text", "text": ""})
-					a.emitEvent("content_block_delta", map[string]any{
-						"index": a.activeIdx,
-						"delta": map[string]any{"type": "text_delta", "text": txt},
-					})
+					it.buf.WriteString(txt)
 				}
 			}
-			if a.activeOpen && a.activeType == "text" {
+			if a.activeOpen && a.activeItemID == itemID && a.activeType == "text" {
+				if it.buf.Len() > 0 {
+					a.emitEvent("content_block_delta", map[string]any{
+						"index": a.activeIdx,
+						"delta": map[string]any{"type": "text_delta", "text": it.buf.String()},
+					})
+					it.buf.Reset()
+					it.hasDeltas = true
+				}
 				a.closeActiveBlock()
+				a.drainQueuedItems(true)
+			} else if !a.activeOpen {
+				a.emitBufferedItem(it, false)
+				a.drainQueuedItems(true)
 			}
+
 		case "function_call":
 			a.hasToolUse = true
-			if !a.activeOpen || a.activeType != "tool_use" || a.activeItemID != itemID {
-				if !a.closedItems[itemID] {
-					callID := asString(item["call_id"])
-					if callID == "" {
-						callID = newID("toolu")
-					}
-					a.startBlock("tool_use", itemID, map[string]any{
-						"type":  "tool_use",
-						"id":    callID,
-						"name":  asString(item["name"]),
-						"input": map[string]any{},
-					})
+			if itemID == "" {
+				itemID = asString(item["call_id"])
+			}
+			if itemID == "" {
+				itemID = newID("anon_fc")
+			}
+			it := a.getOrCreateItem(itemID, "tool_use")
+			it.done = true
+			if it.callID == "" {
+				if cid := asString(item["call_id"]); cid != "" {
+					it.callID = cid
+				} else {
+					it.callID = newID("toolu")
 				}
 			}
-			if a.activeOpen && a.activeType == "tool_use" && a.activeItemID == itemID {
-				if !a.sawArgs[itemID] {
-					a.sawArgs[itemID] = true
-					args := asString(item["arguments"])
-					if args == "" {
-						args = "{}"
-					}
+			if it.name == "" {
+				it.name = asString(item["name"])
+			}
+			if !it.hasDeltas && it.buf.Len() == 0 {
+				args := asString(item["arguments"])
+				if args == "" {
+					args = "{}"
+				}
+				it.buf.WriteString(args)
+			}
+			if a.activeOpen && a.activeItemID == itemID && a.activeType == "tool_use" {
+				if it.buf.Len() > 0 {
 					a.emitEvent("content_block_delta", map[string]any{
 						"index": a.activeIdx,
-						"delta": map[string]any{"type": "input_json_delta", "partial_json": args},
+						"delta": map[string]any{"type": "input_json_delta", "partial_json": it.buf.String()},
 					})
+					it.buf.Reset()
+					it.hasDeltas = true
+				} else if !it.hasDeltas {
+					a.emitEvent("content_block_delta", map[string]any{
+						"index": a.activeIdx,
+						"delta": map[string]any{"type": "input_json_delta", "partial_json": "{}"},
+					})
+					it.hasDeltas = true
 				}
 				a.closeActiveBlock()
+				a.drainQueuedItems(true)
+			} else if !a.activeOpen {
+				a.emitBufferedItem(it, false)
+				a.drainQueuedItems(true)
 			}
+
 		case "custom_tool_call":
 			a.hasToolUse = true
-			if !a.activeOpen || a.activeType != "tool_use" || a.activeItemID != itemID {
-				if !a.closedItems[itemID] {
-					callID := asString(item["call_id"])
-					if callID == "" {
-						callID = newID("toolu")
-					}
-					a.startBlock("tool_use", itemID, map[string]any{
-						"type":  "tool_use",
-						"id":    callID,
-						"name":  asString(item["name"]),
-						"input": map[string]any{},
-					})
+			if itemID == "" {
+				itemID = asString(item["call_id"])
+			}
+			if itemID == "" {
+				itemID = newID("anon_fc")
+			}
+			it := a.getOrCreateItem(itemID, "tool_use")
+			it.isFreeform = true
+			it.done = true
+			if it.callID == "" {
+				if cid := asString(item["call_id"]); cid != "" {
+					it.callID = cid
+				} else {
+					it.callID = newID("toolu")
 				}
 			}
-			if a.activeOpen && a.activeType == "tool_use" && a.activeItemID == itemID {
-				if !a.sawArgs[itemID] {
-					a.sawArgs[itemID] = true
-					argsBytes, _ := json.Marshal(map[string]string{"input": asString(item["input"])})
+			if it.name == "" {
+				it.name = asString(item["name"])
+			}
+			if !it.hasDeltas && it.buf.Len() == 0 {
+				argsBytes, _ := json.Marshal(map[string]string{"input": asString(item["input"])})
+				it.buf.Write(argsBytes)
+			}
+			if a.activeOpen && a.activeItemID == itemID && a.activeType == "tool_use" {
+				if it.buf.Len() > 0 {
 					a.emitEvent("content_block_delta", map[string]any{
 						"index": a.activeIdx,
-						"delta": map[string]any{"type": "input_json_delta", "partial_json": string(argsBytes)},
+						"delta": map[string]any{"type": "input_json_delta", "partial_json": it.buf.String()},
 					})
+					it.buf.Reset()
+					it.hasDeltas = true
 				}
 				a.closeActiveBlock()
+				a.drainQueuedItems(true)
+			} else if !a.activeOpen {
+				a.emitBufferedItem(it, false)
+				a.drainQueuedItems(true)
 			}
 		}
 
-	case "response.completed":
-		if resp, ok := ev["response"].(map[string]any); ok {
-			if u, ok := resp["usage"].(map[string]any); ok {
-				extractResponsesUsage(u, &a.usage)
-			}
-		}
+	case "response.completed", "response.incomplete":
+		a.captureTerminalMeta(ev)
 		a.Finish(a.usage)
+
+	case "response.failed", "error":
+		if a.failed || a.finished {
+			return
+		}
+		a.failed = true
+		msg := extractErrorObjMessage(ev["error"], ev)
+		if resp, ok := ev["response"].(map[string]any); ok {
+			msg = extractErrorObjMessage(resp["error"], resp)
+		}
+		a.emitEvent("error", map[string]any{
+			"error": map[string]any{
+				"type":    "api_error",
+				"message": msg,
+			},
+		})
 	}
 }
 
 func (a *anthropicSSEAdapter) Finish(usage UsageEvent) {
-	if a.finished {
+	if a.finished || a.failed {
 		return
 	}
 	a.finished = true
 	a.ensureMessageStart()
-	a.closeActiveBlock()
+	if a.activeOpen {
+		if it, ok := a.items[a.activeItemID]; ok {
+			if it.kind == "thinking" && it.sig != "" {
+				a.recordAnthSig(it.sig, it.sigEnv)
+				a.emitEvent("content_block_delta", map[string]any{
+					"index": a.activeIdx,
+					"delta": map[string]any{"type": "signature_delta", "signature": it.sig},
+				})
+			} else if it.kind == "tool_use" && !it.hasDeltas && it.buf.Len() > 0 {
+				a.emitEvent("content_block_delta", map[string]any{
+					"index": a.activeIdx,
+					"delta": map[string]any{"type": "input_json_delta", "partial_json": it.buf.String()},
+				})
+				it.buf.Reset()
+				it.hasDeltas = true
+			}
+		}
+		a.closeActiveBlock()
+	}
+	a.drainQueuedItems(false)
 	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.ReasoningTokens > 0 {
 		a.usage = usage
 	}
-	stopReason := "end_turn"
-	if a.hasToolUse {
-		stopReason = "tool_use"
-	}
+	stopReason := anthropicStopReasonFromCanonical(a.termStatus, a.incompleteDetails, a.hasToolUse)
 	deltaUsage := map[string]any{
 		"output_tokens": a.usage.OutputTokens,
 	}
@@ -2128,9 +2996,8 @@ func (p *Proxy) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
-	if err != nil {
-		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
+	bodyBytes, ok := readBoundedRequestBody(w, r, maxBridgeRequestBodyBytes, scrubber)
+	if !ok {
 		return
 	}
 	var gemReq map[string]any
@@ -2142,7 +3009,7 @@ func (p *Proxy) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Reque
 	req := geminiToResponsesReq(modelFromPath, stream, gemReq)
 	modelID, modelCfg := resolveModelConfig(provider, req)
 
-	upstreamResp, kind, kd, freeformTools, ok := p.dispatchUpstream(w, r, scope, providerID, provider, modelCfg, req, stream, scrubber)
+	upstreamResp, kind, kd, toolMap, ok := p.dispatchUpstreamForProtocol(w, r, scope, providerID, provider, modelCfg, req, stream, "gemini", scrubber)
 	if !ok {
 		return
 	}
@@ -2150,20 +3017,27 @@ func (p *Proxy) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Reque
 
 	if !stream {
 		capW := newCanonicalResponseCapture()
-		_, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, freeformTools, false, scrubber)
+		_, outputItems, usage, transErr := p.runCanonicalTranslator(capW, kind, upstreamResp.Body, modelID, kd, toolMap, false, scrubber)
 		if transErr != nil {
 			writeBridgeError(w, http.StatusBadGateway, "translate_failed", transErr.Error(), scrubber)
 			return
 		}
-		if len(outputItems) == 0 && len(capW.buf.Bytes()) > 0 {
-			var canonical map[string]any
-			if json.Unmarshal(capW.buf.Bytes(), &canonical) == nil {
-				if out, ok := canonical["output"].([]any); ok {
-					outputItems = out
-				}
+		var canonical map[string]any
+		if len(capW.buf.Bytes()) > 0 {
+			_ = json.Unmarshal(capW.buf.Bytes(), &canonical)
+		}
+		if len(outputItems) == 0 && canonical != nil {
+			if out, ok := canonical["output"].([]any); ok {
+				outputItems = out
 			}
 		}
-		gemResp := responsesObjToGeminiJSON(modelID, outputItems, usage)
+		var status string
+		var incompleteDetails map[string]any
+		if canonical != nil {
+			status = asString(canonical["status"])
+			incompleteDetails, _ = canonical["incomplete_details"].(map[string]any)
+		}
+		gemResp := responsesObjToGeminiJSON(modelID, outputItems, usage, status, incompleteDetails)
 		writeScrubbedJSON(w, http.StatusOK, gemResp, scrubber)
 		p.recordUsage(scope, providerID, modelID, usage)
 		return
@@ -2172,9 +3046,9 @@ func (p *Proxy) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Reque
 	flusher := initSSEHeaders(w)
 	adapter := newGeminiSSEAdapter(w, flusher, modelID, scrubber)
 	cbWriter := newCallbackSSEWriter(adapter.HandleEvent)
-	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, freeformTools, true, scrubber)
+	_, _, usage, transErr := p.runCanonicalTranslator(cbWriter, kind, upstreamResp.Body, modelID, kd, toolMap, true, scrubber)
 	cbWriter.FlushPending()
-	if transErr != nil {
+	if transErr != nil && !adapter.failed {
 		writeScrubbedSSEData(w, flusher, "", map[string]any{
 			"error": map[string]any{
 				"code":    http.StatusBadGateway,
@@ -2182,7 +3056,7 @@ func (p *Proxy) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Reque
 				"message": transErr.Error(),
 			},
 		}, scrubber)
-	} else {
+	} else if !adapter.failed {
 		adapter.Finish(usage)
 	}
 	p.recordUsage(scope, providerID, modelID, usage)
@@ -2204,8 +3078,11 @@ func geminiToResponsesReq(model string, stream bool, gemReq map[string]any) map[
 		if v := asInt64(genCfg["maxOutputTokens"]); v > 0 {
 			out["max_output_tokens"] = v
 		}
+		if stops, ok := genCfg["stopSequences"].([]any); ok && len(stops) > 0 {
+			out["stop"] = stops
+		}
 		if tc, ok := genCfg["thinkingConfig"].(map[string]any); ok {
-			if lvl := normalizeReasoningEffort(asString(tc["thinkingLevel"])); lvl != "" {
+			if lvl := normalizeOutboundReasoningEffort(asString(tc["thinkingLevel"])); lvl != "" {
 				if lvl == "none" {
 					out["reasoning"] = map[string]any{"effort": "none"}
 				} else {
@@ -2273,13 +3150,17 @@ func geminiToResponsesReq(model string, stream bool, gemReq map[string]any) map[
 				if !ok {
 					continue
 				}
+				sig := asString(pm["thoughtSignature"])
+				if sig == "" {
+					sig = asString(pm["thought_signature"])
+				}
 				if asBool(pm["thought"], false) {
 					flushParts()
 					item := map[string]any{
 						"type":    "reasoning",
 						"summary": []any{map[string]any{"type": "summary_text", "text": asString(pm["text"])}},
 					}
-					if sig := asString(pm["thoughtSignature"]); strings.HasPrefix(sig, sigEnvelopePrefix) {
+					if strings.HasPrefix(sig, sigEnvelopePrefix) {
 						item["encrypted_content"] = sig
 					}
 					items = append(items, item)
@@ -2298,12 +3179,16 @@ func geminiToResponsesReq(model string, stream bool, gemReq map[string]any) map[
 					if argsStr == "" || argsStr == "null" {
 						argsStr = "{}"
 					}
-					items = append(items, map[string]any{
+					fcItem := map[string]any{
 						"type":      "function_call",
 						"call_id":   callID,
 						"name":      name,
 						"arguments": argsStr,
-					})
+					}
+					if strings.HasPrefix(sig, sigEnvelopePrefix) {
+						fcItem["encrypted_content"] = sig
+					}
+					items = append(items, fcItem)
 					continue
 				}
 				if fr, ok := pm["functionResponse"].(map[string]any); ok {
@@ -2412,10 +3297,18 @@ func geminiToResponsesReq(model string, stream bool, gemReq map[string]any) map[
 }
 
 func formatGeminiUsage(u UsageEvent) map[string]any {
+	totalOut := u.OutputTokens
+	candOut := u.OutputTokens
+	if totalOut == 0 && u.ReasoningTokens > 0 {
+		totalOut = u.ReasoningTokens
+		candOut = 0
+	} else if u.ReasoningTokens > 0 && candOut >= u.ReasoningTokens {
+		candOut -= u.ReasoningTokens
+	}
 	um := map[string]any{
 		"promptTokenCount":     u.InputTokens,
-		"candidatesTokenCount": u.OutputTokens,
-		"totalTokenCount":      u.InputTokens + u.OutputTokens + u.ReasoningTokens,
+		"candidatesTokenCount": candOut,
+		"totalTokenCount":      u.InputTokens + totalOut,
 	}
 	if u.CachedTokens > 0 {
 		um["cachedContentTokenCount"] = u.CachedTokens
@@ -2426,7 +3319,7 @@ func formatGeminiUsage(u UsageEvent) map[string]any {
 	return um
 }
 
-func responsesObjToGeminiJSON(model string, outputItems []any, usage UsageEvent) map[string]any {
+func responsesObjToGeminiJSON(model string, outputItems []any, usage UsageEvent, status string, incompleteDetails map[string]any) map[string]any {
 	parts := make([]map[string]any, 0, len(outputItems))
 	for _, rawItem := range outputItems {
 		item, ok := rawItem.(map[string]any)
@@ -2489,7 +3382,7 @@ func responsesObjToGeminiJSON(model string, outputItems []any, usage UsageEvent)
 					"role":  "model",
 					"parts": parts,
 				},
-				"finishReason": "STOP",
+				"finishReason": geminiFinishReasonFromCanonical(status, incompleteDetails),
 				"index":        0,
 			},
 		},
@@ -2499,15 +3392,18 @@ func responsesObjToGeminiJSON(model string, outputItems []any, usage UsageEvent)
 }
 
 type geminiSSEAdapter struct {
-	w          http.ResponseWriter
-	flusher    http.Flusher
-	scrubber   *vault.Scrubber
-	model      string
-	finished   bool
-	sawReason  map[string]bool
-	sawText    map[string]bool
-	emittedFCs map[string]bool
-	usage      UsageEvent
+	w                 http.ResponseWriter
+	flusher           http.Flusher
+	scrubber          *vault.Scrubber
+	model             string
+	finished          bool
+	failed            bool
+	termStatus        string
+	incompleteDetails map[string]any
+	sawReason         map[string]bool
+	sawText           map[string]bool
+	emittedFCs        map[string]bool
+	usage             UsageEvent
 }
 
 func newGeminiSSEAdapter(w http.ResponseWriter, flusher http.Flusher, model string, scrubber *vault.Scrubber) *geminiSSEAdapter {
@@ -2623,23 +3519,46 @@ func (a *geminiSSEAdapter) HandleEvent(eventType string, ev map[string]any) {
 			}
 			a.emitChunk([]map[string]any{part}, "", nil)
 		}
-	case "response.completed":
+	case "response.completed", "response.incomplete":
 		if resp, ok := ev["response"].(map[string]any); ok {
+			if st := asString(resp["status"]); st != "" {
+				a.termStatus = st
+			}
+			if inc, ok := resp["incomplete_details"].(map[string]any); ok {
+				a.incompleteDetails = inc
+			}
 			if u, ok := resp["usage"].(map[string]any); ok {
 				extractResponsesUsage(u, &a.usage)
 			}
 		}
 		a.Finish(a.usage)
+	case "response.failed", "error":
+		if a.failed || a.finished {
+			return
+		}
+		a.failed = true
+		msg := extractErrorObjMessage(ev["error"], ev)
+		if resp, ok := ev["response"].(map[string]any); ok {
+			msg = extractErrorObjMessage(resp["error"], resp)
+		}
+		writeScrubbedSSEData(a.w, a.flusher, "", map[string]any{
+			"error": map[string]any{
+				"code":    http.StatusBadGateway,
+				"status":  "UNAVAILABLE",
+				"message": msg,
+			},
+		}, a.scrubber)
 	}
 }
 
 func (a *geminiSSEAdapter) Finish(usage UsageEvent) {
-	if a.finished {
+	if a.finished || a.failed {
 		return
 	}
 	a.finished = true
 	if usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.ReasoningTokens > 0 {
 		a.usage = usage
 	}
-	a.emitChunk(nil, "STOP", formatGeminiUsage(a.usage))
+	finishReason := geminiFinishReasonFromCanonical(a.termStatus, a.incompleteDetails)
+	a.emitChunk(nil, finishReason, formatGeminiUsage(a.usage))
 }

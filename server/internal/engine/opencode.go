@@ -312,22 +312,29 @@ func buildOpenCodeMCPServersMap(cfg LaunchConfig) map[string]any {
 		if name == "mewhub_web" {
 			hasWeb = true
 		}
-		servers[name] = map[string]any{
+		entry := map[string]any{
 			"type": "remote",
 			"url":  u,
-			"headers": map[string]any{
-				"Authorization": "Bearer {env:MEWHUB_SESSION_TOKEN}",
-			},
 		}
+		if isLoopbackMCPURL(u, cfg.ProxyAddr) {
+			entry["headers"] = map[string]any{
+				"Authorization": "Bearer {env:MEWHUB_SESSION_TOKEN}",
+			}
+		}
+		servers[name] = entry
 	}
 	if !hasWeb && strings.TrimSpace(cfg.ProxyAddr) != "" {
-		servers["mewhub_web"] = map[string]any{
+		webURL := buildOpenCodeMCPBaseURL(cfg.ProxyAddr, "mewhub_web")
+		entry := map[string]any{
 			"type": "remote",
-			"url":  buildOpenCodeMCPBaseURL(cfg.ProxyAddr, "mewhub_web"),
-			"headers": map[string]any{
-				"Authorization": "Bearer {env:MEWHUB_SESSION_TOKEN}",
-			},
+			"url":  webURL,
 		}
+		if isLoopbackMCPURL(webURL, cfg.ProxyAddr) {
+			entry["headers"] = map[string]any{
+				"Authorization": "Bearer {env:MEWHUB_SESSION_TOKEN}",
+			}
+		}
+		servers["mewhub_web"] = entry
 	}
 	return servers
 }
@@ -437,6 +444,7 @@ func copyOpenCodeSkills(skillsDirs []string, cfgDir string) error {
 		return nil
 	}
 	cmdDir := filepath.Join(cfgDir, "commands")
+	skillsRoot := filepath.Join(cfgDir, "skills")
 	created := false
 	for _, root := range skillsDirs {
 		root = strings.TrimSpace(root)
@@ -455,19 +463,14 @@ func copyOpenCodeSkills(skillsDirs []string, cfgDir string) error {
 			if ext != ".md" {
 				return nil
 			}
-			var destName string
+			var slug string
 			if strings.EqualFold(d.Name(), "SKILL.md") {
-				slug := sanitizeSkillFileName(filepath.Base(filepath.Dir(path)))
-				if slug == "" {
-					return nil
-				}
-				destName = slug + ".md"
+				slug = sanitizeSkillFileName(filepath.Base(filepath.Dir(path)))
 			} else {
-				base := sanitizeSkillFileName(strings.TrimSuffix(d.Name(), ext))
-				if base == "" {
-					return nil
-				}
-				destName = base + ".md"
+				slug = sanitizeSkillFileName(strings.TrimSuffix(d.Name(), ext))
+			}
+			if slug == "" {
+				return nil
 			}
 			fi, err := d.Info()
 			if err != nil || fi.Size() > opencodeMaxSkillBytes {
@@ -483,7 +486,11 @@ func copyOpenCodeSkills(skillsDirs []string, cfgDir string) error {
 				}
 				created = true
 			}
-			_ = os.WriteFile(filepath.Join(cmdDir, destName), content, 0o600)
+			_ = os.WriteFile(filepath.Join(cmdDir, slug+".md"), content, 0o600)
+			skillDir := filepath.Join(skillsRoot, slug)
+			if err := os.MkdirAll(skillDir, 0o700); err == nil {
+				_ = os.WriteFile(filepath.Join(skillDir, "SKILL.md"), content, 0o600)
+			}
 			return nil
 		})
 	}
@@ -589,7 +596,7 @@ func (a *OpenCodeAdapter) StartWorker(_ context.Context, cfg LaunchConfig, cb Ca
 		configPath:       configPath,
 		ownedTempDir:     ownedTempDir,
 		pendingApprovals: make(map[string]*openCodePendingApproval),
-		allowedTools:     make(map[string]bool),
+		allowedTools:     make(map[string]sandbox.RiskLevel),
 		mcpStatuses:      buildInitialOpenCodeMCPStatuses(cfg),
 	}, nil
 }
@@ -603,10 +610,16 @@ func buildInitialOpenCodeMCPStatuses(cfg LaunchConfig) []map[string]any {
 	sort.Strings(keys)
 	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":   k,
 			"status": "configured",
-		})
+		}
+		if srvMap, ok := servers[k].(map[string]any); ok {
+			if u := firstString(srvMap, "url"); u != "" {
+				entry["url"] = u
+			}
+		}
+		out = append(out, entry)
 	}
 	return out
 }
@@ -623,6 +636,7 @@ type openCodePendingApproval struct {
 type openCodeApprovalOutcome struct {
 	decision  string
 	steerText string
+	answers   map[string][]string
 	cancelled bool
 }
 
@@ -666,7 +680,9 @@ type openCodeACPClient struct {
 	doneOnce sync.Once
 	exitErr  error
 
-	configSig string
+	configSig       string
+	loadedSessionID string
+	suppressUpdates atomic.Bool
 }
 
 func (c *openCodeACPClient) closeDone(err error) {
@@ -760,13 +776,25 @@ func (c *openCodeACPClient) replyResult(rawID json.RawMessage, result any) error
 }
 
 type openCodeToolMeta struct {
-	name      string
-	kind      string
-	title     string
-	startedAt time.Time
-	emitted   bool
-	diffSent  bool
-	rawInput  map[string]any
+	name           string
+	kind           string
+	title          string
+	startedAt      time.Time
+	emitted        bool
+	diffSent       bool
+	isSubagent     bool
+	spawned        bool
+	isPlanTool     bool
+	planSent       bool
+	agentName      string
+	agentRole      string
+	prompt         string
+	summary        string
+	model          string
+	childSessionID string
+	parentAgentID  string
+	pendingDiffs   []map[string]any
+	rawInput       map[string]any
 }
 
 type openCodeTurnState struct {
@@ -786,15 +814,16 @@ type openCodeTurnState struct {
 	runCmd *exec.Cmd
 	cancel context.CancelFunc
 
-	mu              sync.Mutex
-	activeTools     map[string]*openCodeToolMeta
-	streamedMsgIDs  map[string]bool
-	streamedText    map[string]strings.Builder
-	streamedThink   map[string]strings.Builder
-	sawUsageMetrics bool
-	lastUsageUsed   int64
-	lastUsageSize   int64
-	lastUsageCost   float64
+	mu                    sync.Mutex
+	activeTools           map[string]*openCodeToolMeta
+	childSessionToAgentID map[string]string
+	streamedMsgIDs        map[string]bool
+	streamedText          map[string]*strings.Builder
+	streamedThink         map[string]*strings.Builder
+	sawUsageMetrics       bool
+	lastUsageUsed         int64
+	lastUsageSize         int64
+	lastUsageCost         float64
 }
 
 func (t *openCodeTurnState) getPolicy() string {
@@ -812,15 +841,16 @@ func (t *openCodeTurnState) setPolicy(policy string) {
 
 func newOpenCodeTurnState(turnID, model, policy string) *openCodeTurnState {
 	return &openCodeTurnState{
-		turnID:          turnID,
-		effectiveModel:  model,
-		effectivePolicy: NormalizeApprovalPolicy(policy),
-		done:            make(chan struct{}),
-		finished:        make(chan struct{}),
-		activeTools:     make(map[string]*openCodeToolMeta),
-		streamedMsgIDs:  make(map[string]bool),
-		streamedText:    make(map[string]strings.Builder),
-		streamedThink:   make(map[string]strings.Builder),
+		turnID:                turnID,
+		effectiveModel:        model,
+		effectivePolicy:       NormalizeApprovalPolicy(policy),
+		done:                  make(chan struct{}),
+		finished:              make(chan struct{}),
+		activeTools:           make(map[string]*openCodeToolMeta),
+		childSessionToAgentID: make(map[string]string),
+		streamedMsgIDs:        make(map[string]bool),
+		streamedText:          make(map[string]*strings.Builder),
+		streamedThink:         make(map[string]*strings.Builder),
 	}
 }
 
@@ -848,6 +878,7 @@ type openCodeWorker struct {
 	threadPlaceholder string
 	opencodeSessionID string
 	pendingForkFrom   string
+	sessionTitle      string
 	activeTurn        *openCodeTurnState
 	mcpStatuses       []map[string]any
 	lastTotalCostUSD  float64
@@ -856,7 +887,7 @@ type openCodeWorker struct {
 
 	apprMu           sync.Mutex
 	pendingApprovals map[string]*openCodePendingApproval
-	allowedTools     map[string]bool
+	allowedTools     map[string]sandbox.RiskLevel
 }
 
 func (w *openCodeWorker) SetApprovalPolicy(policy string) {
@@ -908,11 +939,16 @@ func (w *openCodeWorker) ResumeThread(_ context.Context, threadID string) error 
 	if w.closed {
 		return errors.New("opencode worker is closed")
 	}
+	if strings.HasPrefix(tid, "ses_pending_") {
+		if tid != w.threadPlaceholder {
+			w.threadPlaceholder = tid
+			w.pendingForkFrom = ""
+		}
+		return nil
+	}
 	w.threadPlaceholder = tid
 	w.pendingForkFrom = ""
-	if !strings.HasPrefix(tid, "ses_pending_") {
-		w.opencodeSessionID = tid
-	}
+	w.opencodeSessionID = tid
 	return nil
 }
 
@@ -923,11 +959,13 @@ func (w *openCodeWorker) ForkThread(ctx context.Context, threadID string) (strin
 		w.mu.Unlock()
 		return "", errors.New("opencode worker is closed")
 	}
+	curSessionID := w.opencodeSessionID
 	if sourceID == "" {
-		sourceID = w.opencodeSessionID
+		sourceID = curSessionID
 	}
 	w.mu.Unlock()
 
+	isParentSelf := curSessionID != "" && sourceID == curSessionID
 	if sourceID != "" && !strings.HasPrefix(sourceID, "ses_pending_") && !w.adapter.useRunJSON() {
 		w.acpMu.Lock()
 		client := w.acp
@@ -942,7 +980,14 @@ func (w *openCodeWorker) ForkThread(ctx context.Context, threadID string) (strin
 					SessionID string `json:"sessionId"`
 				}
 				if json.Unmarshal(res, &parsed) == nil && parsed.SessionID != "" {
-					w.recordSessionID(parsed.SessionID)
+					if !isParentSelf {
+						w.acpMu.Lock()
+						if w.acp == client {
+							client.loadedSessionID = parsed.SessionID
+						}
+						w.acpMu.Unlock()
+						w.recordSessionID(parsed.SessionID)
+					}
 					return parsed.SessionID, nil
 				}
 			}
@@ -950,12 +995,29 @@ func (w *openCodeWorker) ForkThread(ctx context.Context, threadID string) (strin
 	}
 
 	placeholder := "ses_pending_" + uuid.NewString()
-	w.mu.Lock()
-	w.pendingForkFrom = sourceID
-	w.opencodeSessionID = ""
-	w.threadPlaceholder = placeholder
-	w.mu.Unlock()
+	if !isParentSelf {
+		w.mu.Lock()
+		w.pendingForkFrom = sourceID
+		w.opencodeSessionID = ""
+		w.threadPlaceholder = placeholder
+		w.mu.Unlock()
+	}
 	return placeholder, nil
+}
+
+type openCodeTurnOptions struct {
+	ephemeralPolicy bool
+}
+
+func (w *openCodeWorker) restoreEphemeralPolicyFiles() {
+	w.mu.Lock()
+	cfgCopy := w.cfg
+	w.mu.Unlock()
+	if w.opencodeHome != "" {
+		w.fileMu.Lock()
+		_, _ = WriteOpenCodeRuntimeFiles(cfgCopy, w.opencodeHome, cfgCopy.ModelID, NormalizeApprovalPolicy(cfgCopy.ApprovalPolicy))
+		w.fileMu.Unlock()
+	}
 }
 
 func (w *openCodeWorker) SteerTurn(_ context.Context, _, _ string) error {
@@ -963,7 +1025,7 @@ func (w *openCodeWorker) SteerTurn(_ context.Context, _, _ string) error {
 }
 
 func (w *openCodeWorker) StartTurn(ctx context.Context, req TurnRequest) (string, error) {
-	turn, err := w.startTurnInternal(ctx, req)
+	turn, err := w.startTurnInternal(ctx, req, openCodeTurnOptions{})
 	if err != nil {
 		return "", err
 	}
@@ -977,7 +1039,7 @@ func (w *openCodeWorker) effectiveWorkDir() string {
 	return w.opencodeHome
 }
 
-func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest) (*openCodeTurnState, error) {
+func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest, opts openCodeTurnOptions) (*openCodeTurnState, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1011,15 +1073,21 @@ func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest)
 	w.mu.Unlock()
 
 	if w.adapter.useRunJSON() {
-		if err := w.launchRunJSONTurn(ctx, turn, req, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
+		if err := w.launchRunJSONTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
 			w.clearActiveTurn(turn)
+			if opts.ephemeralPolicy {
+				w.restoreEphemeralPolicyFiles()
+			}
 			return nil, err
 		}
 		return turn, nil
 	}
 
-	if err := w.launchACPTurn(ctx, turn, req, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
+	if err := w.launchACPTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
 		w.clearActiveTurn(turn)
+		if opts.ephemeralPolicy {
+			w.restoreEphemeralPolicyFiles()
+		}
 		return nil, err
 	}
 	return turn, nil
@@ -1030,7 +1098,7 @@ func (w *openCodeWorker) configSignature(model, policy string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnState, req TurnRequest, effectiveModel, effectivePolicy, effectiveEffort string) error {
+func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnState, req TurnRequest, opts openCodeTurnOptions, effectiveModel, effectivePolicy, effectiveEffort string) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	turn.cancel = cancel
 
@@ -1039,11 +1107,11 @@ func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnStat
 		startedPayload["client_msg_id"] = req.ClientMsgID
 	}
 	if len(req.Images) > 0 {
-		startedPayload["images"] = req.Images
+		startedPayload["attachments"] = req.Images
 	}
 	w.emit(protocol.EventTurnStarted, turn.turnID, "", startedPayload)
 
-	go w.runACPTurnLoop(runCtx, turn, req, effectiveModel, effectivePolicy, effectiveEffort)
+	go w.runACPTurnLoop(runCtx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort)
 	return nil
 }
 
@@ -1125,25 +1193,31 @@ func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, ef
 			return nil, "", fmt.Errorf("opencode acp session/fork returned invalid sessionId: %s", string(res))
 		}
 		sessionID = parsed.SessionID
+		client.loadedSessionID = sessionID
 		w.recordSessionID(sessionID)
 
 	case resumeID != "" && !strings.HasPrefix(resumeID, "ses_pending_"):
-		res, err := client.call(sessCtx, "session/load", map[string]any{
-			"sessionId":  resumeID,
-			"cwd":        workDir,
-			"mcpServers": []any{},
+		if client.loadedSessionID == resumeID {
+			return client, resumeID, nil
+		}
+		// Prefer session/resume first (zero replay notifications in OpenCode v2.6.7).
+		res, err := client.call(sessCtx, "session/resume", map[string]any{
+			"sessionId": resumeID,
+			"cwd":       workDir,
 		})
 		if err != nil {
-			// Fallback to session/resume if server prefers it, else create new session.
-			if res2, err2 := client.call(sessCtx, "session/resume", map[string]any{
-				"sessionId": resumeID,
-				"cwd":       workDir,
-			}); err2 == nil {
-				res = res2
-				err = nil
-			} else {
-				return nil, "", fmt.Errorf("opencode acp session/load: %w", err)
+			// Fall back to session/load with replay suppression enabled.
+			client.suppressUpdates.Store(true)
+			res2, err2 := client.call(sessCtx, "session/load", map[string]any{
+				"sessionId":  resumeID,
+				"cwd":        workDir,
+				"mcpServers": []any{},
+			})
+			client.suppressUpdates.Store(false)
+			if err2 != nil {
+				return nil, "", fmt.Errorf("opencode acp session/resume (%v) and session/load failed: %w", err, err2)
 			}
+			res = res2
 		}
 		var parsed struct {
 			SessionID string `json:"sessionId"`
@@ -1154,6 +1228,7 @@ func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, ef
 		} else {
 			sessionID = resumeID
 		}
+		client.loadedSessionID = sessionID
 		w.recordSessionID(sessionID)
 
 	default:
@@ -1171,6 +1246,7 @@ func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, ef
 			return nil, "", fmt.Errorf("opencode acp session/new returned invalid sessionId: %s", string(res))
 		}
 		sessionID = parsed.SessionID
+		client.loadedSessionID = sessionID
 		w.recordSessionID(sessionID)
 	}
 
@@ -1254,7 +1330,7 @@ func (w *openCodeWorker) readACPStdout(client *openCodeACPClient, stdout io.Read
 			if len(msg.ID) > 0 && string(msg.ID) != "null" {
 				go w.handleACPServerRequest(client, msg)
 			} else {
-				w.handleACPNotification(msg)
+				w.handleACPNotification(client, msg)
 			}
 		}
 	}
@@ -1270,6 +1346,7 @@ func (w *openCodeWorker) runACPTurnLoop(
 	runCtx context.Context,
 	turn *openCodeTurnState,
 	req TurnRequest,
+	opts openCodeTurnOptions,
 	effectiveModel string,
 	effectivePolicy string,
 	effectiveEffort string,
@@ -1279,8 +1356,17 @@ func (w *openCodeWorker) runACPTurnLoop(
 	defer turn.cancel()
 	defer w.clearActiveTurn(turn)
 
+	var restoreOnce sync.Once
+	restoreEphemeral := func() {
+		if opts.ephemeralPolicy {
+			restoreOnce.Do(w.restoreEphemeralPolicyFiles)
+		}
+	}
+	defer restoreEphemeral()
+
 	client, sessionID, err := w.ensureACPClient(runCtx, effectiveModel, effectivePolicy)
 	if err != nil {
+		restoreEphemeral()
 		w.finishTurnError(turn, err.Error())
 		return
 	}
@@ -1317,6 +1403,7 @@ func (w *openCodeWorker) runACPTurnLoop(
 	})
 
 	w.flushStreamedMessages(turn)
+	restoreEphemeral()
 
 	w.mu.Lock()
 	interrupted := turn.interrupted
@@ -1344,9 +1431,13 @@ func (w *openCodeWorker) runACPTurnLoop(
 	var parsed struct {
 		StopReason string `json:"stopReason"`
 		Usage      struct {
-			InputTokens  int64 `json:"inputTokens"`
-			OutputTokens int64 `json:"outputTokens"`
-			TotalTokens  int64 `json:"totalTokens"`
+			InputTokens       int64 `json:"inputTokens"`
+			OutputTokens      int64 `json:"outputTokens"`
+			TotalTokens       int64 `json:"totalTokens"`
+			CachedReadTokens  int64 `json:"cachedReadTokens"`
+			CachedWriteTokens int64 `json:"cachedWriteTokens"`
+			ThoughtTokens     int64 `json:"thoughtTokens"`
+			ReasoningTokens   int64 `json:"reasoningTokens"`
 		} `json:"usage"`
 	}
 	_ = json.Unmarshal(resRaw, &parsed)
@@ -1357,8 +1448,13 @@ func (w *openCodeWorker) runACPTurnLoop(
 	size := turn.lastUsageSize
 	turn.mu.Unlock()
 
-	if parsed.Usage.InputTokens > 0 || parsed.Usage.OutputTokens > 0 || costTotal > 0 {
-		w.emitOpenCodeUsage(turn, effectiveModel, parsed.Usage.InputTokens, parsed.Usage.OutputTokens, 0, 0, costTotal, used, size)
+	cachedTok := parsed.Usage.CachedReadTokens + parsed.Usage.CachedWriteTokens
+	reasonTok := parsed.Usage.ThoughtTokens
+	if reasonTok == 0 {
+		reasonTok = parsed.Usage.ReasoningTokens
+	}
+	if parsed.Usage.InputTokens > 0 || parsed.Usage.OutputTokens > 0 || cachedTok > 0 || reasonTok > 0 || costTotal > 0 {
+		w.emitOpenCodeUsage(turn, effectiveModel, parsed.Usage.InputTokens, parsed.Usage.OutputTokens, cachedTok, reasonTok, costTotal, used, size)
 	}
 
 	if strings.EqualFold(parsed.StopReason, "cancelled") {
@@ -1403,8 +1499,11 @@ func (w *openCodeWorker) finishTurnError(turn *openCodeTurnState, errMsg string)
 	})
 }
 
-func (w *openCodeWorker) handleACPNotification(msg openCodeRPCMessage) {
+func (w *openCodeWorker) handleACPNotification(client *openCodeACPClient, msg openCodeRPCMessage) {
 	if msg.Method != "session/update" {
+		return
+	}
+	if client != nil && client.suppressUpdates.Load() {
 		return
 	}
 	var params struct {
@@ -1414,19 +1513,39 @@ func (w *openCodeWorker) handleACPNotification(msg openCodeRPCMessage) {
 	if err := json.Unmarshal(msg.Params, &params); err != nil || params.Update == nil {
 		return
 	}
-	if strings.HasPrefix(params.SessionID, "ses_") {
-		w.recordSessionID(params.SessionID)
-	}
 
 	w.mu.Lock()
 	turn := w.activeTurn
 	w.mu.Unlock()
+
+	upd := params.Update
+	kind := firstString(upd, "sessionUpdate")
+
+	if kind == "session_info_update" {
+		if title := strings.TrimSpace(firstString(upd, "title")); title != "" {
+			w.mu.Lock()
+			w.sessionTitle = title
+			w.mu.Unlock()
+		}
+		return
+	}
+
+	if strings.HasPrefix(params.SessionID, "ses_") {
+		isChild := false
+		if turn != nil {
+			turn.mu.Lock()
+			_, isChild = turn.childSessionToAgentID[params.SessionID]
+			turn.mu.Unlock()
+		}
+		if !isChild {
+			w.recordSessionID(params.SessionID)
+		}
+	}
+
 	if turn == nil {
 		return
 	}
 
-	upd := params.Update
-	kind := firstString(upd, "sessionUpdate")
 	switch kind {
 	case "agent_message_chunk":
 		text := extractACPContentText(upd["content"])
@@ -1437,8 +1556,11 @@ func (w *openCodeWorker) handleACPNotification(msg openCodeRPCMessage) {
 		turn.mu.Lock()
 		turn.streamedMsgIDs[msgID] = true
 		b := turn.streamedText[msgID]
+		if b == nil {
+			b = &strings.Builder{}
+			turn.streamedText[msgID] = b
+		}
 		b.WriteString(text)
-		turn.streamedText[msgID] = b
 		turn.mu.Unlock()
 		w.emit(protocol.EventMessageDelta, turn.turnID, msgID, map[string]any{
 			"delta": text,
@@ -1453,8 +1575,11 @@ func (w *openCodeWorker) handleACPNotification(msg openCodeRPCMessage) {
 		msgID := firstNonEmpty(firstString(upd, "messageId"), "rsn_"+turn.turnID)
 		turn.mu.Lock()
 		b := turn.streamedThink[msgID]
+		if b == nil {
+			b = &strings.Builder{}
+			turn.streamedThink[msgID] = b
+		}
 		b.WriteString(text)
-		turn.streamedThink[msgID] = b
 		turn.mu.Unlock()
 		w.emit(protocol.EventReasoningDelta, turn.turnID, msgID, map[string]any{
 			"delta": text,
@@ -1462,7 +1587,7 @@ func (w *openCodeWorker) handleACPNotification(msg openCodeRPCMessage) {
 		})
 
 	case "tool_call", "tool_call_update":
-		w.handleACPToolUpdate(turn, upd)
+		w.handleACPToolUpdate(turn, params.SessionID, upd)
 
 	case "usage_update":
 		used := int64FromMap(upd, "used")
@@ -1489,14 +1614,18 @@ func (w *openCodeWorker) flushStreamedMessages(turn *openCodeTurnState) {
 	turn.mu.Lock()
 	texts := make(map[string]string, len(turn.streamedText))
 	for id, sb := range turn.streamedText {
-		texts[id] = sb.String()
+		if sb != nil {
+			texts[id] = sb.String()
+		}
 	}
 	thinks := make(map[string]string, len(turn.streamedThink))
 	for id, sb := range turn.streamedThink {
-		thinks[id] = sb.String()
+		if sb != nil {
+			thinks[id] = sb.String()
+		}
 	}
-	turn.streamedText = make(map[string]strings.Builder)
-	turn.streamedThink = make(map[string]strings.Builder)
+	turn.streamedText = make(map[string]*strings.Builder)
+	turn.streamedThink = make(map[string]*strings.Builder)
 	turn.mu.Unlock()
 
 	for id, txt := range thinks {
@@ -1514,7 +1643,60 @@ func (w *openCodeWorker) flushStreamedMessages(turn *openCodeTurnState) {
 	}
 }
 
-func (w *openCodeWorker) handleACPToolUpdate(turn *openCodeTurnState, upd map[string]any) {
+func extractOpenCodeExitCode(rawOutput any) (int64, bool) {
+	ro, ok := rawOutput.(map[string]any)
+	if !ok || ro == nil {
+		return 0, false
+	}
+	if md, ok := ro["metadata"].(map[string]any); ok && md != nil {
+		for _, key := range []string{"exit", "exitCode", "exit_code"} {
+			if val, exists := md[key]; exists && val != nil {
+				return int64FromMap(md, key), true
+			}
+		}
+	}
+	for _, key := range []string{"exit", "exitCode", "exit_code"} {
+		if val, exists := ro[key]; exists && val != nil {
+			return int64FromMap(ro, key), true
+		}
+	}
+	return 0, false
+}
+
+func extractOpenCodeChildSessionID(upd map[string]any) string {
+	if upd == nil {
+		return ""
+	}
+	for _, key := range []string{"childSessionId", "childSessionID", "child_session_id"} {
+		if s := firstString(upd, key); strings.HasPrefix(s, "ses_") {
+			return s
+		}
+	}
+	if ro, ok := upd["rawOutput"].(map[string]any); ok && ro != nil {
+		for _, key := range []string{"sessionID", "sessionId", "session_id"} {
+			if s := firstString(ro, key); strings.HasPrefix(s, "ses_") {
+				return s
+			}
+		}
+		if md, ok := ro["metadata"].(map[string]any); ok && md != nil {
+			for _, key := range []string{"sessionID", "sessionId", "session_id"} {
+				if s := firstString(md, key); strings.HasPrefix(s, "ses_") {
+					return s
+				}
+			}
+		}
+	}
+	if md, ok := upd["metadata"].(map[string]any); ok && md != nil {
+		for _, key := range []string{"sessionID", "sessionId", "session_id"} {
+			if s := firstString(md, key); strings.HasPrefix(s, "ses_") {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func (w *openCodeWorker) handleACPToolUpdate(turn *openCodeTurnState, eventSessionID string, upd map[string]any) {
 	callID := firstString(upd, "toolCallId", "id")
 	if callID == "" {
 		callID = "tool_" + uuid.NewString()
@@ -1524,6 +1706,12 @@ func (w *openCodeWorker) handleACPToolUpdate(turn *openCodeTurnState, upd map[st
 	rawTitle := firstString(upd, "title")
 	rawKind := strings.ToLower(firstString(upd, "kind"))
 	input, _ := upd["rawInput"].(map[string]any)
+
+	var childCallPrefix string
+	if idx := strings.IndexByte(callID, ':'); idx > 0 && strings.HasPrefix(callID[:idx], "ses_") {
+		childCallPrefix = callID[:idx]
+	}
+	childSID := extractOpenCodeChildSessionID(upd)
 
 	turn.mu.Lock()
 	meta := turn.activeTools[callID]
@@ -1540,21 +1728,110 @@ func (w *openCodeWorker) handleACPToolUpdate(turn *openCodeTurnState, upd map[st
 	if len(input) > 0 {
 		meta.rawInput = input
 	}
+	if meta.parentAgentID == "" {
+		if childCallPrefix != "" {
+			if parentID := turn.childSessionToAgentID[childCallPrefix]; parentID != "" {
+				meta.parentAgentID = parentID
+			}
+		} else if eventSessionID != "" {
+			if parentID := turn.childSessionToAgentID[eventSessionID]; parentID != "" {
+				meta.parentAgentID = parentID
+			}
+		}
+	}
+	ln := strings.ToLower(strings.TrimSpace(meta.name))
+	if ln == "subagent" || ln == "task" {
+		meta.isSubagent = true
+		if childSID != "" {
+			meta.childSessionID = childSID
+			turn.childSessionToAgentID[childSID] = callID
+		}
+		if meta.agentName == "" {
+			meta.agentName = firstNonEmpty(firstString(meta.rawInput, "name", "subagent_type", "agent", "description"), meta.title, "Sub-Agent")
+		}
+		if meta.agentRole == "" {
+			meta.agentRole = firstNonEmpty(firstString(meta.rawInput, "subagent_type", "agent", "role"), "helper")
+		}
+		if meta.prompt == "" {
+			meta.prompt = firstString(meta.rawInput, "prompt", "task", "description")
+		}
+		if meta.summary == "" {
+			meta.summary = firstNonEmpty(firstString(meta.rawInput, "description", "task", "prompt"), meta.title)
+		}
+		if meta.model == "" {
+			meta.model = firstString(meta.rawInput, "model")
+		}
+	}
+	if ln == "todowrite" {
+		if rawTodos, hasTodos := meta.rawInput["todos"].([]any); hasTodos {
+			meta.isPlanTool = true
+			if !meta.planSent {
+				meta.planSent = true
+				steps := normalizeClaudeTodoSteps(rawTodos)
+				turn.mu.Unlock()
+				w.emit(protocol.EventPlanUpdated, turn.turnID, callID, map[string]any{
+					"steps": steps,
+				})
+				return
+			}
+		}
+	}
+
 	kind, title, argsPreview, riskLevel := classifyOpenCodeTool(meta.name, rawKind, meta.title, meta.rawInput, w.effectiveWorkDir())
 	meta.kind = kind
 
-	shouldEmitStart := !meta.emitted && (status == "in_progress" || status == "completed" || status == "failed" || len(meta.rawInput) > 0 || status == "pending")
+	isTerminal := status == "completed" || status == "failed" || status == "error" || status == "cancelled"
+	deferBareShell := (ln == "shell" || ln == "bash") && !isTerminal && firstString(meta.rawInput, "command") == ""
+	shouldEmitStart := !meta.emitted && !meta.isPlanTool && !deferBareShell && (status == "in_progress" || isTerminal || len(meta.rawInput) > 0)
 	if shouldEmitStart {
 		meta.emitted = true
 	}
-	emitDiff := !meta.diffSent
+	shouldEmitSpawn := meta.isSubagent && shouldEmitStart && !meta.spawned
+	if shouldEmitSpawn {
+		meta.spawned = true
+	}
+
+	extractedDiffs := extractOpenCodeDiffEntries(meta.name, meta.rawInput, upd["content"], upd["rawOutput"], w.effectiveWorkDir())
+	if len(extractedDiffs) > 0 {
+		meta.pendingDiffs = extractedDiffs
+	}
+	parentAgentID := meta.parentAgentID
+	isSubagent := meta.isSubagent
+	isPlanTool := meta.isPlanTool
+	agentName := meta.agentName
+	agentRole := meta.agentRole
+	agentPrompt := meta.prompt
+	agentSummary := meta.summary
+	agentModel := meta.model
+	resolvedName := firstNonEmpty(meta.name, kind)
 	turn.mu.Unlock()
 
-	if shouldEmitStart {
+	if shouldEmitSpawn {
+		now := time.Now().UnixMilli()
+		payload := map[string]any{
+			"agent_id":        callID,
+			"session_id":      w.cfg.SessionID,
+			"turn_id":         turn.turnID,
+			"parent_agent_id": "agent_main",
+			"name":            agentName,
+			"role":            agentRole,
+			"status":          "running",
+			"task_summary":    agentSummary,
+			"prompt":          agentPrompt,
+			"current_action":  "running",
+			"started_at":      now,
+			"updated_at":      now,
+		}
+		if agentModel != "" {
+			payload["model_ref"] = agentModel
+			payload["model"] = agentModel
+		}
+		w.emit(protocol.EventAgentSpawned, turn.turnID, callID, payload)
+	} else if shouldEmitStart && !isSubagent {
 		payload := map[string]any{
 			"call_id":      callID,
 			"kind":         kind,
-			"name":         firstNonEmpty(meta.name, kind),
+			"name":         resolvedName,
 			"title":        title,
 			"args_preview": argsPreview,
 			"risk_level":   riskLevel,
@@ -1562,62 +1839,126 @@ func (w *openCodeWorker) handleACPToolUpdate(turn *openCodeTurnState, upd map[st
 		if len(meta.rawInput) > 0 {
 			payload["args"] = meta.rawInput
 		}
+		if parentAgentID != "" {
+			payload["agent_id"] = parentAgentID
+			payload["parent_agent_id"] = parentAgentID
+		}
 		w.emit(protocol.EventToolStarted, turn.turnID, callID, payload)
 	}
 
-	if emitDiff {
-		if files := extractOpenCodeDiffEntries(meta.name, meta.rawInput, upd["content"], upd["rawOutput"]); len(files) > 0 {
-			turn.mu.Lock()
-			meta.diffSent = true
-			turn.mu.Unlock()
-			w.emit(protocol.EventFileDiffUpdated, turn.turnID, callID, map[string]any{
-				"files": files,
-			})
-		}
+	if !isTerminal {
+		return
 	}
 
-	if status == "completed" || status == "failed" || status == "error" || status == "cancelled" {
-		turn.mu.Lock()
-		durationMs := time.Since(meta.startedAt).Milliseconds()
-		delete(turn.activeTools, callID)
-		turn.mu.Unlock()
+	turn.mu.Lock()
+	durationMs := time.Since(meta.startedAt).Milliseconds()
+	pendingDiffs := meta.pendingDiffs
+	diffSent := meta.diffSent
+	if !isSubagent && !isPlanTool {
+		meta.diffSent = true
+	}
+	delete(turn.activeTools, callID)
+	turn.mu.Unlock()
 
-		isErr := status == "failed" || status == "error"
-		outText := extractACPContentListText(upd["content"])
-		if outText == "" {
-			if ro, ok := upd["rawOutput"].(map[string]any); ok {
-				outText = firstString(ro, "error", "output", "text")
-			}
+	exitCode, hasExitCode := extractOpenCodeExitCode(upd["rawOutput"])
+	isErr := status == "failed" || status == "error" || (hasExitCode && exitCode != 0)
+	outText := extractACPContentListText(upd["content"])
+	if outText == "" {
+		if ro, ok := upd["rawOutput"].(map[string]any); ok {
+			outText = firstString(ro, "error", "output", "text")
 		}
-		output, truncated := truncateRunes(outText, opencodeMaxToolOutRunes)
-		if output != "" {
-			streamName := "stdout"
-			if isErr {
-				streamName = "stderr"
-			}
-			w.emit(protocol.EventToolOutputDelta, turn.turnID, callID, map[string]any{
-				"call_id":   callID,
-				"stream":    streamName,
-				"delta":     output,
-				"truncated": truncated,
-			})
-		}
+	}
+	output, truncated := truncateRunes(outText, opencodeMaxToolOutRunes)
+
+	if isPlanTool {
+		return
+	}
+
+	if isSubagent {
+		now := time.Now().UnixMilli()
 		finalStatus := "completed"
+		evType := protocol.EventAgentCompleted
 		if isErr {
 			finalStatus = "failed"
+			evType = protocol.EventAgentFailed
 		} else if status == "cancelled" {
 			finalStatus = "cancelled"
+			evType = protocol.EventAgentFailed
 		}
-		w.emit(protocol.EventToolCompleted, turn.turnID, callID, map[string]any{
-			"call_id":     callID,
-			"kind":        kind,
-			"status":      finalStatus,
-			"is_error":    isErr,
-			"output":      output,
-			"duration_ms": durationMs,
-			"truncated":   truncated,
+		payload := map[string]any{
+			"agent_id":        callID,
+			"session_id":      w.cfg.SessionID,
+			"turn_id":         turn.turnID,
+			"parent_agent_id": "agent_main",
+			"name":            agentName,
+			"role":            agentRole,
+			"status":          finalStatus,
+			"task_summary":    agentSummary,
+			"prompt":          agentPrompt,
+			"current_action":  finalStatus,
+			"output_preview":  output,
+			"updated_at":      now,
+			"completed_at":    now,
+		}
+		if agentModel != "" {
+			payload["model_ref"] = agentModel
+			payload["model"] = agentModel
+		}
+		w.emit(evType, turn.turnID, callID, payload)
+		return
+	}
+
+	if !isErr && status != "cancelled" && !diffSent && len(pendingDiffs) > 0 {
+		w.emit(protocol.EventFileDiffUpdated, turn.turnID, callID, map[string]any{
+			"files": pendingDiffs,
 		})
 	}
+
+	if output != "" {
+		streamName := "stdout"
+		if isErr {
+			streamName = "stderr"
+		}
+		deltaPayload := map[string]any{
+			"call_id":   callID,
+			"stream":    streamName,
+			"delta":     output,
+			"truncated": truncated,
+		}
+		if parentAgentID != "" {
+			deltaPayload["agent_id"] = parentAgentID
+			deltaPayload["parent_agent_id"] = parentAgentID
+		}
+		w.emit(protocol.EventToolOutputDelta, turn.turnID, callID, deltaPayload)
+	}
+	finalStatus := "completed"
+	if isErr {
+		finalStatus = "failed"
+	} else if status == "cancelled" {
+		finalStatus = "cancelled"
+	}
+	completedPayload := map[string]any{
+		"call_id":     callID,
+		"kind":        kind,
+		"name":        resolvedName,
+		"status":      finalStatus,
+		"is_error":    isErr,
+		"duration_ms": durationMs,
+		"truncated":   truncated,
+	}
+	if hasExitCode {
+		completedPayload["exit_code"] = exitCode
+	}
+	if parentAgentID != "" {
+		completedPayload["agent_id"] = parentAgentID
+		completedPayload["parent_agent_id"] = parentAgentID
+	}
+	// On error, output was already emitted via tool.output_delta(stream="stderr").
+	// Omit duplicating identical text in tool.completed.output.
+	if !isErr {
+		completedPayload["output"] = output
+	}
+	w.emit(protocol.EventToolCompleted, turn.turnID, callID, completedPayload)
 }
 
 func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg openCodeRPCMessage) {
@@ -1664,7 +2005,7 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 	w.mu.Lock()
 	turn := w.activeTurn
 	w.mu.Unlock()
-	if turn == nil {
+	if turn == nil || (client != nil && client.suppressUpdates.Load()) {
 		_ = client.replyResult(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
 		return
 	}
@@ -1674,12 +2015,31 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 	input, _ := params.ToolCall["rawInput"].(map[string]any)
 	kind, title, argsPreview, riskLevel := classifyOpenCodeTool(toolName, rawKind, firstString(params.ToolCall, "title"), input, w.effectiveWorkDir())
 
-	// Emit diff preview early if attached to the permission request.
-	if files := extractOpenCodeDiffEntries(toolName, input, params.ToolCall["content"], nil); len(files) > 0 {
-		callID := firstString(params.ToolCall, "toolCallId")
-		w.emit(protocol.EventFileDiffUpdated, turn.turnID, callID, map[string]any{
-			"files": files,
-		})
+	// Stash diff entries on activeTools so file.diff_updated only fires after tool success (!isErr).
+	diffPreview := ""
+	if files := extractOpenCodeDiffEntries(toolName, input, params.ToolCall["content"], nil, w.effectiveWorkDir()); len(files) > 0 {
+		diffPreview, _ = files[0]["raw_diff"].(string)
+		if callID := firstString(params.ToolCall, "toolCallId"); callID != "" {
+			turn.mu.Lock()
+			meta := turn.activeTools[callID]
+			if meta == nil {
+				meta = &openCodeToolMeta{startedAt: time.Now()}
+				turn.activeTools[callID] = meta
+			}
+			if meta.name == "" && toolName != "" {
+				meta.name = toolName
+			}
+			if len(input) > 0 && len(meta.rawInput) == 0 {
+				meta.rawInput = input
+			}
+			meta.pendingDiffs = files
+			turn.mu.Unlock()
+		}
+	}
+
+	var questions []map[string]any
+	if kind == "user_input" {
+		questions = extractOpenCodeQuestions(params.ToolCall, input, title)
 	}
 
 	curPolicy := turn.getPolicy()
@@ -1742,9 +2102,9 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 	toolKey := strings.ToLower(firstNonEmpty(toolName, kind))
 	if kind != "user_input" && sandbox.RiskLevel(riskLevel) != sandbox.RiskL3 {
 		w.apprMu.Lock()
-		alwaysAllowed := w.allowedTools[toolKey]
+		maxAllowed, hasAllow := w.allowedTools[toolKey]
 		w.apprMu.Unlock()
-		if alwaysAllowed {
+		if hasAllow && sandboxRiskRank(sandbox.RiskLevel(riskLevel)) <= sandboxRiskRank(maxAllowed) {
 			optID := pickOption("allow_once", "allow_always")
 			_ = client.replyResult(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optID}})
 			w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
@@ -1759,10 +2119,6 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 		}
 	}
 
-	diffPreview := ""
-	if files := extractOpenCodeDiffEntries(toolName, input, params.ToolCall["content"], nil); len(files) > 0 {
-		diffPreview, _ = files[0]["raw_diff"].(string)
-	}
 	approvalID := "apr_" + uuid.NewString()
 	pending := &openCodePendingApproval{
 		approvalID: approvalID,
@@ -1773,11 +2129,7 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 	w.apprMu.Lock()
 	w.pendingApprovals[approvalID] = pending
 	w.apprMu.Unlock()
-	defer func() {
-		w.apprMu.Lock()
-		delete(w.pendingApprovals, approvalID)
-		w.apprMu.Unlock()
-	}()
+	defer w.deletePendingApproval(approvalID)
 
 	expiresAt := time.Now().Add(w.cfg.ApprovalTimeout).UnixMilli()
 	notice := ApprovalNotice{
@@ -1791,13 +2143,14 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 		Command:     argsPreview,
 		DiffPreview: diffPreview,
 		RiskLevel:   riskLevel,
+		Questions:   questions,
 		RawParams:   params.ToolCall,
 		ExpiresAt:   expiresAt,
 	}
 	if w.cb.OnApprovalRequest != nil {
 		w.cb.OnApprovalRequest(notice)
 	}
-	w.emit(protocol.EventApprovalRequested, turn.turnID, "", map[string]any{
+	evPayload := map[string]any{
 		"approval_id":  approvalID,
 		"kind":         kind,
 		"method":       notice.Method,
@@ -1806,18 +2159,46 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 		"diff_preview": diffPreview,
 		"risk_level":   riskLevel,
 		"expires_at":   expiresAt,
-	})
+	}
+	if len(questions) > 0 {
+		evPayload["questions"] = questions
+	}
+	w.emit(protocol.EventApprovalRequested, turn.turnID, "", evPayload)
 
 	timeout := time.NewTimer(w.cfg.ApprovalTimeout)
 	defer timeout.Stop()
 
-	var out openCodeApprovalOutcome
+	var (
+		out        openCodeApprovalOutcome
+		resolvedBy string
+	)
 	select {
 	case out = <-pending.ch:
 	case <-turn.done:
-		out = openCodeApprovalOutcome{decision: "deny", cancelled: true}
+		w.deletePendingApproval(approvalID)
+		if !pending.deliver(openCodeApprovalOutcome{decision: "deny", cancelled: true}) {
+			out = <-pending.ch
+			break
+		}
+		out = <-pending.ch
+		w.mu.Lock()
+		interrupted := turn.interrupted
+		w.mu.Unlock()
+		resolvedBy = "turn_ended"
+		if interrupted {
+			resolvedBy = "turn_interrupted"
+		}
 	case <-timeout.C:
-		out = openCodeApprovalOutcome{decision: "deny", cancelled: true}
+		w.deletePendingApproval(approvalID)
+		if !pending.deliver(openCodeApprovalOutcome{decision: "deny", cancelled: true}) {
+			out = <-pending.ch
+			break
+		}
+		out = <-pending.ch
+		resolvedBy = "timeout"
+	}
+	if resolvedBy != "" {
+		w.notifyApprovalResolved(approvalID, turn.turnID, "deny", resolvedBy)
 	}
 
 	if out.cancelled {
@@ -1828,25 +2209,98 @@ func (w *openCodeWorker) handleACPServerRequest(client *openCodeACPClient, msg o
 	switch dec {
 	case "allow_session", "allow_rule", "acceptforsession", "allow_always", "always":
 		if kind != "user_input" && sandbox.RiskLevel(riskLevel) != sandbox.RiskL3 {
+			rl := sandbox.RiskLevel(riskLevel)
 			w.apprMu.Lock()
-			w.allowedTools[toolKey] = true
+			if w.allowedTools == nil {
+				w.allowedTools = make(map[string]sandbox.RiskLevel)
+			}
+			prev, exists := w.allowedTools[toolKey]
+			if !exists || sandboxRiskRank(rl) > sandboxRiskRank(prev) {
+				w.allowedTools[toolKey] = rl
+			}
 			w.apprMu.Unlock()
 		}
 		optID := pickOption("allow_always", "allow_once")
-		_ = client.replyResult(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optID}})
+		outcome := map[string]any{"outcome": "selected", "optionId": optID}
+		if steer := strings.TrimSpace(out.steerText); steer != "" {
+			outcome["message"] = steer
+		}
+		_ = client.replyResult(msg.ID, map[string]any{"outcome": outcome})
 	case "allow", "accept", "approve", "allow_once", "once":
 		optID := pickOption("allow_once", "allow_always")
-		_ = client.replyResult(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optID}})
+		outcome := map[string]any{"outcome": "selected", "optionId": optID}
+		result := map[string]any{"outcome": outcome}
+		if kind == "user_input" && len(out.answers) > 0 {
+			flat := make(map[string]string, len(out.answers))
+			for k, vals := range out.answers {
+				flat[k] = strings.Join(vals, ", ")
+			}
+			outcome["answers"] = flat
+			result["answers"] = flat
+		}
+		if steer := strings.TrimSpace(out.steerText); steer != "" {
+			outcome["message"] = steer
+		}
+		_ = client.replyResult(msg.ID, result)
 	default:
 		optID := pickOption("reject_once", "reject_always")
-		_ = client.replyResult(msg.ID, map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": optID}})
+		outcome := map[string]any{"outcome": "selected", "optionId": optID}
+		if steer := strings.TrimSpace(out.steerText); steer != "" {
+			outcome["message"] = steer
+			outcome["reason"] = steer
+		}
+		_ = client.replyResult(msg.ID, map[string]any{"outcome": outcome})
 	}
+}
+
+func extractOpenCodeQuestions(toolCall, input map[string]any, title string) []map[string]any {
+	if input != nil {
+		if qs := normalizeClaudeQuestions(input["questions"]); len(qs) > 0 {
+			return qs
+		}
+		if qStr := strings.TrimSpace(firstString(input, "question", "prompt", "message")); qStr != "" {
+			q := map[string]any{
+				"id":       "q_1",
+				"question": qStr,
+				"isOther":  true,
+			}
+			if hdr := strings.TrimSpace(firstString(input, "header", "title")); hdr != "" {
+				q["header"] = hdr
+			}
+			if opts, ok := input["options"]; ok {
+				q["options"] = opts
+			}
+			if ms, ok := input["multiSelect"]; ok {
+				q["multiSelect"] = ms
+			} else if ms, ok := input["multi_select"]; ok {
+				q["multi_select"] = ms
+			}
+			return normalizeClaudeQuestions([]any{q})
+		}
+	}
+	if toolCall != nil {
+		if qs := normalizeClaudeQuestions(toolCall["questions"]); len(qs) > 0 {
+			return qs
+		}
+	}
+	qText := strings.TrimSpace(title)
+	if qText == "" {
+		qText = "OpenCode requested user input"
+	}
+	return normalizeClaudeQuestions([]any{
+		map[string]any{
+			"id":       "q_1",
+			"question": qText,
+			"isOther":  true,
+		},
+	})
 }
 
 func (w *openCodeWorker) launchRunJSONTurn(
 	ctx context.Context,
 	turn *openCodeTurnState,
 	req TurnRequest,
+	opts openCodeTurnOptions,
 	effectiveModel string,
 	effectivePolicy string,
 	effectiveEffort string,
@@ -1908,11 +2362,11 @@ func (w *openCodeWorker) launchRunJSONTurn(
 		startedPayload["client_msg_id"] = req.ClientMsgID
 	}
 	if len(req.Images) > 0 {
-		startedPayload["images"] = req.Images
+		startedPayload["attachments"] = req.Images
 	}
 	w.emit(protocol.EventTurnStarted, turn.turnID, "", startedPayload)
 
-	go w.consumeRunJSONStream(turn, effectiveModel, stdoutPipe, stderrPipe, cleanupFiles)
+	go w.consumeRunJSONStream(turn, opts, effectiveModel, stdoutPipe, stderrPipe, cleanupFiles)
 	return nil
 }
 
@@ -1924,12 +2378,16 @@ func buildOpenCodeRunArgs(req TurnRequest, effectiveModel, effectivePolicy, effe
 		}
 	}
 
+	modelArg := opencodeProviderName + "/" + effectiveModel
+	if mappedEffort := mapOpenCodeEffort(effectiveEffort); mappedEffort != "" && mappedEffort != "default" {
+		modelArg += "#" + mappedEffort
+	}
 	args = []string{
 		"run",
 		"--standalone",
 		"--format", "json",
 		"--thinking",
-		"--model", opencodeProviderName + "/" + effectiveModel,
+		"--model", modelArg,
 	}
 	if effectivePolicy == "plan" {
 		args = append(args, "--agent", "plan")
@@ -1941,7 +2399,6 @@ func buildOpenCodeRunArgs(req TurnRequest, effectiveModel, effectivePolicy, effe
 	} else if resumeID != "" && !strings.HasPrefix(resumeID, "ses_pending_") {
 		args = append(args, "--session", resumeID)
 	}
-	_ = effectiveEffort
 
 	for _, img := range req.Images {
 		p, isTmp := materializeImageFile(img, tempImgDir)
@@ -1956,12 +2413,20 @@ func buildOpenCodeRunArgs(req TurnRequest, effectiveModel, effectivePolicy, effe
 	return args, cleanup
 }
 
-func (w *openCodeWorker) consumeRunJSONStream(turn *openCodeTurnState, effectiveModel string, stdout, stderr io.ReadCloser, cleanup func()) {
+func (w *openCodeWorker) consumeRunJSONStream(turn *openCodeTurnState, opts openCodeTurnOptions, effectiveModel string, stdout, stderr io.ReadCloser, cleanup func()) {
 	defer close(turn.finished)
 	defer turn.closeDone()
 	defer turn.cancel()
 	defer cleanup()
 	defer w.clearActiveTurn(turn)
+
+	var restoreOnce sync.Once
+	restoreEphemeral := func() {
+		if opts.ephemeralPolicy {
+			restoreOnce.Do(w.restoreEphemeralPolicyFiles)
+		}
+	}
+	defer restoreEphemeral()
 
 	stderrBuf := &boundedBuffer{max: opencodeMaxStderrBytes}
 	var wg sync.WaitGroup
@@ -2064,6 +2529,7 @@ func (w *openCodeWorker) consumeRunJSONStream(turn *openCodeTurnState, effective
 	wg.Wait()
 	waitErr := turn.runCmd.Wait()
 	stderrText := strings.TrimSpace(stderrBuf.String())
+	restoreEphemeral()
 
 	w.mu.Lock()
 	interrupted := turn.interrupted
@@ -2107,16 +2573,84 @@ func (w *openCodeWorker) handleRunJSONToolUse(turn *openCodeTurnState, part map[
 	}
 	callID := firstNonEmpty(firstString(part, "id", "callID", "partID"), "tool_"+uuid.NewString())
 	toolName := firstString(part, "tool", "name")
+	ln := strings.ToLower(strings.TrimSpace(toolName))
 	state, _ := part["state"].(map[string]any)
 	status := strings.ToLower(firstString(state, "status"))
 	input, _ := state["input"].(map[string]any)
 	rawTitle := firstString(state, "title")
-	kind, title, argsPreview, riskLevel := classifyOpenCodeTool(toolName, "", rawTitle, input, w.effectiveWorkDir())
 
+	if ln == "todowrite" {
+		if rawTodos, hasTodos := input["todos"].([]any); hasTodos {
+			w.emit(protocol.EventPlanUpdated, turn.turnID, callID, map[string]any{
+				"steps": normalizeClaudeTodoSteps(rawTodos),
+			})
+			return
+		}
+	}
+
+	var metaRaw any
+	if state != nil {
+		metaRaw = state["metadata"]
+	}
+	exitCode, hasExitCode := extractOpenCodeExitCode(metaRaw)
+	isErr := status == "error" || status == "failed" || (hasExitCode && exitCode != 0)
+	outText := firstString(state, "output", "error")
+	output, truncated := truncateRunes(outText, opencodeMaxToolOutRunes)
+
+	if ln == "subagent" || ln == "task" {
+		now := time.Now().UnixMilli()
+		name := firstNonEmpty(firstString(input, "name", "subagent_type", "agent", "description"), rawTitle, "Sub-Agent")
+		role := firstNonEmpty(firstString(input, "subagent_type", "agent", "role"), "helper")
+		prompt := firstString(input, "prompt", "task", "description")
+		summary := firstNonEmpty(firstString(input, "description", "task", "prompt"), rawTitle)
+		model := firstString(input, "model")
+		base := map[string]any{
+			"agent_id":        callID,
+			"session_id":      w.cfg.SessionID,
+			"turn_id":         turn.turnID,
+			"parent_agent_id": "agent_main",
+			"name":            name,
+			"role":            role,
+			"status":          "running",
+			"task_summary":    summary,
+			"prompt":          prompt,
+			"current_action":  "running",
+			"started_at":      now,
+			"updated_at":      now,
+		}
+		if model != "" {
+			base["model_ref"] = model
+			base["model"] = model
+		}
+		w.emit(protocol.EventAgentSpawned, turn.turnID, callID, base)
+
+		donePayload := make(map[string]any, len(base)+2)
+		for k, v := range base {
+			donePayload[k] = v
+		}
+		evType := protocol.EventAgentCompleted
+		finalStatus := "completed"
+		if isErr {
+			evType = protocol.EventAgentFailed
+			finalStatus = "failed"
+		} else if status == "cancelled" {
+			evType = protocol.EventAgentFailed
+			finalStatus = "cancelled"
+		}
+		donePayload["status"] = finalStatus
+		donePayload["current_action"] = finalStatus
+		donePayload["output_preview"] = output
+		donePayload["completed_at"] = now
+		w.emit(evType, turn.turnID, callID, donePayload)
+		return
+	}
+
+	kind, title, argsPreview, riskLevel := classifyOpenCodeTool(toolName, "", rawTitle, input, w.effectiveWorkDir())
+	resolvedName := firstNonEmpty(toolName, kind)
 	startedPayload := map[string]any{
 		"call_id":      callID,
 		"kind":         kind,
-		"name":         firstNonEmpty(toolName, kind),
+		"name":         resolvedName,
 		"title":        title,
 		"args_preview": argsPreview,
 		"risk_level":   riskLevel,
@@ -2126,19 +2660,14 @@ func (w *openCodeWorker) handleRunJSONToolUse(turn *openCodeTurnState, part map[
 	}
 	w.emit(protocol.EventToolStarted, turn.turnID, callID, startedPayload)
 
-	var metaRaw any
-	if state != nil {
-		metaRaw = state["metadata"]
-	}
-	if files := extractOpenCodeDiffEntries(toolName, input, nil, metaRaw); len(files) > 0 {
-		w.emit(protocol.EventFileDiffUpdated, turn.turnID, callID, map[string]any{
-			"files": files,
-		})
+	if !isErr && status != "cancelled" {
+		if files := extractOpenCodeDiffEntries(toolName, input, nil, metaRaw, w.effectiveWorkDir()); len(files) > 0 {
+			w.emit(protocol.EventFileDiffUpdated, turn.turnID, callID, map[string]any{
+				"files": files,
+			})
+		}
 	}
 
-	isErr := status == "error" || status == "failed"
-	outText := firstString(state, "output", "error")
-	output, truncated := truncateRunes(outText, opencodeMaxToolOutRunes)
 	if output != "" {
 		streamName := "stdout"
 		if isErr {
@@ -2163,16 +2692,25 @@ func (w *openCodeWorker) handleRunJSONToolUse(turn *openCodeTurnState, part map[
 	finalStatus := "completed"
 	if isErr {
 		finalStatus = "failed"
+	} else if status == "cancelled" {
+		finalStatus = "cancelled"
 	}
-	w.emit(protocol.EventToolCompleted, turn.turnID, callID, map[string]any{
+	completedPayload := map[string]any{
 		"call_id":     callID,
 		"kind":        kind,
+		"name":        resolvedName,
 		"status":      finalStatus,
 		"is_error":    isErr,
-		"output":      output,
 		"duration_ms": durationMs,
 		"truncated":   truncated,
-	})
+	}
+	if hasExitCode {
+		completedPayload["exit_code"] = exitCode
+	}
+	if !isErr {
+		completedPayload["output"] = output
+	}
+	w.emit(protocol.EventToolCompleted, turn.turnID, callID, completedPayload)
 }
 
 func (w *openCodeWorker) emitOpenCodeUsage(turn *openCodeTurnState, effectiveModel string, inTok, outTok, cachedTok, reasonTok int64, totalCost float64, ctxUsed, ctxSize int64) {
@@ -2230,25 +2768,42 @@ func (w *openCodeWorker) ResolveApproval(ctx context.Context, approvalID, decisi
 	return w.ResolveApprovalWithAnswers(ctx, approvalID, decision, steerText, nil)
 }
 
-func (w *openCodeWorker) ResolveApprovalWithAnswers(_ context.Context, approvalID, decision, steerText string, _ map[string][]string) error {
+func (w *openCodeWorker) deletePendingApproval(approvalID string) {
+	w.apprMu.Lock()
+	delete(w.pendingApprovals, approvalID)
+	w.apprMu.Unlock()
+}
+
+func (w *openCodeWorker) notifyApprovalResolved(approvalID, turnID, decision, resolvedBy string) {
+	if w.cb.OnApprovalResolved != nil {
+		w.cb.OnApprovalResolved(approvalID, decision, resolvedBy)
+	}
+	w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
+		"approval_id": approvalID,
+		"decision":    decision,
+		"resolved_by": resolvedBy,
+	})
+}
+
+func (w *openCodeWorker) ResolveApprovalWithAnswers(_ context.Context, approvalID, decision, steerText string, answers map[string][]string) error {
 	w.apprMu.Lock()
 	pending, ok := w.pendingApprovals[approvalID]
+	if ok {
+		delete(w.pendingApprovals, approvalID)
+	}
 	w.apprMu.Unlock()
 	if !ok {
 		return fmt.Errorf("approval %q not pending", approvalID)
 	}
-	pending.deliver(openCodeApprovalOutcome{
+	delivered := pending.deliver(openCodeApprovalOutcome{
 		decision:  decision,
 		steerText: steerText,
+		answers:   answers,
 	})
-	if w.cb.OnApprovalResolved != nil {
-		w.cb.OnApprovalResolved(approvalID, decision, "user")
+	if !delivered {
+		return fmt.Errorf("approval %q already resolved", approvalID)
 	}
-	w.emit(protocol.EventApprovalResolved, pending.turnID, "", map[string]any{
-		"approval_id": approvalID,
-		"decision":    decision,
-		"resolved_by": "user",
-	})
+	w.notifyApprovalResolved(approvalID, pending.turnID, decision, "user")
 	return nil
 }
 
@@ -2262,6 +2817,8 @@ func (w *openCodeWorker) CompactThread(ctx context.Context) error {
 	turn, err := w.startTurnInternal(ctx, TurnRequest{
 		Prompt:         "/compact",
 		ApprovalPolicy: "plan",
+	}, openCodeTurnOptions{
+		ephemeralPolicy: true,
 	})
 	if err != nil {
 		return err
@@ -2304,16 +2861,37 @@ func (w *openCodeWorker) StartReviewWithTarget(ctx context.Context, instructions
 	if instructions != "" {
 		fmt.Fprintf(&prompt, "\n\nAdditional focus instructions:\n%s", instructions)
 	}
-	return w.StartTurn(ctx, TurnRequest{
+	turn, err := w.startTurnInternal(ctx, TurnRequest{
 		Prompt:         prompt.String(),
 		ApprovalPolicy: "plan",
+	}, openCodeTurnOptions{
+		ephemeralPolicy: true,
 	})
+	if err != nil {
+		return "", err
+	}
+	return turn.turnID, nil
 }
 
 func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, timeoutMs int64) error {
+	_, err := w.runShellCommandExec(ctx, command, timeoutMs)
+	return err
+}
+
+func (w *openCodeWorker) RunShellCommandDetailed(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error) {
+	res, err := w.runShellCommandExec(ctx, command, timeoutMs)
+	if err != nil {
+		if _, isExit := err.(*exec.ExitError); isExit {
+			return res, nil
+		}
+	}
+	return res, err
+}
+
+func (w *openCodeWorker) runShellCommandExec(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
-		return errors.New("command is required")
+		return ShellCommandResult{}, errors.New("command is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -2351,12 +2929,12 @@ func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, ti
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return ShellCommandResult{}, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
-		return err
+		return ShellCommandResult{}, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
@@ -2367,13 +2945,15 @@ func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, ti
 			"status":  "failed",
 			"output":  err.Error(),
 		})
-		return err
+		return ShellCommandResult{}, err
 	}
 
 	var (
-		outMu  sync.Mutex
-		outBuf strings.Builder
-		wg     sync.WaitGroup
+		outMu     sync.Mutex
+		outBuf    strings.Builder
+		stdoutBuf strings.Builder
+		stderrBuf strings.Builder
+		wg        sync.WaitGroup
 	)
 	stream := func(r io.Reader, name string) {
 		defer wg.Done()
@@ -2383,6 +2963,11 @@ func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, ti
 			line := sc.Text() + "\n"
 			outMu.Lock()
 			outBuf.WriteString(line)
+			if name == "stderr" {
+				stderrBuf.WriteString(line)
+			} else {
+				stdoutBuf.WriteString(line)
+			}
 			outMu.Unlock()
 			w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
 				"call_id": itemID,
@@ -2408,6 +2993,8 @@ func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, ti
 		}
 	}
 	output, truncated := truncateRunes(outBuf.String(), opencodeMaxToolOutRunes)
+	stdoutStr, _ := truncateRunes(stdoutBuf.String(), opencodeMaxToolOutRunes)
+	stderrStr, _ := truncateRunes(stderrBuf.String(), opencodeMaxToolOutRunes)
 	w.emit(protocol.EventToolCompleted, turnID, itemID, map[string]any{
 		"call_id":   itemID,
 		"kind":      "shell",
@@ -2417,19 +3004,40 @@ func (w *openCodeWorker) RunShellCommand(ctx context.Context, command string, ti
 		"output":    output,
 		"truncated": truncated,
 	})
-	return waitErr
+	return ShellCommandResult{
+		ExitCode: exitCode,
+		Stdout:   stdoutStr,
+		Stderr:   stderrStr,
+		Output:   output,
+	}, waitErr
 }
 
 func (w *openCodeWorker) ListMCPStatus(_ context.Context) ([]map[string]any, error) {
+	servers := buildOpenCodeMCPServersMap(w.cfg)
 	w.mu.Lock()
 	live := w.mcpStatuses
 	w.mu.Unlock()
 	if len(live) > 0 {
 		out := make([]map[string]any, 0, len(live))
 		for _, m := range live {
-			cp := make(map[string]any, len(m))
+			cp := make(map[string]any, len(m)+1)
 			for k, v := range m {
 				cp[k] = v
+			}
+			if firstString(cp, "url") == "" {
+				if name := firstString(cp, "name"); name != "" {
+					cfgAny, ok := servers[name]
+					if !ok {
+						cfgAny, ok = servers[sanitizeTOMLKey(name)]
+					}
+					if ok {
+						if cfgMap, ok := cfgAny.(map[string]any); ok {
+							if u := firstString(cfgMap, "url"); u != "" {
+								cp["url"] = u
+							}
+						}
+					}
+				}
 			}
 			out = append(out, cp)
 		}
@@ -2573,11 +3181,35 @@ func (w *openCodeWorker) emit(evType, turnID, itemID string, payload map[string]
 	}
 }
 
+func openCodeArgsPreview(input map[string]any) string {
+	if len(input) == 0 {
+		return ""
+	}
+	s := compactJSONPreview(input, 240)
+	if s == "null" || s == "{}" {
+		return ""
+	}
+	return s
+}
+
 func classifyOpenCodeTool(name, acpKind, rawTitle string, input map[string]any, workspacePath string) (kind, title, argsPreview, riskLevel string) {
 	ln := strings.ToLower(strings.TrimSpace(name))
 	switch {
 	case ln == "question" || ln == "ask_user" || ln == "user_input" || ln == "askuserquestion" || ln == "ask_user_question":
-		return "user_input", firstNonEmpty(rawTitle, name, "user_input"), compactJSONPreview(input, 240), string(sandbox.RiskL1)
+		return "user_input", firstNonEmpty(rawTitle, name, "user_input"), openCodeArgsPreview(input), string(sandbox.RiskL1)
+	case ln == "todowrite":
+		return "plan", firstNonEmpty(rawTitle, name, "todowrite"), openCodeArgsPreview(input), string(sandbox.RiskL0)
+	case ln == "subagent" || ln == "task":
+		return "agent", firstNonEmpty(firstString(input, "description", "name", "prompt"), rawTitle, name, "Sub-Agent"), firstNonEmpty(firstString(input, "description", "prompt"), openCodeArgsPreview(input)), string(sandbox.RiskL1)
+	case ln == "skill":
+		sn := firstString(input, "name", "skill")
+		t := "skill"
+		if sn != "" {
+			t = "skill " + sn
+		}
+		return "skill", firstNonEmpty(rawTitle, t), firstNonEmpty(sn, openCodeArgsPreview(input)), string(sandbox.RiskL0)
+	case ln == "execute" && firstString(input, "command", "cmd") == "":
+		return "tool", firstNonEmpty(rawTitle, name, "execute"), openCodeArgsPreview(input), string(sandbox.RiskL1)
 	case ln == "shell" || ln == "bash" || acpKind == "execute":
 		cmd := firstString(input, "command", "cmd")
 		t := firstNonEmpty(rawTitle, cmd, name, "shell")
@@ -2612,17 +3244,20 @@ func classifyOpenCodeTool(name, acpKind, rawTitle string, input map[string]any, 
 		u := firstString(input, "url")
 		return "web_fetch", firstNonEmpty(rawTitle, "webfetch "+u), u, string(sandbox.RiskL0)
 	default:
+		if strings.Contains(ln, "mewhub_web") || isMewHubWebMCPTool(ln) {
+			return "mcp", firstNonEmpty(rawTitle, name), openCodeArgsPreview(input), string(sandbox.RiskL0)
+		}
 		if strings.Contains(ln, "mcp") {
-			return "mcp", firstNonEmpty(rawTitle, name), compactJSONPreview(input, 240), string(sandbox.RiskL2)
+			return "mcp", firstNonEmpty(rawTitle, name), openCodeArgsPreview(input), string(sandbox.RiskL2)
 		}
 		if strings.Contains(ln, "external_directory") || strings.Contains(ln, "permission") {
-			return "permission_escalation", firstNonEmpty(rawTitle, name), compactJSONPreview(input, 240), string(sandbox.RiskL2)
+			return "permission_escalation", firstNonEmpty(rawTitle, name), openCodeArgsPreview(input), string(sandbox.RiskL2)
 		}
-		return "tool", firstNonEmpty(rawTitle, name, "tool"), compactJSONPreview(input, 240), string(sandbox.RiskL1)
+		return "tool", firstNonEmpty(rawTitle, name, "tool"), openCodeArgsPreview(input), string(sandbox.RiskL1)
 	}
 }
 
-func extractOpenCodeDiffEntries(toolName string, input map[string]any, contentAny, rawOutputAny any) []map[string]any {
+func extractOpenCodeDiffEntries(toolName string, input map[string]any, contentAny, rawOutputAny any, workspacePath string) []map[string]any {
 	var out []map[string]any
 
 	// 1. Prefer structured ACP diff content items: {"type":"diff","path":...,"oldText":...,"newText":...}.
@@ -2636,6 +3271,7 @@ func extractOpenCodeDiffEntries(toolName string, input map[string]any, contentAn
 			if fp == "" {
 				continue
 			}
+			hdrPath := diffHeaderPath(fp)
 			oldStr, _ := m["oldText"].(string)
 			newStr, _ := m["newText"].(string)
 			status := "M"
@@ -2646,21 +3282,11 @@ func extractOpenCodeDiffEntries(toolName string, input map[string]any, contentAn
 			if hunk == "" {
 				continue
 			}
-			oldHdr := "a/" + fp
+			oldHdr := "a/" + hdrPath
 			if status == "A" {
 				oldHdr = "/dev/null"
-				rawDiff := fmt.Sprintf("--- %s\n+++ b/%s\n%s", oldHdr, fp, hunk)
-				out = append(out, map[string]any{
-					"path":      fp,
-					"status":    status,
-					"additions": add,
-					"deletions": del,
-					"raw_diff":  rawDiff,
-					"diff":      rawDiff,
-				})
-				continue
 			}
-			rawDiff := fmt.Sprintf("--- %s\n+++ b/%s\n%s", oldHdr, fp, hunk)
+			rawDiff := fmt.Sprintf("--- %s\n+++ b/%s\n%s", oldHdr, hdrPath, hunk)
 			out = append(out, map[string]any{
 				"path":      fp,
 				"status":    status,
@@ -2706,11 +3332,8 @@ func extractOpenCodeDiffEntries(toolName string, input map[string]any, contentAn
 		}
 	}
 
-	// 3. Fallback: derive unified diff preview from tool input on write/edit/patch.
-	if entry := buildOpenCodeDiffFromInput(toolName, input); entry != nil {
-		return []map[string]any{entry}
-	}
-	return nil
+	// 3. Fallback: derive unified diff preview(s) from tool input on write/edit/multiedit/patch.
+	return buildOpenCodeDiffEntriesFromInput(toolName, input, workspacePath)
 }
 
 func findNestedFilesSlice(v any) []map[string]any {
@@ -2738,11 +3361,20 @@ func findNestedFilesSlice(v any) []map[string]any {
 }
 
 func buildOpenCodeDiffFromInput(toolName string, input map[string]any) map[string]any {
+	entries := buildOpenCodeDiffEntriesFromInput(toolName, input, "")
+	if len(entries) == 0 {
+		return nil
+	}
+	return entries[0]
+}
+
+func buildOpenCodeDiffEntriesFromInput(toolName string, input map[string]any, workspacePath string) []map[string]any {
 	if input == nil {
 		return nil
 	}
 	ln := strings.ToLower(strings.TrimSpace(toolName))
 	fp := firstString(input, "path", "filePath", "file_path")
+	hdrPath := diffHeaderPath(fp)
 	switch ln {
 	case "write":
 		if fp == "" {
@@ -2754,18 +3386,22 @@ func buildOpenCodeDiffFromInput(toolName string, input map[string]any) map[strin
 			return nil
 		}
 		status := "A"
-		if _, err := os.Stat(fp); err == nil {
+		statPath := fp
+		if !filepath.IsAbs(statPath) && strings.TrimSpace(workspacePath) != "" {
+			statPath = filepath.Join(workspacePath, statPath)
+		}
+		if _, err := os.Stat(statPath); err == nil {
 			status = "M"
 		}
-		rawDiff := fmt.Sprintf("--- /dev/null\n+++ b/%s\n%s", fp, hunk)
-		return map[string]any{
+		rawDiff := fmt.Sprintf("--- /dev/null\n+++ b/%s\n%s", hdrPath, hunk)
+		return []map[string]any{{
 			"path":      fp,
 			"status":    status,
 			"additions": add,
 			"deletions": 0,
 			"raw_diff":  rawDiff,
 			"diff":      rawDiff,
-		}
+		}}
 	case "edit":
 		if fp == "" {
 			return nil
@@ -2776,42 +3412,182 @@ func buildOpenCodeDiffFromInput(toolName string, input map[string]any) map[strin
 		if hunk == "" {
 			return nil
 		}
-		rawDiff := fmt.Sprintf("--- a/%s\n+++ b/%s\n%s", fp, fp, hunk)
-		return map[string]any{
+		rawDiff := fmt.Sprintf("--- a/%s\n+++ b/%s\n%s", hdrPath, hdrPath, hunk)
+		return []map[string]any{{
 			"path":      fp,
 			"status":    "M",
 			"additions": add,
 			"deletions": del,
 			"raw_diff":  rawDiff,
 			"diff":      rawDiff,
+		}}
+	case "multiedit":
+		edits, _ := input["edits"].([]any)
+		if len(edits) == 0 {
+			return nil
 		}
+		if fp == "" {
+			fp = "multiedit"
+			hdrPath = fp
+		}
+		var diff strings.Builder
+		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n", hdrPath, hdrPath)
+		addTotal, delTotal := 0, 0
+		for _, e := range edits {
+			em, ok := e.(map[string]any)
+			if !ok {
+				continue
+			}
+			oldStr := firstString(em, "oldString", "old_string")
+			newStr := firstString(em, "newString", "new_string")
+			hunk, add, del := formatSimpleHunk(oldStr, newStr)
+			diff.WriteString(hunk)
+			addTotal += add
+			delTotal += del
+		}
+		if addTotal == 0 && delTotal == 0 {
+			return nil
+		}
+		rawDiff := diff.String()
+		return []map[string]any{{
+			"path":      fp,
+			"status":    "M",
+			"additions": addTotal,
+			"deletions": delTotal,
+			"raw_diff":  rawDiff,
+			"diff":      rawDiff,
+		}}
 	case "patch", "apply_patch":
-		patch := firstString(input, "patch", "diff", "content")
+		patch := firstString(input, "patchText", "patch_text", "patch", "diff", "content")
 		if patch == "" {
 			return nil
+		}
+		if parsed := parseOpenCodePatchText(patch); len(parsed) > 0 {
+			return parsed
 		}
 		if fp == "" {
 			fp = "patch"
 		}
 		add, del := 0, 0
-		for _, line := range strings.Split(patch, "\n") {
+		for _, line := range strings.Split(strings.ReplaceAll(patch, "\r\n", "\n"), "\n") {
 			if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
 				add++
 			} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
 				del++
 			}
 		}
-		return map[string]any{
+		return []map[string]any{{
 			"path":      fp,
 			"status":    "M",
 			"additions": add,
 			"deletions": del,
 			"raw_diff":  patch,
 			"diff":      patch,
-		}
+		}}
 	default:
 		return nil
 	}
+}
+
+func parseOpenCodePatchText(patchText string) []map[string]any {
+	norm := strings.ReplaceAll(patchText, "\r\n", "\n")
+	if !strings.Contains(norm, "*** Update File:") && !strings.Contains(norm, "*** Add File:") && !strings.Contains(norm, "*** Delete File:") {
+		return nil
+	}
+	var (
+		out      []map[string]any
+		curPath  string
+		curStat  string
+		body     []string
+		hasEntry bool
+	)
+	flush := func() {
+		if !hasEntry || curPath == "" {
+			curPath, curStat, body, hasEntry = "", "", nil, false
+			return
+		}
+		hdrPath := diffHeaderPath(curPath)
+		add, del := 0, 0
+		hasDiffHdr := false
+		for _, line := range body {
+			if strings.HasPrefix(line, "--- ") || strings.HasPrefix(line, "+++ ") {
+				hasDiffHdr = true
+			} else if strings.HasPrefix(line, "+") {
+				add++
+			} else if strings.HasPrefix(line, "-") {
+				del++
+			}
+		}
+		var b strings.Builder
+		if !hasDiffHdr {
+			switch curStat {
+			case "A":
+				fmt.Fprintf(&b, "--- /dev/null\n+++ b/%s\n", hdrPath)
+				if len(body) > 0 && !strings.HasPrefix(body[0], "@@") {
+					fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", add)
+				}
+			case "D":
+				fmt.Fprintf(&b, "--- a/%s\n+++ /dev/null\n", hdrPath)
+				if len(body) > 0 && !strings.HasPrefix(body[0], "@@") {
+					fmt.Fprintf(&b, "@@ -1,%d +0,0 @@\n", del)
+				}
+			default:
+				fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", hdrPath, hdrPath)
+			}
+		}
+		for _, line := range body {
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		rawDiff := b.String()
+		out = append(out, map[string]any{
+			"path":      curPath,
+			"status":    curStat,
+			"additions": add,
+			"deletions": del,
+			"raw_diff":  rawDiff,
+			"diff":      rawDiff,
+		})
+		curPath, curStat, body, hasEntry = "", "", nil, false
+	}
+
+	for _, line := range strings.Split(norm, "\n") {
+		switch {
+		case strings.HasPrefix(line, "*** Begin Patch"):
+			continue
+		case strings.HasPrefix(line, "*** End Patch"):
+			flush()
+		case strings.HasPrefix(line, "*** Update File:"):
+			flush()
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "*** Update File:"))
+			curStat = "M"
+			hasEntry = true
+		case strings.HasPrefix(line, "*** Add File:"):
+			flush()
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "*** Add File:"))
+			curStat = "A"
+			hasEntry = true
+		case strings.HasPrefix(line, "*** Delete File:"):
+			flush()
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "*** Delete File:"))
+			curStat = "D"
+			hasEntry = true
+		case strings.HasPrefix(line, "*** Move to:"):
+			if hasEntry {
+				if mp := strings.TrimSpace(strings.TrimPrefix(line, "*** Move to:")); mp != "" {
+					curPath = mp
+				}
+			}
+		case strings.HasPrefix(line, "*** End of File"):
+			continue
+		default:
+			if hasEntry {
+				body = append(body, line)
+			}
+		}
+	}
+	flush()
+	return out
 }
 
 func extractACPContentText(v any) string {

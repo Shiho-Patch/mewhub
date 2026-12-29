@@ -937,3 +937,374 @@ func TestProviderInventoryModels(t *testing.T) {
 	}
 }
 
+func TestStorePersistFailureDoesNotMutateMemory(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	p1 := ProviderEntry{ID: "p1", Kind: "openai", Name: "P1", BaseURL: "https://api.example.com/v1", Keys: []string{"sk-orig-11111111"}}
+	rev1, err := store.ApplySnapshot([]SyncEntity{
+		{EntityID: "provider:p1", Kind: "provider", HLC: "100:1:dev-a", WriterDevice: "dev-a", Payload: mustJSON(p1)},
+	})
+	if err != nil || rev1 != 1 {
+		t.Fatalf("initial ApplySnapshot: rev=%d err=%v", rev1, err)
+	}
+	// Seed a pending conflict so ResolveConflict rollback can be verified too.
+	p1Conflict := p1
+	p1Conflict.Keys = []string{"sk-conflict-22222222"}
+	rev2, conflicts, err := store.ApplyDelta([]SyncEntity{
+		{EntityID: "provider:p1", Kind: "provider", HLC: "100:2:dev-b", BaseHash: "stale-base", WriterDevice: "dev-b", Payload: mustJSON(p1Conflict)},
+	})
+	if err != nil || rev2 != 2 || len(conflicts) != 1 {
+		t.Fatalf("seed conflict: rev=%d conflicts=%d err=%v", rev2, len(conflicts), err)
+	}
+	preSummary := store.Summary()
+
+	// Point vaultDir at a regular file so atomicWriteFile/CreateTemp deterministically fails.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	store.vaultDir = blocker
+
+	assertUnchanged := func(label string) {
+		t.Helper()
+		if got := store.Summary(); got != preSummary {
+			t.Fatalf("%s mutated summary: got %+v, want %+v", label, got, preSummary)
+		}
+		gotP, ok := store.GetProvider("p1")
+		if !ok || !slices.Equal(gotP.Keys, []string{"sk-orig-11111111"}) {
+			t.Fatalf("%s mutated provider: ok=%v p=%+v", label, ok, gotP)
+		}
+		if cs := store.ListConflicts(); len(cs) != 1 {
+			t.Fatalf("%s mutated conflicts: %+v", label, cs)
+		}
+	}
+
+	p2 := ProviderEntry{ID: "p2", Kind: "openai", Name: "P2", BaseURL: "https://two.example.com/v1", Keys: []string{"sk-new-33333333"}}
+	if rev, _, err := store.ApplySnapshotWithReport([]SyncEntity{
+		{EntityID: "provider:p2", Kind: "provider", HLC: "100:3:dev-c", Payload: mustJSON(p2)},
+	}, "dev-c"); err == nil || rev != preSummary.Revision {
+		t.Fatalf("ApplySnapshotWithReport: expected failure with rev=%d, got rev=%d err=%v", preSummary.Revision, rev, err)
+	}
+	assertUnchanged("ApplySnapshotWithReport")
+
+	if rev, err := store.ApplySnapshotReplace([]SyncEntity{
+		{EntityID: "provider:p2", Kind: "provider", HLC: "100:3:dev-c", Payload: mustJSON(p2)},
+	}); err == nil || rev != preSummary.Revision {
+		t.Fatalf("ApplySnapshotReplace: expected failure with rev=%d, got rev=%d err=%v", preSummary.Revision, rev, err)
+	}
+	assertUnchanged("ApplySnapshotReplace")
+
+	if rev, det, _, err := store.ApplyDeltaWithReport([]SyncEntity{
+		{EntityID: "provider:p2", Kind: "provider", HLC: "100:3:dev-c", Payload: mustJSON(p2)},
+	}, "dev-c"); err == nil || rev != preSummary.Revision || det != nil {
+		t.Fatalf("ApplyDeltaWithReport: expected failure with rev=%d det=nil, got rev=%d det=%+v err=%v", preSummary.Revision, rev, det, err)
+	}
+	assertUnchanged("ApplyDeltaWithReport")
+
+	if err := store.RevokeEntities([]string{"provider:p1"}); err == nil {
+		t.Fatal("RevokeEntities: expected persist error")
+	}
+	assertUnchanged("RevokeEntities")
+
+	if err := store.ResolveConflict("provider:p1", "keep_incoming"); err == nil {
+		t.Fatal("ResolveConflict: expected persist error")
+	}
+	assertUnchanged("ResolveConflict")
+
+	// Restoring vaultDir resumes normal monotonic revisions.
+	store.vaultDir = dir
+	rev3, err := store.ApplySnapshot([]SyncEntity{
+		{EntityID: "provider:p2", Kind: "provider", HLC: "100:4:dev-c", WriterDevice: "dev-c", Payload: mustJSON(p2)},
+	})
+	if err != nil || rev3 != preSummary.Revision+1 {
+		t.Fatalf("post-recovery ApplySnapshot: rev=%d err=%v (want %d)", rev3, err, preSummary.Revision+1)
+	}
+}
+
+func TestHLCNumericOrderingAndStaleDetection(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"1735400000000:2:dev-a", "1735400000000:10:dev-a", -1},
+		{"1735400000000:10:dev-a", "1735400000000:2:dev-a", 1},
+		{"999:1", "1000:1", -1},
+		{"100:2:dev-a", "000100:0010:dev-a", -1},
+		{"100:2:dev-a", "100:2:dev-b", -1},
+		{"100:2:dev-a", "100:2", 1},
+		{"2026-12-26T01:00:00Z#1", "2026-12-26T02:00:00Z#1", -1},
+		{"100:2:dev-a", "100:2:dev-a", 0},
+	}
+	for _, tc := range cases {
+		if got := compareHLC(tc.a, tc.b); got != tc.want {
+			t.Fatalf("compareHLC(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+	if compareHLCEarliestFirst("100:2", "") != -1 || compareHLCLatestFirst("100:2", "") != -1 {
+		t.Fatal("expected non-empty HLC to sort before empty HLC")
+	}
+	if compareHLCLatestFirst("100:10", "100:2") != -1 {
+		t.Fatal("expected 100:10 to sort before 100:2 in latest-first order")
+	}
+
+	s, err := NewStore("", ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+	// Legacy unpadded counter 2 -> 10 from another device must NOT trigger stale conflict.
+	if _, conflicts, err := s.ApplyDelta([]SyncEntity{
+		{EntityID: "search:s1", Kind: "search", HLC: "1735400000000:2:dev-a", WriterDevice: "dev-a", Payload: mustJSON(SearchEntry{ID: "s1", Type: "tavily", APIKey: "tvly-old-key-1111"})},
+	}); err != nil || len(conflicts) != 0 {
+		t.Fatalf("initial delta failed: err=%v conflicts=%+v", err, conflicts)
+	}
+	if _, conflicts, err := s.ApplyDelta([]SyncEntity{
+		{EntityID: "search:s1", Kind: "search", HLC: "1735400000000:10:dev-b", WriterDevice: "dev-b", Payload: mustJSON(SearchEntry{ID: "s1", Type: "exa", APIKey: "exa-new-key-2222"})},
+	}); err != nil || len(conflicts) != 0 {
+		t.Fatalf("expected counter 10 > 2 to apply cleanly, err=%v conflicts=%+v", err, conflicts)
+	}
+	if got, ok := s.GetSearch(); !ok || got.Type != "exa" {
+		t.Fatalf("expected exa search after counter 10 update, ok=%v got=%+v", ok, got)
+	}
+	// Counter 9 < 10 from another device MUST be treated as stale.
+	if _, conflicts, err := s.ApplyDelta([]SyncEntity{
+		{EntityID: "search:s1", Kind: "search", HLC: "1735400000000:9:dev-c", WriterDevice: "dev-c", Payload: mustJSON(SearchEntry{ID: "s1", Type: "brave", APIKey: "brv-stale-3333"})},
+	}); err != nil || len(conflicts) != 1 {
+		t.Fatalf("expected counter 9 < 10 to trigger stale HLC conflict, err=%v conflicts=%+v", err, conflicts)
+	}
+	if got, ok := s.GetSearch(); !ok || got.Type != "exa" {
+		t.Fatalf("expected exa search preserved after stale update, ok=%v got=%+v", ok, got)
+	}
+}
+
+func TestWipeSurfacesRemovalErrors(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir, ModeMachineSealed)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	payload, _ := json.Marshal(ProviderEntry{ID: "p1", Kind: "openai", Name: "P1", BaseURL: "https://api.example.com/v1", Keys: []string{"sk-wipe-12345678"}})
+	if _, err := store.ApplySnapshot([]SyncEntity{{EntityID: "provider:p1", Kind: "provider", Payload: payload}}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+
+	// Replace vault file with a non-empty directory so os.Remove returns a non-ErrNotExist error.
+	encPath := filepath.Join(dir, vaultFileName)
+	if err := os.Remove(encPath); err != nil {
+		t.Fatalf("remove enc file: %v", err)
+	}
+	if err := os.Mkdir(encPath, 0o700); err != nil {
+		t.Fatalf("mkdir enc path: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(encPath, "child"), []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write child: %v", err)
+	}
+
+	rec, err := store.Wipe(nil)
+	if err == nil {
+		t.Fatal("expected Wipe to surface non-ErrNotExist removal error")
+	}
+	if rec.EntitiesCleared != 1 || store.Summary().ProviderCount != 0 || store.vmk != nil {
+		t.Fatalf("expected in-memory wipe despite disk error, rec=%+v sum=%+v vmkNil=%v", rec, store.Summary(), store.vmk == nil)
+	}
+}
+
+func TestGetSearchOrdersByLatestHLCThenID(t *testing.T) {
+	s, err := NewStore("", ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, _ := json.Marshal(v)
+		return b
+	}
+	if _, err := s.ApplySnapshot([]SyncEntity{
+		{EntityID: "search:alpha", Kind: "search", HLC: "1735400000000:2:dev-a", Payload: mustJSON(SearchEntry{ID: "alpha", Type: "tavily", APIKey: "tvly-alpha-1111"})},
+		{EntityID: "search:zeta", Kind: "search", HLC: "1735400000000:10:dev-a", Payload: mustJSON(SearchEntry{ID: "zeta", Type: "exa", APIKey: "exa-zeta-2222"})},
+	}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+	got, ok := s.GetSearch()
+	if !ok || got.ID != "zeta" {
+		t.Fatalf("expected latest HLC search zeta, ok=%v got=%+v", ok, got)
+	}
+
+	// Tie-break deterministically by ID when HLC is empty.
+	s2, _ := NewStore("", ModeRAMOnly)
+	if _, err := s2.ApplySnapshot([]SyncEntity{
+		{EntityID: "search:b", Kind: "search", Payload: mustJSON(SearchEntry{ID: "b", Type: "tavily"})},
+		{EntityID: "search:a", Kind: "search", Payload: mustJSON(SearchEntry{ID: "a", Type: "exa"})},
+	}); err != nil {
+		t.Fatalf("s2 ApplySnapshot: %v", err)
+	}
+	got2, ok := s2.GetSearch()
+	if !ok || got2.ID != "a" {
+		t.Fatalf("expected deterministic ID tie-break a, ok=%v got=%+v", ok, got2)
+	}
+}
+
+func TestSensitiveHeadersAndUpstreamProxyPassword(t *testing.T) {
+	for _, h := range []string{"Ocp-Apim-Subscription-Key", "X-Key", "X-Access-Key", "X-Credential", "X-Signature"} {
+		if !isSensitiveHeaderName(h) {
+			t.Fatalf("expected %q to be treated as sensitive", h)
+		}
+	}
+	for _, h := range []string{"Content-Type", "X-Request-Id"} {
+		if isSensitiveHeaderName(h) {
+			t.Fatalf("expected %q not to be treated as sensitive", h)
+		}
+	}
+
+	s, err := NewStore("", ModeRAMOnly)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	payload, _ := json.Marshal(ProviderEntry{
+		ID:            "azure-p",
+		Kind:          "openai",
+		Name:          "Azure",
+		BaseURL:       "https://azure.example/openai",
+		UpstreamProxy: "http://proxyuser:pr0xyPass%2Fword@proxy.local:8080",
+		Headers: map[string]string{
+			"Ocp-Apim-Subscription-Key": "sub-key-secret-1",
+			"X-Key":                     "x-key-secret-2",
+			"X-Access-Key":              "access-key-secret-3",
+			"X-Credential":              "credential-secret-4",
+			"X-Signature":               "signature-secret-5",
+			"Content-Type":              "application/json",
+		},
+	})
+	if _, err := s.ApplySnapshot([]SyncEntity{{EntityID: "provider:azure-p", Kind: "provider", Payload: payload}}); err != nil {
+		t.Fatalf("ApplySnapshot: %v", err)
+	}
+
+	secrets := s.AllActiveSecrets()
+	for _, want := range []string{
+		"sub-key-secret-1",
+		"x-key-secret-2",
+		"access-key-secret-3",
+		"credential-secret-4",
+		"signature-secret-5",
+		"pr0xyPass/word",
+	} {
+		if !slices.Contains(secrets, want) {
+			t.Fatalf("AllActiveSecrets missing %q; got %v", want, secrets)
+		}
+	}
+	if slices.Contains(secrets, "application/json") {
+		t.Fatalf("AllActiveSecrets unexpectedly included non-sensitive header: %v", secrets)
+	}
+
+	sc := NewScrubber(secrets)
+	cleaned := string(sc.ScrubBytes([]byte("up=pr0xyPass%2Fword low=pr0xyPass%2fword")))
+	if strings.Contains(cleaned, "pr0xyPass") {
+		t.Fatalf("scrubber leaked proxy password variant: %q", cleaned)
+	}
+}
+
+func TestEnsureContentHashCanonicalJSON(t *testing.T) {
+	e1 := SyncEntity{Kind: "provider", Payload: json.RawMessage(`{"b":9007199254740993,"a":{"d":2,"c":1}}`)}
+	e2 := SyncEntity{Kind: "provider", Payload: json.RawMessage("{\n  \"a\": { \"c\": 1, \"d\": 2 },\n  \"b\": 9007199254740993\n}")}
+	if h1, h2 := ensureContentHash(e1), ensureContentHash(e2); h1 != h2 {
+		t.Fatalf("expected canonical JSON hashes to match: %q != %q", h1, h2)
+	}
+	e3 := SyncEntity{Kind: "provider", Payload: json.RawMessage(`{"b":9007199254740992,"a":{"d":2,"c":1}}`)}
+	if ensureContentHash(e1) == ensureContentHash(e3) {
+		t.Fatal("expected distinct 64-bit integers to produce distinct hashes")
+	}
+
+	bad1 := SyncEntity{Kind: "provider", Payload: json.RawMessage(`{invalid-1`)}
+	bad2 := SyncEntity{Kind: "provider", Payload: json.RawMessage(`{invalid-2`)}
+	if ensureContentHash(bad1) == ensureContentHash(bad2) {
+		t.Fatal("expected distinct invalid payloads to hash differently")
+	}
+}
+
+func TestTokenManagerRevokeSessionPrunesMaps(t *testing.T) {
+	tm := NewTokenManager()
+	tok, err := tm.Mint(TokenScope{
+		SessionID: "sess-prune",
+		Budget:    BudgetPolicy{MaxTurnUSD: 1.0, MaxDailyUSD: 5.0},
+		ExpiresAt: time.Now().Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	if err := tm.RecordUsage("sess-prune", 10, 0, 5, 0.25); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+	if len(tm.usage) != 1 || len(tm.sessionPolicy) != 1 {
+		t.Fatalf("expected populated usage/sessionPolicy before revoke: usage=%d policy=%d", len(tm.usage), len(tm.sessionPolicy))
+	}
+
+	tm.RevokeSession("sess-prune")
+	if _, ok := tm.Validate(tok); ok {
+		t.Fatal("expected revoked token invalid")
+	}
+	if _, ok := tm.usage["sess-prune"]; ok {
+		t.Fatal("expected usage entry pruned on RevokeSession")
+	}
+	if _, ok := tm.sessionPolicy["sess-prune"]; ok {
+		t.Fatal("expected sessionPolicy entry pruned on RevokeSession")
+	}
+	if _, ok := tm.sessionTokens["sess-prune"]; ok {
+		t.Fatal("expected sessionTokens entry pruned on RevokeSession")
+	}
+	if got := tm.UsageOf("sess-prune").DailyUSD; got != 0.25 {
+		t.Fatalf("expected dailyUSD preserved at 0.25, got %v", got)
+	}
+}
+
+func TestScrubberLowercasePercentEncoding(t *testing.T) {
+	secret := "sk-AbCd/Ef+12&xy=98"
+	sc := NewScrubber([]string{secret})
+
+	qUpper := url.QueryEscape(secret)
+	qLower := lowercasePercentEscapes(qUpper)
+	pUpper := url.PathEscape(secret)
+	pLower := lowercasePercentEscapes(pUpper)
+
+	if qLower == qUpper || !strings.Contains(qLower, "%2f") || !strings.Contains(qLower, "AbCd") {
+		t.Fatalf("unexpected lowercasePercentEscapes output: upper=%q lower=%q", qUpper, qLower)
+	}
+
+	wrongCase := strings.ToLower(qUpper)
+	payload := "qu=" + qUpper + " ql=" + qLower + " pu=" + pUpper + " pl=" + pLower + " wc=" + wrongCase
+	cleaned := string(sc.ScrubBytes([]byte(payload)))
+	for _, needle := range []string{qUpper, qLower, pUpper, pLower} {
+		if strings.Contains(cleaned, needle) {
+			t.Fatalf("ScrubBytes leaked %q in %q", needle, cleaned)
+		}
+	}
+	if !strings.Contains(cleaned, wrongCase) {
+		t.Fatalf("expected unrelated wrong-case string %q to remain untouched in %q", wrongCase, cleaned)
+	}
+
+	var out bytes.Buffer
+	for i := 0; i < len(payload); i++ {
+		if part := sc.ScrubChunk([]byte{payload[i]}); len(part) > 0 {
+			out.Write(part)
+		}
+	}
+	out.Write(sc.Flush())
+	streamed := out.String()
+	for _, needle := range []string{qUpper, qLower, pUpper, pLower} {
+		if strings.Contains(streamed, needle) {
+			t.Fatalf("ScrubChunk leaked %q in %q", needle, streamed)
+		}
+	}
+}

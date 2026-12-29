@@ -591,3 +591,618 @@ func TestCodexNotificationsAndCollabExtensions(t *testing.T) {
 		t.Fatalf("missing parsed plan steps (%v) or subAgent metadata (%v)", sawPlanSteps, sawSubAgentMeta)
 	}
 }
+
+func TestCodexTokenUsageNormalization(t *testing.T) {
+	var events []Event
+	w := &codexAppServerWorker{
+		cfg: LaunchConfig{SessionID: "ses_usage"},
+		cb: Callbacks{
+			OnEvent: func(ev Event) { events = append(events, ev) },
+		},
+	}
+
+	// 1. Both last and total present -> prefer last, preserve raw tokenUsage.
+	w.handleNotification("thread/tokenUsage/updated", []byte(`{
+		"turnId":"t1",
+		"tokenUsage":{
+			"total":{"inputTokens":1000,"outputTokens":200,"cachedInputTokens":300,"reasoningOutputTokens":50},
+			"last":{"inputTokens":400,"outputTokens":80,"cachedInputTokens":100,"reasoningOutputTokens":20},
+			"modelContextWindow":200000
+		}
+	}`))
+
+	// 2. Total only -> emit delta from previous total (1000/200/300/50 -> +500/+120/+150/+30).
+	w.handleNotification("thread/tokenUsage/updated", []byte(`{
+		"turnId":"t1",
+		"tokenUsage":{
+			"total":{"inputTokens":1500,"outputTokens":320,"cachedInputTokens":450,"reasoningOutputTokens":80}
+		}
+	}`))
+
+	// 3. Empty notification -> suppressed.
+	w.handleNotification("thread/tokenUsage/updated", []byte(`{"turnId":"t1"}`))
+
+	if len(events) != 2 {
+		t.Fatalf("expected 2 usage.metrics events, got %d: %+v", len(events), events)
+	}
+	p0 := events[0].Payload
+	if p0["source"] != "codex_appserver" || p0["input_tokens"] != int64(400) || p0["output_tokens"] != int64(80) ||
+		p0["cached_tokens"] != int64(100) || p0["reasoning_tokens"] != int64(20) {
+		t.Fatalf("unexpected first usage payload: %+v", p0)
+	}
+	if p0["tokenUsage"] == nil {
+		t.Fatalf("raw tokenUsage must be preserved: %+v", p0)
+	}
+	p1 := events[1].Payload
+	if p1["source"] != "codex_appserver" || p1["input_tokens"] != int64(500) || p1["output_tokens"] != int64(120) ||
+		p1["cached_tokens"] != int64(150) || p1["reasoning_tokens"] != int64(30) {
+		t.Fatalf("unexpected delta usage payload: %+v", p1)
+	}
+}
+
+func TestCodexElicitationRequestedSchemaAndCoercion(t *testing.T) {
+	outFile := filepath.Join(t.TempDir(), "elicit-resp.jsonl")
+	fakeBin := filepath.Join(t.TempDir(), "fake-codex-elicit")
+	script := `#!/usr/bin/env python3
+import sys, json
+out_path = ` + `"` + outFile + `"` + `
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    if "method" not in msg and "id" in msg:
+        with open(out_path, "a") as f:
+            f.write(json.dumps(msg) + "\n")
+        continue
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_el"}}}), flush=True)
+        print(json.dumps({
+            "jsonrpc":"2.0",
+            "id":"el_schema_1",
+            "method":"mcpServer/elicitation/request",
+            "params":{
+                "turnId":"t_el",
+                "serverName":"deploy-mcp",
+                "message":"Provide deploy settings",
+                "requestedSchema":{
+                    "type":"object",
+                    "required":["env","api_key"],
+                    "properties":{
+                        "env":{"type":"string","title":"Environment","description":"Target env","enum":["staging","prod"]},
+                        "api_key":{"type":"string","title":"API Key","format":"password"},
+                        "dry_run":{"type":"boolean","description":"Simulate only"},
+                        "retries":{"type":"integer","description":"Retry count"},
+                        "threshold":{"type":"number"},
+                        "tags":{"type":"array","items":{"type":"string","enum":["fast","safe"]}}
+                    }
+                }
+            }
+        }), flush=True)
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake codex: %v", err)
+	}
+
+	var mu sync.Mutex
+	var gotNotice *ApprovalNotice
+	var gotEvent *Event
+	ad := &CodexAppServerAdapter{DefaultBinaryPath: fakeBin}
+	w, err := ad.StartWorker(context.Background(), LaunchConfig{
+		SessionID:        "ses_el",
+		WorkspacePath:    t.TempDir(),
+		CodexHome:        t.TempDir(),
+		ApprovalPolicy:   "full_bypass", // schema-bearing elicitation MUST NOT auto-approve
+		IdleSleepTimeout: 30 * time.Second,
+	}, Callbacks{
+		OnApprovalRequest: func(req ApprovalNotice) {
+			mu.Lock()
+			cp := req
+			gotNotice = &cp
+			mu.Unlock()
+		},
+		OnEvent: func(ev Event) {
+			if ev.Type == protocol.EventApprovalRequested {
+				mu.Lock()
+				cp := ev
+				gotEvent = &cp
+				mu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartWorker: %v", err)
+	}
+	defer w.Close()
+	_, _ = w.StartThread(context.Background())
+
+	waitFor(t, 2*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotNotice != nil && gotEvent != nil
+	}, "elicitation schema approval")
+
+	mu.Lock()
+	notice := *gotNotice
+	ev := *gotEvent
+	mu.Unlock()
+
+	if len(notice.Questions) != 6 {
+		t.Fatalf("expected 6 normalized questions, got %d: %+v", len(notice.Questions), notice.Questions)
+	}
+	// Required fields come first (api_key, env).
+	if notice.Questions[0]["id"] != "api_key" || notice.Questions[0]["isSecret"] != true || notice.Questions[0]["required"] != true {
+		t.Fatalf("unexpected first required question: %+v", notice.Questions[0])
+	}
+	if notice.Questions[1]["id"] != "env" || notice.Questions[1]["isOther"] != false {
+		t.Fatalf("unexpected second required question: %+v", notice.Questions[1])
+	}
+	if notice.RawParams["requested_schema"] == nil || ev.Payload["requested_schema"] == nil {
+		t.Fatalf("expected requested_schema on both RawParams and evPayload")
+	}
+
+	iw := w.(InteractiveApprovalWorker)
+	if err := iw.ResolveApprovalWithAnswers(context.Background(), notice.ApprovalID, "allow_once", "", map[string][]string{
+		"env":       {"prod"},
+		"api_key":   {"tok-demo"},
+		"dry_run":   {"true"},
+		"retries":   {"3"},
+		"threshold": {"0.75"},
+		"tags":      {"fast"},
+	}); err != nil {
+		t.Fatalf("ResolveApprovalWithAnswers: %v", err)
+	}
+
+	waitFor(t, 2*time.Second, func() bool {
+		raw, _ := os.ReadFile(outFile)
+		return strings.TrimSpace(string(raw)) != ""
+	}, "elicitation response")
+
+	raw, _ := os.ReadFile(outFile)
+	var resp map[string]any
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("unmarshal response: %v", err)
+	}
+	res := resp["result"].(map[string]any)
+	content := res["content"].(map[string]any)
+	if res["action"] != "accept" || content["env"] != "prod" || content["api_key"] != "tok-demo" ||
+		content["dry_run"] != true || content["retries"] != float64(3) || content["threshold"] != float64(0.75) {
+		t.Fatalf("unexpected coerced elicitation content: %#v", res)
+	}
+	if !reflect.DeepEqual(content["tags"], []any{"fast"}) {
+		t.Fatalf("array property must remain slice, got %#v", content["tags"])
+	}
+
+	// Empty accept with schema must send {} instead of null.
+	emptyAccept := buildServerRequestResponse("mcpServer/elicitation/request", map[string]any{
+		"requestedSchema": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "string"}}},
+	}, "allow_once", nil)
+	if m, ok := emptyAccept["content"].(map[string]any); !ok || len(m) != 0 {
+		t.Fatalf("expected non-null empty content map for schema accept, got %#v", emptyAccept)
+	}
+}
+
+func TestCodexFileChangeApprovalUsesCachedItem(t *testing.T) {
+	var mu sync.Mutex
+	var events []Event
+	var notice ApprovalNotice
+	w := &codexAppServerWorker{
+		cfg:             LaunchConfig{SessionID: "ses_fc", ApprovalPolicy: "ask", ApprovalTimeout: 5 * time.Second},
+		activePolicy:    "ask",
+		pendingApproval: make(map[string]*activeApproval),
+		cb: Callbacks{
+			OnApprovalRequest: func(req ApprovalNotice) {
+				mu.Lock()
+				notice = req
+				mu.Unlock()
+			},
+			OnEvent: func(ev Event) {
+				mu.Lock()
+				events = append(events, ev)
+				mu.Unlock()
+			},
+		},
+	}
+
+	// 1. item/started caches fileChange details.
+	w.handleNotification("item/started", []byte(`{
+		"turnId":"t_fc",
+		"item":{
+			"id":"fc_item_1",
+			"type":"fileChange",
+			"changes":[{"path":"calc.py","kind":"update","diff":"@@ -1 +1 @@\n-return 0\n+return 1"}]
+		}
+	}`))
+	// 2. Approval request omits changes and carries only itemId + reason.
+	w.handleServerRequest(incomingJSONRPC{
+		ID:     json.RawMessage(`"fc_apr_1"`),
+		Method: "item/fileChange/requestApproval",
+		Params: json.RawMessage(`{"turnId":"t_fc","itemId":"fc_item_1","reason":"Apply bug fix"}`),
+	})
+
+	mu.Lock()
+	gotNotice := notice
+	eventsCopy := append([]Event(nil), events...)
+	mu.Unlock()
+	if gotNotice.Kind != "file_change" || !strings.Contains(gotNotice.Title, "calc.py") || !strings.Contains(gotNotice.Title, "Apply bug fix") ||
+		gotNotice.Command != "calc.py" || !strings.Contains(gotNotice.DiffPreview, "+return 1") {
+		t.Fatalf("unexpected cached fileChange ApprovalNotice: %+v", gotNotice)
+	}
+	var sawEv bool
+	for _, ev := range eventsCopy {
+		if ev.Type == protocol.EventApprovalRequested && ev.Payload["command"] == "calc.py" &&
+			strings.Contains(firstString(ev.Payload, "diff_preview"), "+return 1") {
+			sawEv = true
+		}
+	}
+	if !sawEv {
+		t.Fatalf("expected enriched approval.requested event, got %+v", eventsCopy)
+	}
+
+	// Clean up timer and verify item/completed clears cache.
+	w.apprMu.Lock()
+	if a := w.pendingApproval[gotNotice.ApprovalID]; a != nil && a.timer != nil {
+		a.timer.Stop()
+	}
+	w.apprMu.Unlock()
+	w.handleNotification("item/completed", []byte(`{"turnId":"t_fc","item":{"id":"fc_item_1","type":"fileChange","status":"completed"}}`))
+	w.procMu.Lock()
+	_, stillCached := w.pendingFileChanges["fc_item_1"]
+	w.procMu.Unlock()
+	if stillCached {
+		t.Fatal("expected pendingFileChanges entry cleared after item/completed")
+	}
+
+	// Also verify direct params.changes (no prior item/started) populates fields.
+	var directNotice ApprovalNotice
+	w2 := &codexAppServerWorker{
+		cfg:             LaunchConfig{SessionID: "ses_fc2", ApprovalPolicy: "ask", ApprovalTimeout: 5 * time.Second},
+		activePolicy:    "ask",
+		pendingApproval: make(map[string]*activeApproval),
+		cb: Callbacks{
+			OnApprovalRequest: func(req ApprovalNotice) { directNotice = req },
+		},
+	}
+	w2.handleServerRequest(incomingJSONRPC{
+		ID:     json.RawMessage(`"fc_apr_2"`),
+		Method: "item/fileChange/requestApproval",
+		Params: json.RawMessage(`{"turnId":"t_fc","changes":[{"path":"notes.txt","kind":"add","diff":"+hello"}]}`),
+	})
+	w2.apprMu.Lock()
+	if a := w2.pendingApproval[directNotice.ApprovalID]; a != nil && a.timer != nil {
+		a.timer.Stop()
+	}
+	w2.apprMu.Unlock()
+	if directNotice.Command != "notes.txt" || !strings.Contains(directNotice.Title, "notes.txt") || !strings.Contains(directNotice.DiffPreview, "+hello") {
+		t.Fatalf("unexpected direct fileChange ApprovalNotice: %+v", directNotice)
+	}
+}
+
+func TestCodexCollabSingleAgentReconciliationAndWaitSuppression(t *testing.T) {
+	var events []Event
+	w := &codexAppServerWorker{
+		cfg:          LaunchConfig{SessionID: "ses_collab_fix"},
+		threadID:     "thr_root",
+		activeTurnID: "trn_root",
+		cb: Callbacks{
+			OnEvent: func(ev Event) { events = append(events, ev) },
+		},
+	}
+
+	// 1. spawn_agent starts with agentPath only (no receiverThreadIds yet).
+	w.handleNotification("item/started", []byte(`{
+		"threadId":"thr_root","turnId":"trn_root",
+		"item":{"id":"call_spawn","type":"collabAgentToolCall","tool":"spawn_agent","agentPath":"/root/clamp_review","prompt":"review clamp"}
+	}`))
+	// 2. Child thread streams before spawn_agent item/completed arrives -> must reconcile to collab:root/clamp_review!
+	w.handleNotification("item/agentMessage/delta", []byte(`{"threadId":"01a2c02f-child","turnId":"trn_c","delta":"Summary: "}`))
+	w.handleNotification("item/completed", []byte(`{"threadId":"01a2c02f-child","turnId":"trn_c","item":{"id":"cm1","type":"agentMessage","text":"Summary: app.js looks clean"}}`))
+	// 3. spawn_agent item/completed arrives with receiverThreadIds -> stays running (EventAgentUpdated).
+	w.handleNotification("item/completed", []byte(`{
+		"threadId":"thr_root","turnId":"trn_root",
+		"item":{"id":"call_spawn","type":"collabAgentToolCall","tool":"spawn_agent","agentPath":"/root/clamp_review","status":"completed","receiverThreadIds":["01a2c02f-child"]}
+	}`))
+	// 4. Unbound wait tool call -> MUST be suppressed completely.
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_root","turnId":"trn_root","item":{"id":"call_wait_phantom","type":"collabAgentToolCall","tool":"wait"}}`))
+	w.handleNotification("item/completed", []byte(`{"threadId":"thr_root","turnId":"trn_root","item":{"id":"call_wait_phantom","type":"collabAgentToolCall","tool":"wait","status":"completed"}}`))
+	// 5. Bound wait tool call -> EventAgentUpdated only, never overwrites name with "wait", never marks completed.
+	w.handleNotification("item/started", []byte(`{"threadId":"thr_root","turnId":"trn_root","item":{"id":"call_wait_bound","type":"collabAgentToolCall","tool":"wait","receiverThreadIds":["01a2c02f-child"]}}`))
+	w.handleNotification("item/completed", []byte(`{"threadId":"thr_root","turnId":"trn_root","item":{"id":"call_wait_bound","type":"collabAgentToolCall","tool":"wait","status":"completed","receiverThreadIds":["01a2c02f-child"]}}`))
+	// 6. Child turn/completed -> authoritative EventAgentCompleted with output_preview and consistent timestamps.
+	w.handleNotification("turn/completed", []byte(`{"threadId":"01a2c02f-child","turn":{"id":"trn_c","status":"completed"}}`))
+
+	ids := make(map[string]int)
+	var spawned, completed int
+	var finalEv Event
+	for _, ev := range events {
+		aid, _ := ev.Payload["agent_id"].(string)
+		ids[aid]++
+		if name, ok := ev.Payload["name"].(string); ok && name == "wait" {
+			t.Fatalf("collab agent name must never be overwritten with wait: %+v", ev)
+		}
+		if ev.Type == protocol.EventAgentSpawned {
+			spawned++
+		}
+		if ev.Type == protocol.EventAgentCompleted {
+			completed++
+			finalEv = ev
+		}
+	}
+	if len(ids) != 1 || ids["collab:root/clamp_review"] == 0 {
+		t.Fatalf("expected exactly 1 reconciled agent (collab:root/clamp_review), got ids=%+v events=%+v", ids, events)
+	}
+	if spawned != 1 || completed != 1 {
+		t.Fatalf("expected 1 spawned and 1 completed, got spawned=%d completed=%d events=%+v", spawned, completed, events)
+	}
+	if finalEv.Payload["output_preview"] != "Summary: app.js looks clean" {
+		t.Fatalf("expected output_preview preserved on completed event, got %+v", finalEv.Payload)
+	}
+	startedAt, _ := finalEv.Payload["started_at"].(int64)
+	completedAt, _ := finalEv.Payload["completed_at"].(int64)
+	updatedAt, _ := finalEv.Payload["updated_at"].(int64)
+	if startedAt <= 0 || completedAt < startedAt || updatedAt < startedAt {
+		t.Fatalf("invalid agent timestamps: started=%d completed=%d updated=%d", startedAt, completedAt, updatedAt)
+	}
+}
+
+func TestCodexRawTurnDiffAndTurnIDAndReviewConsistency(t *testing.T) {
+	var events []Event
+	w := &codexAppServerWorker{
+		cfg:               LaunchConfig{SessionID: "ses_diff_rev"},
+		pendingTurns:      make(map[string]*pendingTurnMeta),
+		turnIDToSynthetic: make(map[string]string),
+		cb: Callbacks{
+			OnEvent: func(ev Event) { events = append(events, ev) },
+		},
+	}
+
+	// 1. Raw git diff (no files array).
+	w.handleNotification("turn/diff/updated", []byte(`{
+		"turnId":"t_d1",
+		"diff":"diff --git a/app.js b/app.js\n--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new\n"
+	}`))
+	// 2. Bare non-git unified diff (no diff --git header).
+	w.handleNotification("turn/diff/updated", []byte(`{
+		"turnId":"t_d2",
+		"diff":"--- /dev/null\n+++ notes.txt\n@@ -0,0 +1,2 @@\n+line1\n+line2\n"
+	}`))
+	// 3. Empty diff -> suppressed.
+	w.handleNotification("turn/diff/updated", []byte(`{"turnId":"t_d3","diff":"   "}`))
+
+	// 4. codex_turn_id <-> synthetic_turn_id signal on turn/started and turn/completed.
+	meta := &pendingTurnMeta{prompt: "review", syntheticTurnID: "trn_synth_123"}
+	w.pendingTurns["01a2-codex-uuid"] = meta
+	w.handleNotification("turn/started", []byte(`{"turn":{"id":"01a2-codex-uuid"}}`))
+	// 5. /review message.completed without delta carries full text and distinct item_id.
+	w.handleNotification("item/completed", []byte(`{"turnId":"01a2-codex-uuid","item":{"id":"rev_msg_1","type":"agentMessage","text":"Review verdict: LGTM"}}`))
+	w.handleNotification("item/completed", []byte(`{"turnId":"01a2-codex-uuid","item":{"id":"rev_msg_2","type":"agentMessage","text":"Follow-up note"}}`))
+	w.handleNotification("item/completed", []byte(`{"turnId":"01a2-codex-uuid","item":{"id":"rev_msg_blank","type":"agentMessage","text":"   "}}`))
+	// 6. commandExecution outputDelta with empty stream defaults to stdout.
+	w.handleNotification("item/commandExecution/outputDelta", []byte(`{"turnId":"01a2-codex-uuid","itemId":"cmd_1","delta":"SHELL_OK"}`))
+	w.handleNotification("turn/completed", []byte(`{"turn":{"id":"01a2-codex-uuid","status":"completed"}}`))
+
+	var diffs []Event
+	var msgs []Event
+	var sawTurnStartMap, sawTurnEndMap, sawStdoutDefault bool
+	for _, ev := range events {
+		switch ev.Type {
+		case protocol.EventFileDiffUpdated:
+			diffs = append(diffs, ev)
+		case protocol.EventMessageCompleted:
+			msgs = append(msgs, ev)
+		case protocol.EventTurnStarted:
+			if ev.Payload["codex_turn_id"] == "01a2-codex-uuid" && ev.Payload["synthetic_turn_id"] == "trn_synth_123" {
+				sawTurnStartMap = true
+			}
+		case protocol.EventTurnCompleted:
+			if ev.Payload["codex_turn_id"] == "01a2-codex-uuid" && ev.Payload["synthetic_turn_id"] == "trn_synth_123" {
+				sawTurnEndMap = true
+			}
+		case protocol.EventToolOutputDelta:
+			if ev.Payload["stream"] == "stdout" {
+				sawStdoutDefault = true
+			}
+		}
+	}
+	if len(diffs) != 2 {
+		t.Fatalf("expected 2 non-empty file.diff_updated events, got %d: %+v", len(diffs), diffs)
+	}
+	f0 := diffs[0].Payload["files"].([]map[string]any)
+	if len(f0) != 1 || f0[0]["path"] != "app.js" || diffs[0].Payload["total_additions"] != 1 || diffs[0].Payload["total_deletions"] != 1 || diffs[0].Payload["raw_diff"] == "" {
+		t.Fatalf("unexpected git turn diff payload: %+v", diffs[0].Payload)
+	}
+	f1 := diffs[1].Payload["files"].([]map[string]any)
+	if len(f1) != 1 || f1[0]["path"] != "notes.txt" || f1[0]["status"] != "added" || diffs[1].Payload["total_additions"] != 2 {
+		t.Fatalf("unexpected bare non-git turn diff payload: %+v", diffs[1].Payload)
+	}
+	if len(msgs) != 2 || msgs[0].ItemID != "rev_msg_1" || msgs[0].Payload["item_id"] != "rev_msg_1" || msgs[0].Payload["text"] != "Review verdict: LGTM" ||
+		msgs[1].ItemID != "rev_msg_2" || msgs[1].Payload["item_id"] != "rev_msg_2" {
+		t.Fatalf("unexpected message.completed events: %+v", msgs)
+	}
+	if !sawTurnStartMap || !sawTurnEndMap || !sawStdoutDefault {
+		t.Fatalf("missing flags: turnStartMap=%v turnEndMap=%v stdoutDefault=%v", sawTurnStartMap, sawTurnEndMap, sawStdoutDefault)
+	}
+}
+
+func TestCodexWave31Hotfixes(t *testing.T) {
+	// 1. Live-like Codex 0.180.0 mock: userShell emits outputDelta + exitCode 7, StartCompact emits turn/started.
+	liveBin := filepath.Join(t.TempDir(), "fake-codex-live-w31")
+	liveScript := `#!/usr/bin/env python3
+import json, sys, threading, time
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"name":"fake-codex-live"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_live_1"}}}), flush=True)
+    elif m == "thread/shellCommand":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+        def emit_shell():
+            time.sleep(0.02)
+            print(json.dumps({"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr_live_1","turnId":"t_sh","item":{"id":"ush_1","type":"commandExecution","source":"userShell","command":"fail"}}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"threadId":"thr_live_1","turnId":"t_sh","itemId":"ush_1","stream":"stdout","delta":"out1\n"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"threadId":"thr_live_1","turnId":"t_sh","itemId":"ush_1","stream":"stderr","delta":"err1\n"}}), flush=True)
+            print(json.dumps({"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_live_1","turnId":"t_sh","item":{"id":"ush_1","type":"commandExecution","source":"userShell","exitCode":7,"aggregatedOutput":"out1\nerr1\n"}}}), flush=True)
+        threading.Thread(target=emit_shell, daemon=True).start()
+    elif m == "thread/compact/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{}}), flush=True)
+        def emit_compact():
+            time.sleep(0.02)
+            print(json.dumps({"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_live_1","turn":{"id":"trn_cmp_99"}}}), flush=True)
+        threading.Thread(target=emit_compact, daemon=True).start()
+`
+	if err := os.WriteFile(liveBin, []byte(liveScript), 0o755); err != nil {
+		t.Fatalf("write live mock: %v", err)
+	}
+	wLive, err := (&CodexAppServerAdapter{DefaultBinaryPath: liveBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID: "ses_live_w31", WorkspacePath: t.TempDir(), CodexHome: t.TempDir(), ApprovalPolicy: "full_bypass",
+	}, Callbacks{})
+	if err != nil {
+		t.Fatalf("StartWorker live: %v", err)
+	}
+	defer wLive.Close()
+	if _, err := wLive.StartThread(context.Background()); err != nil {
+		t.Fatalf("StartThread live: %v", err)
+	}
+
+	shRes, err := wLive.(DetailedShellWorker).RunShellCommandDetailed(context.Background(), "fail", 5000)
+	if err != nil {
+		t.Fatalf("RunShellCommandDetailed live: %v", err)
+	}
+	if shRes.ExitCode != 7 || shRes.Stdout != "out1\n" || shRes.Stderr != "err1\n" || shRes.Output != "out1\nerr1\n" {
+		t.Fatalf("unexpected live shell result: %+v", shRes)
+	}
+	if err := wLive.(ShellWorker).RunShellCommand(context.Background(), "fail", 5000); err == nil || !strings.Contains(err.Error(), "exit status 7") {
+		t.Fatalf("expected exit status 7 from RunShellCommand, got %v", err)
+	}
+
+	cmpTurn, async, err := wLive.(AsyncCompactableWorker).StartCompact(context.Background())
+	if err != nil || !async || cmpTurn != "trn_cmp_99" {
+		t.Fatalf("StartCompact live = (%q, %v, %v), want (trn_cmp_99, true, nil)", cmpTurn, async, err)
+	}
+
+	// 2. Sync mock returning {"ok": true} returns quickly (~250ms) with ExitCode 0 and async=false.
+	syncBin := filepath.Join(t.TempDir(), "fake-codex-sync-w31")
+	syncScript := `#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw: continue
+    msg = json.loads(raw)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"serverInfo":{"name":"fake-codex-sync"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"thread":{"id":"thr_sync_1"}}}), flush=True)
+    elif m in ("thread/shellCommand", "thread/compact/start"):
+        print(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"ok":True}}), flush=True)
+`
+	if err := os.WriteFile(syncBin, []byte(syncScript), 0o755); err != nil {
+		t.Fatalf("write sync mock: %v", err)
+	}
+	wSync, err := (&CodexAppServerAdapter{DefaultBinaryPath: syncBin}).StartWorker(context.Background(), LaunchConfig{
+		SessionID: "ses_sync_w31", WorkspacePath: t.TempDir(), CodexHome: t.TempDir(), ApprovalPolicy: "full_bypass",
+	}, Callbacks{})
+	if err != nil {
+		t.Fatalf("StartWorker sync: %v", err)
+	}
+	defer wSync.Close()
+	if _, err := wSync.StartThread(context.Background()); err != nil {
+		t.Fatalf("StartThread sync: %v", err)
+	}
+	start := time.Now()
+	syncRes, err := wSync.(DetailedShellWorker).RunShellCommandDetailed(context.Background(), "echo ok", 5000)
+	if err != nil || syncRes.ExitCode != 0 || time.Since(start) > 2*time.Second {
+		t.Fatalf("sync RunShellCommandDetailed = (%+v, %v) in %v", syncRes, err, time.Since(start))
+	}
+	syncTurn, syncAsync, err := wSync.(AsyncCompactableWorker).StartCompact(context.Background())
+	if err != nil || syncAsync || syncTurn != "" {
+		t.Fatalf("sync StartCompact = (%q, %v, %v), want (\"\", false, nil)", syncTurn, syncAsync, err)
+	}
+
+	// 3. multi_agent_v2 sequence reconciles to 1 record (collab:root/summarize_clamp) with exactly 1 agent.completed.
+	var events []Event
+	wc := &codexAppServerWorker{
+		cfg:                   LaunchConfig{SessionID: "ses_mv2"},
+		threadID:              "thr_root",
+		seenCollabAgents:      make(map[string]struct{}),
+		completedCollabAgents: make(map[string]bool),
+		threadToAgentID:       make(map[string]string),
+		agentPathToAgentID:    make(map[string]string),
+		agentStartedAt:        make(map[string]int64),
+		subagentOutputs:       make(map[string]string),
+		cb:                    Callbacks{OnEvent: func(ev Event) { events = append(events, ev) }},
+	}
+	wc.handleNotification("item/started", []byte(`{"threadId":"thr_root","turnId":"trn_r","item":{"id":"call_mv2_1","type":"collabAgentToolCall","tool":"","agentPath":"/root/summarize_clamp","receiverThreadIds":[]}}`))
+	wc.handleNotification("item/completed", []byte(`{"threadId":"thr_root","turnId":"trn_r","item":{"id":"call_mv2_1","type":"collabAgentToolCall","tool":"","status":"completed","agentPath":"/root/summarize_clamp","receiverThreadIds":[]}}`))
+	wc.handleNotification("item/agentMessage/delta", []byte(`{"threadId":"01a2c082-53a3-child","turnId":"trn_c","delta":"Clamped summary ok"}`))
+	wc.handleNotification("turn/completed", []byte(`{"threadId":"01a2c082-53a3-child","turnId":"trn_c","turn":{"id":"trn_c","status":"completed"}}`))
+	wc.handleNotification("item/started", []byte(`{"threadId":"thr_root","turnId":"trn_r","item":{"id":"subagent-completed-trn_c","type":"collabAgentToolCall","agentPath":"/root/summarize_clamp"}}`))
+	wc.handleNotification("item/completed", []byte(`{"threadId":"thr_root","turnId":"trn_r","item":{"id":"subagent-completed-trn_c","type":"collabAgentToolCall","status":"completed","agentPath":"/root/summarize_clamp"}}`))
+
+	ids := make(map[string]int)
+	var completedCount int
+	var finalName, finalOut string
+	var finalStarted, finalCompleted, finalUpdated int64
+	for _, ev := range events {
+		if !strings.HasPrefix(ev.Type, "agent.") {
+			continue
+		}
+		aid, _ := ev.Payload["agent_id"].(string)
+		ids[aid]++
+		if n, _ := ev.Payload["name"].(string); n != "" {
+			finalName = n
+		}
+		if o, _ := ev.Payload["output_preview"].(string); o != "" {
+			finalOut = o
+		}
+		if ev.Type == protocol.EventAgentCompleted {
+			completedCount++
+			if v, ok := ev.Payload["started_at"].(int64); ok {
+				finalStarted = v
+			}
+			if v, ok := ev.Payload["completed_at"].(int64); ok {
+				finalCompleted = v
+			}
+			if v, ok := ev.Payload["updated_at"].(int64); ok {
+				finalUpdated = v
+			}
+		}
+	}
+	if len(ids) != 1 || ids["collab:root/summarize_clamp"] == 0 || completedCount != 1 ||
+		finalName != "summarize_clamp" || finalOut != "Clamped summary ok" ||
+		finalCompleted < finalStarted || finalUpdated < finalCompleted {
+		t.Fatalf("unexpected multi_agent_v2 reconciliation: ids=%v completed=%d name=%q out=%q ts=(%d,%d,%d) events=%+v",
+			ids, completedCount, finalName, finalOut, finalStarted, finalCompleted, finalUpdated, events)
+	}
+
+	// Verify singular thread ID keys in extractReceiverThreadIDs.
+	for _, key := range []string{"receiverThreadId", "receiver_thread_id", "threadId", "thread_id", "agentThreadId", "agent_thread_id"} {
+		if got := extractReceiverThreadIDs(map[string]any{key: "thr_x"}); !reflect.DeepEqual(got, []string{"thr_x"}) {
+			t.Fatalf("extractReceiverThreadIDs(%s) = %v, want [thr_x]", key, got)
+		}
+	}
+
+	// 4. diff_preview strips leading slashes (no a//tmp/ or b//tmp/), preserving /dev/null.
+	_, preview, _ := summarizeFileChange(map[string]any{
+		"changes": []any{map[string]any{"path": "/tmp/foo", "diff": "@@ -1 +1 @@\n-a\n+b\n"}},
+	}, nil)
+	if strings.Contains(preview, "a//") || strings.Contains(preview, "b//") ||
+		!strings.Contains(preview, "--- a/tmp/foo\n+++ b/tmp/foo\n") {
+		t.Fatalf("unexpected summarizeFileChange preview: %q", preview)
+	}
+	synthMod := synthesizeGitDiffHeaders("--- /tmp/foo\n+++ /tmp/foo\n@@ -1 +1 @@\n-a\n+b\n")
+	if strings.Contains(synthMod, "a//") || strings.Contains(synthMod, "b//") ||
+		!strings.Contains(synthMod, "diff --git a/tmp/foo b/tmp/foo\n--- a/tmp/foo\n+++ b/tmp/foo\n") {
+		t.Fatalf("unexpected synthesizeGitDiffHeaders mod: %q", synthMod)
+	}
+	synthAdd := synthesizeGitDiffHeaders("--- /dev/null\n+++ /tmp/bar\n@@ -0,0 +1 @@\n+hi\n")
+	if !strings.Contains(synthAdd, "--- /dev/null\n") || !strings.Contains(synthAdd, "+++ b/tmp/bar\n") || strings.Contains(synthAdd, "b//") {
+		t.Fatalf("unexpected synthesizeGitDiffHeaders add: %q", synthAdd)
+	}
+}
+
+

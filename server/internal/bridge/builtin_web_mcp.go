@@ -23,43 +23,72 @@ import (
 )
 
 const (
-	defaultWebMCPProtocolVersion = "2025-03-26"
-	builtinWebMCPVersion         = "2.6.0"
+	defaultWebMCPProtocolVersion = "2025-11-25"
+	builtinWebMCPVersion         = "2.7.0"
 	defaultWebSearchResults      = 5
 	maxWebSearchResults          = 10
 	defaultWebFetchMaxChars      = 12000
 	maxWebFetchMaxChars          = 40000
 	minWebFetchMaxChars          = 200
 	maxWebFetchBodyBytes         = 4 << 20
-	webMCPUserAgent              = "Mozilla/5.0 (compatible; MewHubWebMCP/2.6.0)"
+	webMCPUserAgent              = "MewHubWebMCP/2.7.0"
 
-	defaultDuckDuckGoEndpoint = "https://html.duckduckgo.com/html/"
-	defaultTavilyEndpoint     = "https://api.tavily.com/search"
-	defaultExaEndpoint        = "https://api.exa.ai/search"
-	defaultBraveEndpoint      = "https://api.search.brave.com/res/v1/web/search"
-	defaultSerperEndpoint     = "https://google.serper.dev/search"
-	defaultBingEndpoint       = "https://api.bing.microsoft.com/v7.0/search"
-	defaultOpenAlexEndpoint   = "https://api.openalex.org/works"
-	defaultArxivEndpoint      = "https://export.arxiv.org/api/query"
-	defaultCrossrefEndpoint   = "https://api.crossref.org/works"
-	defaultSemanticEndpoint   = "https://api.semanticscholar.org/graph/v1/paper/search"
+	defaultDuckDuckGoEndpoint     = "https://html.duckduckgo.com/html/"
+	defaultDuckDuckGoLiteEndpoint = "https://lite.duckduckgo.com/lite/"
+	defaultTavilyEndpoint         = "https://api.tavily.com/search"
+	defaultExaEndpoint            = "https://api.exa.ai/search"
+	defaultBraveEndpoint          = "https://api.search.brave.com/res/v1/web/search"
+	defaultSerperEndpoint         = "https://google.serper.dev/search"
+	defaultBingEndpoint           = "https://api.bing.microsoft.com/v7.0/search"
+	defaultOpenAlexEndpoint       = "https://api.openalex.org/works"
+	defaultArxivEndpoint          = "https://export.arxiv.org/api/query"
+	defaultCrossrefEndpoint       = "https://api.crossref.org/works"
+	defaultSemanticEndpoint       = "https://api.semanticscholar.org/graph/v1/paper/search"
 )
+
+var supportedWebMCPProtocols = map[string]bool{
+	"2025-11-25": true,
+	"2025-06-18": true,
+	"2025-03-26": true,
+	"2024-11-05": true,
+}
+
+func isSupportedWebMCPProtocol(v string) bool {
+	if supportedWebMCPProtocols[v] {
+		return true
+	}
+	if len(v) == 10 && strings.HasPrefix(v, "2026-") && v[7] == '-' {
+		for _, idx := range []int{5, 6, 8, 9} {
+			if v[idx] < '0' || v[idx] > '9' {
+				return false
+			}
+		}
+		month := int(v[5]-'0')*10 + int(v[6]-'0')
+		day := int(v[8]-'0')*10 + int(v[9]-'0')
+		return month >= 1 && month <= 12 && day >= 1 && day <= 31
+	}
+	return false
+}
 
 // WebMCPOptions overrides upstream endpoints and HTTP client behavior for the
 // built-in /mcp/mewhub_web server (used by offline unit tests).
 type WebMCPOptions struct {
-	HTTPClient         *http.Client
-	AllowPrivateFetch  bool
-	DuckDuckGoEndpoint string
-	TavilyEndpoint     string
-	ExaEndpoint        string
-	BraveEndpoint      string
-	SerperEndpoint     string
-	BingEndpoint       string
-	OpenAlexEndpoint   string
-	ArxivEndpoint      string
-	CrossrefEndpoint   string
-	SemanticEndpoint   string
+	HTTPClient             *http.Client
+	AllowPrivateFetch      bool
+	DuckDuckGoEndpoint     string
+	DuckDuckGoLiteEndpoint string
+	TavilyEndpoint         string
+	ExaEndpoint            string
+	BraveEndpoint          string
+	SerperEndpoint         string
+	BingEndpoint           string
+	OpenAlexEndpoint       string
+	OpenAlexAPIKey         string
+	ArxivEndpoint          string
+	CrossrefEndpoint       string
+	SemanticEndpoint       string
+	SemanticScholarAPIKey  string
+	PoliteEmail            string
 }
 
 // SetWebMCPOptions configures optional endpoint/client overrides for /mcp/mewhub_web.
@@ -128,46 +157,113 @@ func (p *Proxy) handleBuiltinWebMCP(w http.ResponseWriter, r *http.Request) {
 		writeBridgeError(w, http.StatusBadRequest, "read_body_failed", err.Error(), scrubber)
 		return
 	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var batch []json.RawMessage
+		if err := json.Unmarshal(trimmed, &batch); err != nil {
+			writeScrubbedJSON(w, http.StatusOK, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      nil,
+				"error": map[string]any{
+					"code":    -32700,
+					"message": "parse error: " + err.Error(),
+				},
+			}, scrubber)
+			return
+		}
+		if len(batch) == 0 {
+			writeScrubbedJSON(w, http.StatusOK, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      nil,
+				"error": map[string]any{
+					"code":    -32600,
+					"message": "invalid request: empty batch",
+				},
+			}, scrubber)
+			return
+		}
+		var responses []map[string]any
+		for _, elem := range batch {
+			if respObj := p.dispatchBuiltinWebMCPRPC(r.Context(), elem); respObj != nil {
+				responses = append(responses, respObj)
+			}
+		}
+		if len(responses) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		writeScrubbedJSON(w, http.StatusOK, responses, scrubber)
+		return
+	}
+
+	respObj := p.dispatchBuiltinWebMCPRPC(r.Context(), trimmed)
+	if respObj == nil {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	writeScrubbedJSON(w, http.StatusOK, respObj, scrubber)
+}
+
+func (p *Proxy) dispatchBuiltinWebMCPRPC(ctx context.Context, raw []byte) map[string]any {
 	var rpc struct {
 		JSONRPC string          `json:"jsonrpc"`
 		ID      json.RawMessage `json:"id"`
 		Method  string          `json:"method"`
 		Params  json.RawMessage `json:"params"`
 	}
-	if err := json.Unmarshal(body, &rpc); err != nil {
-		writeScrubbedJSON(w, http.StatusOK, map[string]any{
+	if err := json.Unmarshal(raw, &rpc); err != nil {
+		return map[string]any{
 			"jsonrpc": "2.0",
 			"id":      nil,
 			"error": map[string]any{
 				"code":    -32700,
 				"message": "parse error: " + err.Error(),
 			},
-		}, scrubber)
-		return
+		}
+	}
+	var idVal any = nil
+	trimmedID := bytes.TrimSpace(rpc.ID)
+	if len(trimmedID) > 0 {
+		idVal = rpc.ID
+	}
+	if rpc.JSONRPC != "2.0" || strings.TrimSpace(rpc.Method) == "" {
+		return map[string]any{
+			"jsonrpc": "2.0",
+			"id":      idVal,
+			"error": map[string]any{
+				"code":    -32600,
+				"message": `invalid request: expected jsonrpc "2.0" and non-empty method`,
+			},
+		}
 	}
 
-	isNotification := len(bytes.TrimSpace(rpc.ID)) == 0 || bytes.Equal(bytes.TrimSpace(rpc.ID), []byte("null"))
+	isNotification := len(trimmedID) == 0 || bytes.Equal(trimmedID, []byte("null"))
 	if rpc.Method == "notifications/initialized" || (strings.HasPrefix(rpc.Method, "notifications/") && isNotification) {
-		w.WriteHeader(http.StatusAccepted)
-		return
+		return nil
 	}
 
-	replyResult := func(result any) {
-		writeScrubbedJSON(w, http.StatusOK, map[string]any{
+	replyResult := func(result any) map[string]any {
+		if isNotification {
+			return nil
+		}
+		return map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
 			"result":  result,
-		}, scrubber)
+		}
 	}
-	replyError := func(code int, msg string) {
-		writeScrubbedJSON(w, http.StatusOK, map[string]any{
+	replyError := func(code int, msg string) map[string]any {
+		if isNotification {
+			return nil
+		}
+		return map[string]any{
 			"jsonrpc": "2.0",
 			"id":      rpc.ID,
 			"error": map[string]any{
 				"code":    code,
 				"message": msg,
 			},
-		}, scrubber)
+		}
 	}
 
 	switch rpc.Method {
@@ -177,10 +273,10 @@ func (p *Proxy) handleBuiltinWebMCP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = json.Unmarshal(rpc.Params, &params)
 		protoVer := strings.TrimSpace(params.ProtocolVersion)
-		if protoVer == "" {
+		if !isSupportedWebMCPProtocol(protoVer) {
 			protoVer = defaultWebMCPProtocolVersion
 		}
-		replyResult(map[string]any{
+		return replyResult(map[string]any{
 			"protocolVersion": protoVer,
 			"capabilities": map[string]any{
 				"tools": map[string]any{},
@@ -192,10 +288,10 @@ func (p *Proxy) handleBuiltinWebMCP(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case "ping":
-		replyResult(map[string]any{})
+		return replyResult(map[string]any{})
 
 	case "tools/list":
-		replyResult(map[string]any{
+		return replyResult(map[string]any{
 			"tools": builtinWebMCPToolsList(),
 		})
 
@@ -205,23 +301,21 @@ func (p *Proxy) handleBuiltinWebMCP(w http.ResponseWriter, r *http.Request) {
 			Arguments map[string]any `json:"arguments"`
 		}
 		if err := json.Unmarshal(rpc.Params, &params); err != nil {
-			replyError(-32602, "invalid params: "+err.Error())
-			return
+			return replyError(-32602, "invalid params: "+err.Error())
 		}
 		if params.Arguments == nil {
 			params.Arguments = map[string]any{}
 		}
-		text, toolErr := p.callBuiltinWebTool(r.Context(), params.Name, params.Arguments)
+		text, toolErr := p.callBuiltinWebTool(ctx, params.Name, params.Arguments)
 		if toolErr != nil {
-			replyResult(map[string]any{
+			return replyResult(map[string]any{
 				"content": []map[string]any{
 					{"type": "text", "text": toolErr.Error()},
 				},
 				"isError": true,
 			})
-			return
 		}
-		replyResult(map[string]any{
+		return replyResult(map[string]any{
 			"content": []map[string]any{
 				{"type": "text", "text": text},
 			},
@@ -230,10 +324,9 @@ func (p *Proxy) handleBuiltinWebMCP(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		if isNotification {
-			w.WriteHeader(http.StatusAccepted)
-			return
+			return nil
 		}
-		replyError(-32601, fmt.Sprintf("method %q not found", rpc.Method))
+		return replyError(-32601, fmt.Sprintf("method %q not found", rpc.Method))
 	}
 }
 
@@ -367,22 +460,28 @@ func (p *Proxy) callBuiltinWebTool(ctx context.Context, name string, args map[st
 	}
 }
 
-func (p *Proxy) webHTTPClient(opts WebMCPOptions, timeout time.Duration) *http.Client {
+func (p *Proxy) webHTTPClient(opts WebMCPOptions, timeout time.Duration) (*http.Client, error) {
 	if opts.HTTPClient != nil {
-		return opts.HTTPClient
+		return opts.HTTPClient, nil
 	}
-	base := p.clientForProvider(vault.ProviderEntry{})
+	base, err := p.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		return nil, err
+	}
 	if base != nil && base.Transport != nil {
 		cp := *base
 		cp.Timeout = timeout
-		return &cp
+		return &cp, nil
 	}
-	return &http.Client{Timeout: timeout}
+	return &http.Client{Timeout: timeout}, nil
 }
 
 func (p *Proxy) runWebSearch(ctx context.Context, query string, maxRes int) ([]webSearchResult, string, error) {
 	opts := p.getWebMCPOptions()
-	client := p.webHTTPClient(opts, 20*time.Second)
+	client, err := p.webHTTPClient(opts, 20*time.Second)
+	if err != nil {
+		return nil, "proxy", err
+	}
 
 	if p.store != nil {
 		if cfg, ok := p.store.GetSearch(); ok {
@@ -448,8 +547,35 @@ func (p *Proxy) runWebSearch(ctx context.Context, query string, maxRes int) ([]w
 		}
 	}
 
-	res, err := searchDuckDuckGoHTML(ctx, client, firstStringOr(opts.DuckDuckGoEndpoint, defaultDuckDuckGoEndpoint), query, maxRes)
-	return res, "duckduckgo", err
+	htmlEndpoint := firstStringOr(opts.DuckDuckGoEndpoint, defaultDuckDuckGoEndpoint)
+	res, err := searchDuckDuckGoPage(ctx, client, htmlEndpoint, query, maxRes)
+	if err == nil {
+		return res, "duckduckgo", nil
+	}
+
+	// Fall back to DuckDuckGo Lite with MewHub's own UA when HTML endpoint is
+	// blocked by anomaly/challenge (HTTP 202 or challenge markers).
+	liteEndpoint := strings.TrimSpace(opts.DuckDuckGoLiteEndpoint)
+	if liteEndpoint == "" && strings.TrimSpace(opts.DuckDuckGoEndpoint) == "" {
+		liteEndpoint = defaultDuckDuckGoLiteEndpoint
+	}
+	if liteEndpoint != "" && errors.Is(err, errDDGBlocked) {
+		liteRes, liteErr := searchDuckDuckGoPage(ctx, client, liteEndpoint, query, maxRes)
+		if liteErr == nil {
+			return liteRes, "duckduckgo_lite", nil
+		}
+		return nil, "duckduckgo", fmt.Errorf(
+			"DuckDuckGo search blocked on both HTML and Lite endpoints (html: %v; lite: %v). Configure a search API provider (Tavily, Exa, Brave, Serper, SearXNG, or Bing) in MewHub Vault for reliable search",
+			err, liteErr,
+		)
+	}
+	if errors.Is(err, errDDGBlocked) {
+		return nil, "duckduckgo", fmt.Errorf(
+			"DuckDuckGo search blocked (%v). Configure a search API provider (Tavily, Exa, Brave, Serper, SearXNG, or Bing) in MewHub Vault for reliable search",
+			err,
+		)
+	}
+	return nil, "duckduckgo", err
 }
 
 func searchTavily(ctx context.Context, client *http.Client, endpoint, apiKey, query string, maxRes int) ([]webSearchResult, error) {
@@ -723,11 +849,103 @@ func searchCustomJSON(ctx context.Context, client *http.Client, endpoint, apiKey
 }
 
 var (
-	ddgLinkRe    = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>`)
-	ddgSnippetRe = regexp.MustCompile(`(?is)<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</a>|<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</div>`)
+	errDDGBlocked = errors.New("duckduckgo anomaly challenge or rate limit")
+	htmlAnchorRe  = regexp.MustCompile(`(?is)<a\b([^>]*)>(.*?)</a>`)
+	htmlAnyTagRe  = regexp.MustCompile(`(?is)<(a|div|td)\b([^>]*)>(.*?)</(a|div|td)>`)
+	htmlAttrRe    = regexp.MustCompile(`(?is)\b([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
+	htmlCharsetRe = regexp.MustCompile(`(?is)<meta[^>]+charset\s*=\s*["']?([a-zA-Z0-9._-]+)`)
+	ctCharsetRe   = regexp.MustCompile(`(?i)charset\s*=\s*["']?([a-zA-Z0-9._-]+)`)
 )
 
-func searchDuckDuckGoHTML(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]webSearchResult, error) {
+func parseHTMLAttrs(attrText string) map[string]string {
+	attrs := make(map[string]string)
+	for _, m := range htmlAttrRe.FindAllStringSubmatch(attrText, -1) {
+		key := strings.ToLower(m[1])
+		val := m[2]
+		if val == "" {
+			val = m[3]
+		}
+		if val == "" {
+			val = m[4]
+		}
+		attrs[key] = html.UnescapeString(val)
+	}
+	return attrs
+}
+
+func hasHTMLClass(classAttr string, targets ...string) bool {
+	if classAttr == "" {
+		return false
+	}
+	for _, cls := range strings.Fields(classAttr) {
+		for _, want := range targets {
+			if cls == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeDDGChallenge(page string) bool {
+	lower := strings.ToLower(page)
+	return strings.Contains(lower, "challenge-form") ||
+		strings.Contains(lower, "anomaly.js") ||
+		strings.Contains(lower, "anomaly-modal") ||
+		strings.Contains(lower, "bots use duckduckgo")
+}
+
+func parseDuckDuckGoResults(page string, maxRes int) []webSearchResult {
+	type linkEntry struct {
+		href  string
+		title string
+	}
+	var links []linkEntry
+	for _, m := range htmlAnchorRe.FindAllStringSubmatch(page, -1) {
+		attrs := parseHTMLAttrs(m[1])
+		if !hasHTMLClass(attrs["class"], "result__a", "result-link") {
+			continue
+		}
+		href := unwrapDDGRedirect(strings.TrimSpace(attrs["href"]))
+		title := strings.TrimSpace(stripHTMLToText(m[2]))
+		if href == "" && title == "" {
+			continue
+		}
+		links = append(links, linkEntry{href: href, title: title})
+	}
+
+	var snippets []string
+	for _, m := range htmlAnyTagRe.FindAllStringSubmatch(page, -1) {
+		if !strings.EqualFold(m[1], m[4]) {
+			continue
+		}
+		attrs := parseHTMLAttrs(m[2])
+		if !hasHTMLClass(attrs["class"], "result__snippet", "result-snippet") {
+			continue
+		}
+		snippets = append(snippets, strings.TrimSpace(stripHTMLToText(m[3])))
+	}
+
+	out := make([]webSearchResult, 0, len(links))
+	for i, ln := range links {
+		if len(out) >= maxRes {
+			break
+		}
+		snippet := ""
+		if i < len(snippets) {
+			snippet = snippets[i]
+		}
+		out = append(out, webSearchResult{
+			Title:   ln.title,
+			URL:     ln.href,
+			Snippet: snippet,
+			Source:  "duckduckgo",
+		})
+	}
+	return out
+}
+
+func searchDuckDuckGoPage(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]webSearchResult, error) {
 	u, err := appendQueryParams(endpoint, map[string]string{
 		"q": query,
 	})
@@ -746,7 +964,10 @@ func searchDuckDuckGoHTML(ctx context.Context, client *http.Client, endpoint, qu
 		return nil, fmt.Errorf("duckduckgo search failed: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w (HTTP %d)", errDDGBlocked, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("duckduckgo returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -754,33 +975,9 @@ func searchDuckDuckGoHTML(ctx context.Context, client *http.Client, endpoint, qu
 		return nil, err
 	}
 	page := string(raw)
-	linkMatches := ddgLinkRe.FindAllStringSubmatch(page, -1)
-	snipMatches := ddgSnippetRe.FindAllStringSubmatch(page, -1)
-
-	out := make([]webSearchResult, 0, len(linkMatches))
-	for i, m := range linkMatches {
-		if len(out) >= maxRes {
-			break
-		}
-		href := unwrapDDGRedirect(html.UnescapeString(strings.TrimSpace(m[1])))
-		title := strings.TrimSpace(stripHTMLToText(m[2]))
-		snippet := ""
-		if i < len(snipMatches) {
-			rawSnip := snipMatches[i][1]
-			if rawSnip == "" {
-				rawSnip = snipMatches[i][2]
-			}
-			snippet = strings.TrimSpace(stripHTMLToText(rawSnip))
-		}
-		if href == "" && title == "" {
-			continue
-		}
-		out = append(out, webSearchResult{
-			Title:   title,
-			URL:     href,
-			Snippet: snippet,
-			Source:  "duckduckgo",
-		})
+	out := parseDuckDuckGoResults(page, maxRes)
+	if len(out) == 0 && looksLikeDDGChallenge(page) {
+		return nil, fmt.Errorf("%w (challenge page returned with HTTP 200)", errDDGBlocked)
 	}
 	return out, nil
 }
@@ -806,7 +1003,10 @@ func (p *Proxy) runWebFetch(ctx context.Context, rawURL string, maxChars int) (m
 		return nil, err
 	}
 
-	client := p.buildFetchHTTPClient(opts)
+	client, err := p.buildFetchHTTPClient(ctx, opts, parsed)
+	if err != nil {
+		return nil, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, err
@@ -820,20 +1020,26 @@ func (p *Proxy) runWebFetch(ctx context.Context, rawURL string, maxChars int) (m
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWebFetchBodyBytes))
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxWebFetchBodyBytes+1))
 	if err != nil {
 		return nil, err
 	}
+	bodyTruncated := len(rawBody) > maxWebFetchBodyBytes
+	if bodyTruncated {
+		rawBody = rawBody[:maxWebFetchBodyBytes]
+	}
+
 	ct := resp.Header.Get("Content-Type")
 	lowerCT := strings.ToLower(ct)
-	isHTML := strings.Contains(lowerCT, "html") || looksLikeHTML(body)
+	charset, decoded := decodeResponseCharset(rawBody, ct)
+	isHTML := strings.Contains(lowerCT, "html") || looksLikeHTML(rawBody)
 
 	var title, text string
 	if isHTML {
-		title = extractHTMLTitle(string(body))
-		text = stripHTMLToText(string(body))
+		title = extractHTMLTitle(decoded)
+		text = stripHTMLToText(decoded)
 	} else {
-		text = strings.TrimSpace(string(body))
+		text = strings.TrimSpace(decoded)
 	}
 
 	truncated := false
@@ -843,23 +1049,145 @@ func (p *Proxy) runWebFetch(ctx context.Context, rawURL string, maxChars int) (m
 		truncated = true
 	}
 
-	return map[string]any{
-		"url":          resp.Request.URL.String(),
-		"status":       resp.StatusCode,
-		"content_type": ct,
-		"title":        title,
-		"truncated":    truncated,
-		"chars":        len([]rune(text)),
-		"text":         text,
-	}, nil
+	res := map[string]any{
+		"url":            resp.Request.URL.String(),
+		"status":         resp.StatusCode,
+		"content_type":   ct,
+		"title":          title,
+		"truncated":      truncated,
+		"body_truncated": bodyTruncated,
+		"chars":          len([]rune(text)),
+		"text":           text,
+	}
+	if charset != "" {
+		res["charset"] = charset
+	}
+	return res, nil
 }
 
-func (p *Proxy) buildFetchHTTPClient(opts WebMCPOptions) *http.Client {
+// windows1252Extras maps bytes 0x80..0x9F to their Unicode code points.
+var windows1252Extras = [32]rune{
+	0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+	0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+}
+
+func decodeResponseCharset(body []byte, contentType string) (string, string) {
+	if len(body) >= 2 {
+		if body[0] == 0xFF && body[1] == 0xFE {
+			return "utf-16le", decodeUTF16(body[2:], true)
+		}
+		if body[0] == 0xFE && body[1] == 0xFF {
+			return "utf-16be", decodeUTF16(body[2:], false)
+		}
+	}
+	if len(body) >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF {
+		return "utf-8", string(body[3:])
+	}
+
+	charset := ""
+	if m := ctCharsetRe.FindStringSubmatch(contentType); len(m) >= 2 {
+		charset = strings.ToLower(strings.TrimSpace(m[1]))
+	}
+	if charset == "" {
+		head := string(body[:min(len(body), 2048)])
+		if m := htmlCharsetRe.FindStringSubmatch(head); len(m) >= 2 {
+			charset = strings.ToLower(strings.TrimSpace(m[1]))
+		}
+	}
+	switch charset {
+	case "", "utf-8", "utf8", "us-ascii", "ascii":
+		return charset, string(body)
+	case "iso-8859-1", "iso8859-1", "iso88591", "latin1", "latin-1":
+		var b strings.Builder
+		b.Grow(len(body) * 2)
+		for _, c := range body {
+			b.WriteRune(rune(c))
+		}
+		return charset, b.String()
+	case "windows-1252", "cp1252", "win-1252":
+		var b strings.Builder
+		b.Grow(len(body) * 2)
+		for _, c := range body {
+			if c >= 0x80 && c <= 0x9F {
+				b.WriteRune(windows1252Extras[c-0x80])
+			} else {
+				b.WriteRune(rune(c))
+			}
+		}
+		return charset, b.String()
+	case "utf-16le":
+		return charset, decodeUTF16(body, true)
+	case "utf-16be":
+		return charset, decodeUTF16(body, false)
+	default:
+		// Multi-byte legacy encodings (e.g. Shift_JIS/GBK) require golang.org/x/text/encoding
+		// which is currently an indirect module in server/go.mod.
+		return charset, string(body)
+	}
+}
+
+func decodeUTF16(b []byte, littleEndian bool) string {
+	var out strings.Builder
+	for i := 0; i+1 < len(b); i += 2 {
+		var u uint16
+		if littleEndian {
+			u = uint16(b[i]) | uint16(b[i+1])<<8
+		} else {
+			u = uint16(b[i])<<8 | uint16(b[i+1])
+		}
+		out.WriteRune(rune(u))
+	}
+	return out.String()
+}
+
+func (p *Proxy) buildFetchHTTPClient(ctx context.Context, opts WebMCPOptions, targetURL *url.URL) (*http.Client, error) {
+	rawProxy := p.effectiveProxyURL(vault.ProviderEntry{})
+	proxyScheme := ""
+	if rawProxy != "" {
+		if pu, err := url.Parse(rawProxy); err == nil {
+			proxyScheme = strings.ToLower(strings.TrimSpace(pu.Scheme))
+		}
+	}
+
+	validateHostDNS := func(reqCtx context.Context, u *url.URL) error {
+		if opts.AllowPrivateFetch {
+			return nil
+		}
+		host := strings.TrimRight(strings.TrimSpace(u.Hostname()), ".")
+		if _, err := netip.ParseAddr(host); err == nil {
+			return nil // Already checked by validateFetchURL.
+		}
+		// Never resolve DNS locally when using socks5h:// (remote DNS proxy).
+		if proxyScheme == "socks5h" {
+			return nil
+		}
+		ips, err := net.DefaultResolver.LookupNetIP(reqCtx, "ip", host)
+		if err != nil {
+			// If an HTTP/HTTPS proxy is configured and handles DNS remotely, defer to proxy.
+			if proxyScheme == "http" || proxyScheme == "https" {
+				return nil
+			}
+			return err
+		}
+		for _, ip := range ips {
+			if isBlockedFetchIP(ip) {
+				return fmt.Errorf("blocked private or loopback address %s", ip)
+			}
+		}
+		return nil
+	}
+
 	checkRedirect := func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
 		}
-		if _, err := validateFetchURL(req.URL.String(), opts.AllowPrivateFetch); err != nil {
+		parsedRedir, err := validateFetchURL(req.URL.String(), opts.AllowPrivateFetch)
+		if err != nil {
+			return fmt.Errorf("redirect blocked: %w", err)
+		}
+		if err := validateHostDNS(req.Context(), parsedRedir); err != nil {
 			return fmt.Errorf("redirect blocked: %w", err)
 		}
 		return nil
@@ -871,10 +1199,13 @@ func (p *Proxy) buildFetchHTTPClient(opts WebMCPOptions) *http.Client {
 		if cp.Timeout == 0 {
 			cp.Timeout = 25 * time.Second
 		}
-		return &cp
+		return &cp, nil
 	}
 
-	base := p.clientForProvider(vault.ProviderEntry{})
+	base, err := p.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		return nil, err
+	}
 	var tr *http.Transport
 	if base != nil {
 		if bt, ok := base.Transport.(*http.Transport); ok && bt != nil {
@@ -885,34 +1216,44 @@ func (p *Proxy) buildFetchHTTPClient(opts WebMCPOptions) *http.Client {
 		tr = http.DefaultTransport.(*http.Transport).Clone()
 	}
 
-	if !opts.AllowPrivateFetch && tr.Proxy == nil {
-		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			if len(ips) == 0 {
-				return nil, fmt.Errorf("no IP addresses resolved for %q", host)
-			}
-			for _, ip := range ips {
-				if isBlockedFetchIP(ip) {
-					return nil, fmt.Errorf("blocked private or loopback address %s", ip)
+	if !opts.AllowPrivateFetch {
+		if rawProxy == "" && tr.Proxy == nil {
+			// Direct connection: enforce DNS-resolved IP check at dial time to stop DNS rebinding.
+			dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+			tr.DialContext = func(dialCtx context.Context, network, addr string) (net.Conn, error) {
+				host, port, err := net.SplitHostPort(addr)
+				if err != nil {
+					return nil, err
 				}
+				ips, err := net.DefaultResolver.LookupNetIP(dialCtx, "ip", host)
+				if err != nil {
+					return nil, err
+				}
+				if len(ips) == 0 {
+					return nil, fmt.Errorf("no IP addresses resolved for %q", host)
+				}
+				for _, ip := range ips {
+					if isBlockedFetchIP(ip) {
+						return nil, fmt.Errorf("blocked private or loopback address %s", ip)
+					}
+				}
+				return dialer.DialContext(dialCtx, network, net.JoinHostPort(ips[0].String(), port))
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		} else if proxyScheme == "http" || proxyScheme == "https" {
+			// HTTP/HTTPS proxy: preserve proxy transport and verify target DNS separately
+			// without blocking loopback proxy addresses like 127.0.0.1:7890.
+			if err := validateHostDNS(ctx, targetURL); err != nil {
+				return nil, err
+			}
 		}
+		// For socks5/socks5h proxies: preserve the SOCKS5 DialContext untouched!
 	}
 
 	return &http.Client{
 		Transport:     tr,
 		Timeout:       25 * time.Second,
 		CheckRedirect: checkRedirect,
-	}
+	}, nil
 }
 
 func validateFetchURL(rawURL string, allowPrivate bool) (*url.URL, error) {
@@ -931,11 +1272,14 @@ func validateFetchURL(rawURL string, allowPrivate bool) (*url.URL, error) {
 	if allowPrivate {
 		return u, nil
 	}
-	lowerHost := strings.ToLower(host)
+	lowerHost := strings.TrimRight(strings.ToLower(host), ".")
+	if lowerHost == "" {
+		return nil, errors.New("url hostname is required")
+	}
 	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") || lowerHost == "ip6-localhost" {
 		return nil, fmt.Errorf("blocked loopback host %q", host)
 	}
-	if ip, err := netip.ParseAddr(host); err == nil {
+	if ip, err := netip.ParseAddr(lowerHost); err == nil {
 		if isBlockedFetchIP(ip) {
 			return nil, fmt.Errorf("blocked private or loopback address %s", ip)
 		}
@@ -998,18 +1342,21 @@ func stripHTMLToText(s string) string {
 
 func (p *Proxy) runAcademicSearch(ctx context.Context, query, source string, maxRes int) ([]academicPaperResult, string, error) {
 	opts := p.getWebMCPOptions()
-	client := p.webHTTPClient(opts, 25*time.Second)
+	client, err := p.webHTTPClient(opts, 25*time.Second)
+	if err != nil {
+		return nil, "proxy", err
+	}
 
 	runOne := func(src string) ([]academicPaperResult, error) {
 		switch src {
 		case "openalex":
-			return searchOpenAlex(ctx, client, firstStringOr(opts.OpenAlexEndpoint, defaultOpenAlexEndpoint), query, maxRes)
+			return searchOpenAlex(ctx, client, firstStringOr(opts.OpenAlexEndpoint, defaultOpenAlexEndpoint), opts.OpenAlexAPIKey, opts.PoliteEmail, query, maxRes)
 		case "arxiv":
 			return searchArxiv(ctx, client, firstStringOr(opts.ArxivEndpoint, defaultArxivEndpoint), query, maxRes)
 		case "crossref":
-			return searchCrossref(ctx, client, firstStringOr(opts.CrossrefEndpoint, defaultCrossrefEndpoint), query, maxRes)
+			return searchCrossref(ctx, client, firstStringOr(opts.CrossrefEndpoint, defaultCrossrefEndpoint), opts.PoliteEmail, query, maxRes)
 		case "semantic_scholar":
-			return searchSemanticScholar(ctx, client, firstStringOr(opts.SemanticEndpoint, defaultSemanticEndpoint), query, maxRes)
+			return searchSemanticScholar(ctx, client, firstStringOr(opts.SemanticEndpoint, defaultSemanticEndpoint), opts.SemanticScholarAPIKey, query, maxRes)
 		default:
 			return nil, fmt.Errorf("unsupported academic source %q", src)
 		}
@@ -1037,11 +1384,25 @@ func (p *Proxy) runAcademicSearch(ctx context.Context, query, source string, max
 	return []academicPaperResult{}, "auto", nil
 }
 
-func searchOpenAlex(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]academicPaperResult, error) {
-	u, err := appendQueryParams(endpoint, map[string]string{
+func politeAcademicUA(mailto string) string {
+	if m := strings.TrimSpace(mailto); m != "" {
+		return fmt.Sprintf("%s (mailto:%s)", webMCPUserAgent, m)
+	}
+	return webMCPUserAgent
+}
+
+func searchOpenAlex(ctx context.Context, client *http.Client, endpoint, apiKey, mailto, query string, maxRes int) ([]academicPaperResult, error) {
+	params := map[string]string{
 		"search":   query,
 		"per-page": strconv.Itoa(maxRes),
-	})
+	}
+	if m := strings.TrimSpace(mailto); m != "" {
+		params["mailto"] = m
+	}
+	if k := strings.TrimSpace(apiKey); k != "" {
+		params["api_key"] = k
+	}
+	u, err := appendQueryParams(endpoint, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,7 +1410,7 @@ func searchOpenAlex(ctx context.Context, client *http.Client, endpoint, query st
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", webMCPUserAgent)
+	req.Header.Set("User-Agent", politeAcademicUA(mailto))
 	req.Header.Set("Accept", "application/json")
 
 	var doc struct {
@@ -1156,9 +1517,29 @@ type arxivFeed struct {
 	} `xml:"entry"`
 }
 
+func sanitizeArxivQuery(query string) string {
+	q := strings.ReplaceAll(query, "\r", " ")
+	q = strings.ReplaceAll(q, "\n", " ")
+	q = strings.ReplaceAll(q, `"`, " ")
+	q = strings.ReplaceAll(q, "(", " ")
+	q = strings.ReplaceAll(q, ")", " ")
+	terms := strings.Fields(q)
+	if len(terms) == 0 {
+		return ""
+	}
+	for i, term := range terms {
+		terms[i] = "all:" + term
+	}
+	return strings.Join(terms, " AND ")
+}
+
 func searchArxiv(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]academicPaperResult, error) {
+	sq := sanitizeArxivQuery(query)
+	if sq == "" {
+		return nil, errors.New("arxiv query is empty")
+	}
 	u, err := appendQueryParams(endpoint, map[string]string{
-		"search_query": "all:" + query,
+		"search_query": sq,
 		"start":        "0",
 		"max_results":  strconv.Itoa(maxRes),
 	})
@@ -1171,7 +1552,7 @@ func searchArxiv(ctx context.Context, client *http.Client, endpoint, query strin
 	}
 	req.Header.Set("User-Agent", webMCPUserAgent)
 
-	resp, err := client.Do(req)
+	resp, err := doWith429Backoff(client, req)
 	if err != nil {
 		return nil, err
 	}
@@ -1228,11 +1609,15 @@ func searchArxiv(ctx context.Context, client *http.Client, endpoint, query strin
 	return out, nil
 }
 
-func searchCrossref(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]academicPaperResult, error) {
-	u, err := appendQueryParams(endpoint, map[string]string{
+func searchCrossref(ctx context.Context, client *http.Client, endpoint, mailto, query string, maxRes int) ([]academicPaperResult, error) {
+	params := map[string]string{
 		"query": query,
 		"rows":  strconv.Itoa(maxRes),
-	})
+	}
+	if m := strings.TrimSpace(mailto); m != "" {
+		params["mailto"] = m
+	}
+	u, err := appendQueryParams(endpoint, params)
 	if err != nil {
 		return nil, err
 	}
@@ -1240,7 +1625,7 @@ func searchCrossref(ctx context.Context, client *http.Client, endpoint, query st
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", webMCPUserAgent)
+	req.Header.Set("User-Agent", politeAcademicUA(mailto))
 	req.Header.Set("Accept", "application/json")
 
 	var doc struct {
@@ -1315,7 +1700,7 @@ func searchCrossref(ctx context.Context, client *http.Client, endpoint, query st
 	return out, nil
 }
 
-func searchSemanticScholar(ctx context.Context, client *http.Client, endpoint, query string, maxRes int) ([]academicPaperResult, error) {
+func searchSemanticScholar(ctx context.Context, client *http.Client, endpoint, apiKey, query string, maxRes int) ([]academicPaperResult, error) {
 	u, err := appendQueryParams(endpoint, map[string]string{
 		"query":  query,
 		"limit":  strconv.Itoa(maxRes),
@@ -1330,6 +1715,9 @@ func searchSemanticScholar(ctx context.Context, client *http.Client, endpoint, q
 	}
 	req.Header.Set("User-Agent", webMCPUserAgent)
 	req.Header.Set("Accept", "application/json")
+	if k := strings.TrimSpace(apiKey); k != "" {
+		req.Header.Set("x-api-key", k)
+	}
 
 	var doc struct {
 		Data []struct {
@@ -1384,8 +1772,38 @@ func searchSemanticScholar(ctx context.Context, client *http.Client, endpoint, q
 	return out, nil
 }
 
-func doJSONRequest(client *http.Client, req *http.Request, dst any) error {
+func doWith429Backoff(client *http.Client, req *http.Request) (*http.Response, error) {
 	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusTooManyRequests || req.Method != http.MethodGet {
+		return resp, nil
+	}
+	delay := 300 * time.Millisecond
+	if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+		if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
+			delay = time.Duration(secs) * time.Second
+			if delay > 2*time.Second {
+				delay = 2 * time.Second
+			}
+		}
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-timer.C:
+	}
+	return client.Do(req.Clone(req.Context()))
+}
+
+func doJSONRequest(client *http.Client, req *http.Request, dst any) error {
+	resp, err := doWith429Backoff(client, req)
 	if err != nil {
 		return err
 	}

@@ -669,3 +669,257 @@ func TestStoreCloudQueueCRUDAndSnapshotReset(t *testing.T) {
 	}
 }
 
+func TestNodeEventNoAmplification_WS_And_SSE(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := OpenStore(StoreOptions{DBPath: filepath.Join(tmp, "t.db"), NodeID: "ed25519:n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	hub := NewHub(st, HubOptions{})
+	defer hub.Close()
+
+	s1, _ := st.CreateSession(Session{WorkspaceID: "ws1", Title: "S1"})
+	s2, _ := st.CreateSession(Session{WorkspaceID: "ws1", Title: "S2"})
+	s3, _ := st.CreateSession(Session{WorkspaceID: "ws1", Title: "S3"})
+
+	// Direct hub subscriber check: session-specific subscribers must NOT receive _node events.
+	subS1, _ := hub.Subscribe(s1.SessionID, 0)
+	defer subS1.Cancel()
+	subNode, _ := hub.Subscribe(NodeSessionID, 0)
+	defer subNode.Cancel()
+	subAll, _ := hub.Subscribe("*", 0)
+	defer subAll.Cancel()
+
+	_, _ = hub.Publish(NodeSessionID, "", "", EventSessionUpdated, map[string]any{"marker": "once"})
+	select {
+	case ev := <-subNode.Live:
+		if ev.SessionID != NodeSessionID {
+			t.Fatalf("unexpected node event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for _node event on NodeSessionID subscriber")
+	}
+	select {
+	case ev := <-subAll.Live:
+		if ev.SessionID != NodeSessionID {
+			t.Fatalf("unexpected wildcard event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for _node event on wildcard subscriber")
+	}
+	select {
+	case ev := <-subS1.Live:
+		t.Fatalf("session-specific subscriber must NOT receive _node event, got %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Transport WS & SSE: subscribe to 3 sessions, publish 1 _node event -> exactly 1 delivery on each.
+	tr := NewTransport(hub, func(context.Context, string, ClientFrame) (any, error) { return nil, nil })
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/ws", func(w http.ResponseWriter, r *http.Request) { tr.ServeWS(w, r, "dev1") })
+	mux.HandleFunc("/api/v1/events/sse", tr.ServeSSE)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws", nil)
+	if err != nil {
+		t.Fatalf("WS dial: %v", err)
+	}
+	defer conn.CloseNow()
+	for _, s := range []*Session{s1, s2, s3} {
+		_ = wsjson.Write(ctx, conn, map[string]any{"id": "sub_" + s.SessionID, "method": "session.subscribe", "params": map[string]any{"session_id": s.SessionID, "last_seq": 0}})
+		var ack map[string]any
+		if err := wsjson.Read(ctx, conn, &ack); err != nil {
+			t.Fatalf("read sub ack: %v", err)
+		}
+	}
+
+	sseCtx, sseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer sseCancel()
+	sseURL := srv.URL + "/api/v1/events/sse?sessions=" + s1.SessionID + ":0," + s2.SessionID + ":0," + s3.SessionID + ":0"
+	sseResp, err := http.DefaultClient.Do(mustNewReq(sseCtx, http.MethodGet, sseURL))
+	if err != nil {
+		t.Fatalf("SSE open: %v", err)
+	}
+	defer sseResp.Body.Close()
+
+	time.Sleep(50 * time.Millisecond)
+	_, _ = hub.Publish(NodeSessionID, "", "", EventSessionUpdated, map[string]any{"marker": "single"})
+	// Follow with a session event so we can detect any duplicate _node event delivered before it.
+	_, _ = hub.Publish(s1.SessionID, "t1", "", EventMessageCompleted, map[string]any{"text": "sentinel"})
+
+	wsNodeCount := 0
+	for {
+		var env EventEnvelope
+		if err := wsjson.Read(ctx, conn, &env); err != nil {
+			t.Fatalf("WS read: %v", err)
+		}
+		if env.SessionID == NodeSessionID && env.Type == EventSessionUpdated {
+			wsNodeCount++
+		}
+		if env.SessionID == s1.SessionID && env.Type == EventMessageCompleted {
+			break
+		}
+	}
+	if wsNodeCount != 1 {
+		t.Fatalf("expected exactly 1 _node event over WS across 3 sessions, got %d", wsNodeCount)
+	}
+
+	sseNodeCount := 0
+	sc := bufio.NewScanner(sseResp.Body)
+	for sc.Scan() {
+		line := sc.Text()
+		if strings.HasPrefix(line, "data: ") {
+			var env EventEnvelope
+			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &env) == nil {
+				if env.SessionID == NodeSessionID && env.Type == EventSessionUpdated {
+					sseNodeCount++
+				}
+				if env.SessionID == s1.SessionID && env.Type == EventMessageCompleted {
+					break
+				}
+			}
+		}
+	}
+	if sseNodeCount != 1 {
+		t.Fatalf("expected exactly 1 _node event over SSE across 3 sessions, got %d", sseNodeCount)
+	}
+
+	// Verify after_seq alias works on ServeSSE.
+	_, _ = hub.Publish(s2.SessionID, "t2", "", EventMessageCompleted, map[string]any{"text": "first"})
+	_, _ = hub.Publish(s2.SessionID, "t2", "", EventMessageCompleted, map[string]any{"text": "second"})
+	afterCtx, afterCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer afterCancel()
+	afterResp, err := http.DefaultClient.Do(mustNewReq(afterCtx, http.MethodGet, srv.URL+"/api/v1/events/sse?session_id="+s2.SessionID+"&after_seq=1"))
+	if err != nil {
+		t.Fatalf("SSE after_seq: %v", err)
+	}
+	defer afterResp.Body.Close()
+	asc := bufio.NewScanner(afterResp.Body)
+	var firstReplayID string
+	for asc.Scan() {
+		line := asc.Text()
+		if strings.HasPrefix(line, "id: ") {
+			firstReplayID = strings.TrimPrefix(line, "id: ")
+			break
+		}
+	}
+	if firstReplayID != s2.SessionID+":2" {
+		t.Fatalf("expected SSE after_seq=1 to replay seq 2 first, got %q", firstReplayID)
+	}
+}
+
+func mustNewReq(ctx context.Context, method, url string) *http.Request {
+	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+	if err != nil {
+		panic(err)
+	}
+	return req
+}
+
+type codedTestError struct {
+	code int
+	msg  string
+}
+
+func (e codedTestError) Error() string   { return e.msg }
+func (e codedTestError) HTTPStatus() int { return e.code }
+
+func TestServeRPCStatusCodes(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := OpenStore(StoreOptions{DBPath: filepath.Join(tmp, "t.db"), NodeID: "ed25519:n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	hub := NewHub(st, HubOptions{})
+	defer hub.Close()
+
+	tr := NewTransport(hub, func(_ context.Context, _ string, frame ClientFrame) (any, error) {
+		switch frame.Method {
+		case "not_found":
+			return nil, ErrSessionNotFound
+		case "conflict":
+			return nil, codedTestError{code: http.StatusConflict, msg: "busy"}
+		case "internal":
+			return nil, bytes.ErrTooLarge // unused; use explicit message below
+		default:
+			if frame.Method == "sqlite_err" {
+				return nil, codedTestError{code: http.StatusInternalServerError, msg: "db fail"}
+			}
+			return nil, codedTestError{code: http.StatusBadRequest, msg: "bad input"}
+		}
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { tr.ServeRPC(w, r, "dev1") }))
+	defer srv.Close()
+
+	for method, want := range map[string]int{
+		"not_found":  http.StatusNotFound,
+		"conflict":   http.StatusConflict,
+		"sqlite_err": http.StatusInternalServerError,
+		"bad":        http.StatusBadRequest,
+	} {
+		resp, err := http.Post(srv.URL, "application/json", strings.NewReader(`{"id":"1","method":"`+method+`"}`))
+		if err != nil {
+			t.Fatalf("post %s: %v", method, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("method %s: got status %d want %d", method, resp.StatusCode, want)
+		}
+	}
+}
+
+func TestPendingApprovalMetadataPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := OpenStore(StoreOptions{DBPath: filepath.Join(tmp, "t.db"), NodeID: "ed25519:n1"})
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer st.Close()
+	hub := NewHub(st, HubOptions{})
+	defer hub.Close()
+
+	sess, _ := st.CreateSession(Session{WorkspaceID: "ws1", Title: "Meta test"})
+	in := PendingApproval{
+		ApprovalID:       "apr_meta_1",
+		SessionID:        sess.SessionID,
+		TurnID:           "trn_1",
+		Kind:             "user_input",
+		RiskLevel:        "L0",
+		Title:            "Pick target env",
+		CallID:           "call_42",
+		MCPArgs:          map[string]any{"env": "staging"},
+		Rationale:        "Needs confirmation",
+		AllowedDecisions: []string{"allow_once", "deny"},
+		Questions: []map[string]any{
+			{"id": "q1", "question": "Which env?", "isOther": true, "options": []map[string]any{{"label": "staging"}}},
+		},
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+	}
+	if err := st.SavePendingApproval(in); err != nil {
+		t.Fatalf("SavePendingApproval: %v", err)
+	}
+	list, err := st.ListPendingApprovals(sess.SessionID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListPendingApprovals: %+v err=%v", list, err)
+	}
+	got := list[0]
+	if got.Title != "Pick target env" || got.CallID != "call_42" || got.Rationale != "Needs confirmation" || len(got.AllowedDecisions) != 2 || len(got.Questions) != 1 {
+		t.Fatalf("approval metadata lost: %+v", got)
+	}
+	if m, ok := got.MCPArgs.(map[string]any); !ok || m["env"] != "staging" {
+		t.Fatalf("mcp_args lost: %#v", got.MCPArgs)
+	}
+	// Verify snapshot_reset carries metadata cleanly.
+	snap, err := hub.buildSnapshotReset(sess.SessionID, 5)
+	if err != nil {
+		t.Fatalf("buildSnapshotReset: %v", err)
+	}
+	if !strings.Contains(string(snap.Payload), "Which env?") || !strings.Contains(string(snap.Payload), "Pick target env") {
+		t.Fatalf("snapshot_reset missing approval metadata: %s", string(snap.Payload))
+	}
+}

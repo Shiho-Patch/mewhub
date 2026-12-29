@@ -63,6 +63,12 @@ func isSyntheticOrPrimaryAgent(rec protocol.AgentRecord) bool {
 			return true
 		}
 	}
+	if strings.HasPrefix(id, "call_") {
+		switch strings.ToLower(strings.TrimSpace(rec.Name)) {
+		case "wait", "close_agent", "send_input", "list_agents":
+			return true
+		}
+	}
 	return false
 }
 
@@ -72,8 +78,18 @@ func (s *Server) upsertAgent(rec protocol.AgentRecord, eventType string) protoco
 		rec.StartedAt = now
 	}
 	rec.UpdatedAt = now
-	if !isActiveAgentStatus(rec.Status) && rec.CompletedAt == 0 {
-		rec.CompletedAt = now
+	if isActiveAgentStatus(rec.Status) {
+		rec.CompletedAt = 0
+	} else {
+		if rec.CompletedAt == 0 || rec.CompletedAt < rec.StartedAt {
+			rec.CompletedAt = now
+		}
+		if rec.CompletedAt < rec.StartedAt {
+			rec.CompletedAt = rec.StartedAt
+		}
+		if rec.UpdatedAt < rec.CompletedAt {
+			rec.UpdatedAt = rec.CompletedAt
+		}
 	}
 
 	s.agentsMu.Lock()
@@ -181,8 +197,21 @@ func (s *Server) trackAgentEventFromEngine(sessionID, turnID, itemID, evType str
 		rec.ReasoningEffort = v
 	}
 	rec.UpdatedAt = now
-	if !isActiveAgentStatus(rec.Status) && rec.CompletedAt == 0 {
-		rec.CompletedAt = now
+	if isActiveAgentStatus(rec.Status) {
+		rec.CompletedAt = 0
+	} else {
+		if ct := int64FromAny(payload["completed_at"]); ct > 0 {
+			rec.CompletedAt = ct
+		}
+		if rec.CompletedAt == 0 || rec.CompletedAt < rec.StartedAt {
+			rec.CompletedAt = now
+		}
+		if rec.CompletedAt < rec.StartedAt {
+			rec.CompletedAt = rec.StartedAt
+		}
+		if rec.UpdatedAt < rec.CompletedAt {
+			rec.UpdatedAt = rec.CompletedAt
+		}
 	}
 	cp := rec
 	s.agents[sessionID][agentID] = &cp
@@ -296,10 +325,21 @@ func (s *Server) reconstructAgentsFromStore(sessionID string) map[string]*protoc
 		} else {
 			rec.UpdatedAt = ev.TSMs
 		}
-		if ct := int64FromAny(p["completed_at"]); ct > 0 {
-			rec.CompletedAt = ct
-		} else if !isActiveAgentStatus(rec.Status) && rec.CompletedAt == 0 {
-			rec.CompletedAt = ev.TSMs
+		if isActiveAgentStatus(rec.Status) {
+			rec.CompletedAt = 0
+		} else {
+			if ct := int64FromAny(p["completed_at"]); ct > 0 {
+				rec.CompletedAt = ct
+			}
+			if rec.CompletedAt == 0 || rec.CompletedAt < rec.StartedAt {
+				rec.CompletedAt = ev.TSMs
+			}
+			if rec.CompletedAt < rec.StartedAt {
+				rec.CompletedAt = rec.StartedAt
+			}
+			if rec.UpdatedAt < rec.CompletedAt {
+				rec.UpdatedAt = rec.CompletedAt
+			}
 		}
 	}
 	return rebuilt
@@ -720,6 +760,21 @@ func (s *Server) handleListSessionAgents(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	agents, active, total := s.listSessionAgents(sid)
+	if filterAID := strings.TrimSpace(r.URL.Query().Get("agent_id")); filterAID != "" {
+		filtered := make([]protocol.AgentRecord, 0, 1)
+		filteredActive := 0
+		for _, a := range agents {
+			if a.AgentID == filterAID {
+				filtered = append(filtered, a)
+				if isActiveAgentStatus(a.Status) {
+					filteredActive++
+				}
+			}
+		}
+		agents = filtered
+		active = filteredActive
+		total = len(filtered)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agents":         agents,
 		"active_count":   active,
@@ -760,18 +815,31 @@ func (s *Server) handleGetSessionAgentEvents(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	isPrimary := aid == "coder" || aid == "agent_main"
+	seenEventIDs := make(map[string]struct{}, len(evs))
 	filtered := []protocol.EventEnvelope{}
 	for _, ev := range evs {
+		if ev.EventID != "" {
+			if _, dup := seenEventIDs[ev.EventID]; dup {
+				continue
+			}
+		}
 		var meta struct {
 			AgentID string `json:"agent_id"`
 		}
 		_ = json.Unmarshal(ev.Payload, &meta)
 		if ev.ItemID == aid || meta.AgentID == aid {
+			if ev.EventID != "" {
+				seenEventIDs[ev.EventID] = struct{}{}
+			}
 			filtered = append(filtered, ev)
 			continue
 		}
-		if isPrimary && rec.TurnID != "" && ev.TurnID == rec.TurnID &&
+		// Never leak sub-agent-scoped events (non-empty meta.AgentID) into the primary agent timeline.
+		if isPrimary && meta.AgentID == "" && rec.TurnID != "" && ev.TurnID == rec.TurnID &&
 			(strings.HasPrefix(ev.Type, "reasoning.") || strings.HasPrefix(ev.Type, "tool.") || strings.HasPrefix(ev.Type, "message.")) {
+			if ev.EventID != "" {
+				seenEventIDs[ev.EventID] = struct{}{}
+			}
 			filtered = append(filtered, ev)
 		}
 	}

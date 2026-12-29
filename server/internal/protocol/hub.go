@@ -394,7 +394,7 @@ func (h *Hub) broadcast(env EventEnvelope) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for _, sub := range h.subs {
-		if sub.sessionID == "*" || sub.sessionID == env.SessionID || env.SessionID == NodeSessionID {
+		if sub.sessionID == "*" || sub.sessionID == env.SessionID {
 			select {
 			case sub.ch <- env:
 			default:

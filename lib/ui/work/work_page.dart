@@ -91,6 +91,7 @@ class _WorkPageState extends State<WorkPage> {
   bool _branchesLoaded = false;
   bool _branchSwitching = false;
   int _attachmentSeq = 0;
+  WorkReasoningEffort? _effortBeforeUltra;
 
   @override
   void dispose() {
@@ -724,12 +725,23 @@ class _WorkPageState extends State<WorkPage> {
     );
     if (confirmed != true || !mounted) return;
     try {
-      await controller.undoLastTurn(revertFiles: revertFiles);
+      final res = await controller.undoLastTurn(revertFiles: revertFiles);
+      final nativeReverted = res['native_reverted'];
       if (mounted) {
-        toast(
-          context,
-          revertFiles ? t('已撤销上一轮并回滚文件快照', 'Reverted turn and files') : t('已撤销上一轮对话', 'Reverted last turn'),
-        );
+        if (nativeReverted == false) {
+          toast(
+            context,
+            t(
+              '当前无运行中的工作进程，仅回滚本地记录（未触发引擎原生撤销）',
+              'No active worker running; local history reverted without native engine undo',
+            ),
+          );
+        } else {
+          toast(
+            context,
+            revertFiles ? t('已撤销上一轮并回滚文件快照', 'Reverted turn and files') : t('已撤销上一轮对话', 'Reverted last turn'),
+          );
+        }
       }
     } catch (e) {
       if (mounted) toast(context, '$e', error: true);
@@ -803,8 +815,16 @@ class _WorkPageState extends State<WorkPage> {
         }
         if (mounted) toast(context, t('正在压缩 ${engine.shortName} 上下文…', 'Compacting ${engine.shortName} context…'));
         try {
-          await target.compactContext();
-          if (mounted) toast(context, t('${engine.shortName} 上下文已压缩', '${engine.shortName} context compacted'));
+          final res = await target.compactContext();
+          if (mounted) {
+            final isFallback = (res['mode']?.toString() ?? '').trim().toLowerCase() == 'turn_fallback';
+            toast(
+              context,
+              isFallback
+                  ? t('已发送上下文压缩指令（当前引擎使用轮次回退）', 'Compaction dispatched via turn fallback')
+                  : t('${engine.shortName} 上下文已压缩', '${engine.shortName} context compacted'),
+            );
+          }
         } catch (e) {
           if (mounted) toast(context, '$e', error: true);
         }
@@ -817,17 +837,24 @@ class _WorkPageState extends State<WorkPage> {
             if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
             return;
           }
+          await target.updateApprovalPolicy(WorkApprovalPolicy.plan);
           await target.sendTurn(
             'Draft a clear step-by-step implementation plan before making any code edits:\n\n${invocation.args}',
+            approvalPolicy: WorkApprovalPolicy.plan,
           );
           _toastControllerError(target);
         } else {
           if (controller != null) {
             await controller.updateApprovalPolicy(WorkApprovalPolicy.plan);
+            final hasErr = controller.lastError?.isNotEmpty ?? false;
+            _toastControllerError(controller);
+            if (!hasErr && mounted) {
+              toast(context, t('已切换为规划 (Plan) 模式', 'Switched to Plan mode'));
+            }
           } else if (node != null) {
             await work.saveNode(node.copyWith(defaultApprovalPolicy: WorkApprovalPolicy.plan));
+            if (mounted) toast(context, t('已切换为规划 (Plan) 模式', 'Switched to Plan mode'));
           }
-          if (mounted) toast(context, t('已切换为规划 (Plan) 模式', 'Switched to Plan mode'));
         }
       case WorkSlashCommandId.init:
         final target = await _ensureActiveController(work);
@@ -910,10 +937,8 @@ class _WorkPageState extends State<WorkPage> {
           return;
         }
         try {
-          final forked = await work.forkSession(controller.session.id);
-          if (invocation.args.isNotEmpty) {
-            await forked.rename(invocation.args);
-          }
+          final desiredTitle = invocation.args.trim();
+          await work.forkSession(controller.session.id, title: desiredTitle.isEmpty ? null : desiredTitle);
           if (mounted) toast(context, t('已分叉创建新任务', 'Forked task session'));
         } catch (e) {
           if (mounted) toast(context, '$e', error: true);
@@ -935,9 +960,26 @@ class _WorkPageState extends State<WorkPage> {
             if (mounted) toast(context, t('请先连接一个远端工作节点', 'Please connect a remote work node first'), error: true);
             return;
           }
+          final cmdText = invocation.args.trim();
           try {
-            await target.runShellCommand(invocation.args.trim());
-            if (mounted) toast(context, t('已运行：${invocation.args.trim()}', 'Ran: ${invocation.args.trim()}'));
+            final res = await target.runShellCommand(cmdText);
+            if (mounted) {
+              final rawExit = res['exit_code'] ?? res['exitCode'];
+              final exitCode = rawExit is num ? rawExit.toInt() : (rawExit == null ? null : int.tryParse('$rawExit'));
+              final statusStr = (res['status']?.toString() ?? '').trim().toLowerCase();
+              final failed = (exitCode != null && exitCode != 0) || statusStr == 'failed' || statusStr == 'error';
+              if (failed) {
+                toast(
+                  context,
+                  exitCode != null
+                      ? t('命令执行失败 (exit $exitCode)：$cmdText', 'Command failed (exit $exitCode): $cmdText')
+                      : t('命令执行失败：$cmdText', 'Command failed: $cmdText'),
+                  error: true,
+                );
+              } else {
+                toast(context, t('已运行：$cmdText', 'Ran: $cmdText'));
+              }
+            }
           } catch (e) {
             if (mounted) toast(context, '$e', error: true);
           }
@@ -1031,14 +1073,32 @@ class _WorkPageState extends State<WorkPage> {
           return;
         }
         final effort = WorkReasoningEffort.fromWire(raw);
+        if (!effort.isUltra) _effortBeforeUltra = effort;
         await _updateReasoningEffort(work, controller, node, effort);
-        if (mounted) toast(context, effort.label);
+        if (controller == null || (controller.lastError?.isEmpty ?? true)) {
+          if (mounted) toast(context, effort.label);
+        }
       case WorkVisualCompatTarget.approvalPolicy:
         if (node == null) return;
         final raw = invocation.args.trim().toLowerCase();
-        if (raw.isEmpty) {
+        const validPolicies = {
+          'plan',
+          'ask',
+          'auto',
+          'auto_low_risk',
+          'auto-low-risk',
+          'full_bypass',
+          'full-bypass',
+          'bypass',
+          'yolo',
+        };
+        if (raw.isEmpty || !validPolicies.contains(raw)) {
           if (mounted) {
-            toast(context, t('可选策略：plan / ask / auto / full_bypass', 'Policies: plan / ask / auto / full_bypass'));
+            toast(
+              context,
+              t('可选策略：plan / ask / auto / full_bypass', 'Policies: plan / ask / auto / full_bypass'),
+              error: raw.isNotEmpty,
+            );
           }
           return;
         }
@@ -1055,17 +1115,26 @@ class _WorkPageState extends State<WorkPage> {
         }
         if (controller != null) {
           await controller.updateApprovalPolicy(policy);
+          final hasErr = controller.lastError?.isNotEmpty ?? false;
+          _toastControllerError(controller);
+          if (!hasErr && mounted) toast(context, policy.wire);
         } else {
           await work.saveNode(node.copyWith(defaultApprovalPolicy: policy));
+          if (mounted) toast(context, policy.wire);
         }
-        if (mounted) toast(context, policy.wire);
       case WorkVisualCompatTarget.executionTier:
         if (node == null) return;
         final raw = invocation.args.trim().toLowerCase();
         final turnOff = raw == 'standard' || raw == 'off' || raw == 'false';
-        final nextEffort = turnOff ? WorkReasoningEffort.high : WorkReasoningEffort.ultra;
+        final currentEffort = controller?.session.reasoningEffort ?? node.defaultReasoningEffort;
+        if (!turnOff && !currentEffort.isUltra) {
+          _effortBeforeUltra = currentEffort;
+        }
+        final nextEffort = turnOff ? (_effortBeforeUltra ?? WorkReasoningEffort.high) : WorkReasoningEffort.ultra;
         await _updateReasoningEffort(work, controller, node, nextEffort);
-        if (mounted) toast(context, nextEffort.label);
+        if (controller == null || (controller.lastError?.isEmpty ?? true)) {
+          if (mounted) toast(context, nextEffort.label);
+        }
       case WorkVisualCompatTarget.skills:
         await _openSkillsManager(work, workspacePath);
       case WorkVisualCompatTarget.agents:
@@ -1148,7 +1217,7 @@ class _WorkPageState extends State<WorkPage> {
         isGitWorkspace ??
         (!isNoProject &&
             ((activeWs?.isGitRepo ?? false) || (controller?.session.gitBranch.trim().isNotEmpty ?? false)));
-    final effectiveWid = isNoProject ? '.' : workspaceId;
+    final effectiveWid = isNoProject ? '_none' : workspaceId;
     await showDiffReviewerSheet(
       context,
       files: files,
@@ -1156,11 +1225,37 @@ class _WorkPageState extends State<WorkPage> {
       onRevertHunk: transport == null
           ? null
           : (path, hunkIndex) => transport.revertHunk(effectiveWid, path: path, hunkIndex: hunkIndex),
-      onRefresh: transport == null ? null : () => transport.gitDiff(effectiveWid),
+      onRefresh: transport == null
+          ? null
+          : () async {
+              final latest = await transport.gitDiff(effectiveWid);
+              if (controller != null) {
+                unawaited(controller.refreshDiffs());
+              }
+              return latest;
+            },
       onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
       onOpenGitWorkflow: !effectiveIsGit ? null : () => unawaited(showGitWorkflowSheet(context, work, workspaceId)),
       onDownloadFile: node == null ? null : (path) => _downloadRemoteFile(context, work, node.id, effectiveWid, path),
     );
+  }
+
+  Future<void> _updateReasoningAndTier(
+    WorkAppState work,
+    WorkSessionController? controller,
+    WorkNode activeNode,
+    WorkReasoningEffort effort,
+    WorkExecutionTier tier,
+  ) async {
+    if (!effort.isUltra) {
+      _effortBeforeUltra = effort;
+    }
+    if (controller != null) {
+      await controller.updateReasoningEffortAndTier(reasoningEffort: effort, executionTier: tier);
+      _toastControllerError(controller);
+    } else {
+      await work.saveNode(activeNode.copyWith(defaultReasoningEffort: effort, defaultExecutionTier: tier));
+    }
   }
 
   Future<void> _updateReasoningEffort(
@@ -1168,35 +1263,7 @@ class _WorkPageState extends State<WorkPage> {
     WorkSessionController? controller,
     WorkNode activeNode,
     WorkReasoningEffort effort,
-  ) async {
-    if (controller != null) {
-      await controller.updateReasoningEffort(effort);
-    } else {
-      await work.saveNode(
-        activeNode.copyWith(defaultReasoningEffort: effort, defaultExecutionTier: effort.impliedExecutionTier),
-      );
-    }
-  }
-
-  Future<void> _updateExecutionTier(
-    WorkAppState work,
-    WorkSessionController? controller,
-    WorkNode activeNode,
-    WorkExecutionTier tier,
-  ) async {
-    if (controller != null) {
-      await controller.updateExecutionTier(tier);
-    } else {
-      await work.saveNode(
-        activeNode.copyWith(
-          defaultExecutionTier: tier,
-          defaultReasoningEffort: tier == WorkExecutionTier.ultra
-              ? WorkReasoningEffort.ultra
-              : WorkReasoningEffort.high,
-        ),
-      );
-    }
-  }
+  ) => _updateReasoningAndTier(work, controller, activeNode, effort, effort.impliedExecutionTier);
 
   Future<void> _openSkillsManager(WorkAppState work, String workspacePath) async {
     _dismissFocus();
@@ -1390,15 +1457,12 @@ class _WorkPageState extends State<WorkPage> {
     _dismissFocus();
     final node = work.activeNode;
     if (node == null || controller == null) return;
-    final transport = work.transportForNode(node.id);
     final workspaceId = controller.session.workspacePath;
-    var checkpoints = controller.checkpoints;
-    if (transport != null && transport.isConnected) {
-      try {
-        final git = await transport.gitStatus(workspaceId);
-        if (git.checkpoints.isNotEmpty) checkpoints = git.checkpoints;
-      } catch (_) {}
+    if (_isNoProjectPath(workspaceId)) {
+      toast(context, t('无项目临时模式不支持影子 Git 检查点', 'No-project scratch mode does not support Git checkpoints'));
+      return;
     }
+    final checkpoints = controller.checkpoints;
     if (!mounted) return;
     await showModalBottomSheet<void>(
       context: context,
@@ -1459,6 +1523,10 @@ class _WorkPageState extends State<WorkPage> {
     final transport = node == null ? null : work.transportForNode(node.id);
     if (transport == null || controller == null) {
       toast(context, t('节点离线，无法回滚检查点', 'Node offline; cannot rollback checkpoint'), error: true);
+      return;
+    }
+    if (_isNoProjectPath(controller.session.workspacePath)) {
+      toast(context, t('无项目临时模式不支持影子 Git 检查点', 'No-project scratch mode does not support Git checkpoints'));
       return;
     }
     final ok = await confirm(
@@ -1610,7 +1678,9 @@ class _WorkPageState extends State<WorkPage> {
                 subtitle: Text(t('不绑定 Git 仓库，适合快速问答与脚本', 'Standalone session without a Git repository')),
                 onTap: () {
                   Navigator.pop(ctx);
-                  unawaited(work.createSession(nodeId: node?.id, workspacePath: '_none'));
+                  if (node != null) {
+                    unawaited(_switchComposerWorkspace(work, node, '_none'));
+                  }
                 },
               ),
               for (final ws in workspaces)
@@ -1632,7 +1702,9 @@ class _WorkPageState extends State<WorkPage> {
                   ),
                   onTap: () {
                     Navigator.pop(ctx);
-                    unawaited(work.createSession(nodeId: node?.id, workspacePath: ws.id.isNotEmpty ? ws.id : ws.path));
+                    if (node != null) {
+                      unawaited(_switchComposerWorkspace(work, node, ws.id.isNotEmpty ? ws.id : ws.path));
+                    }
                   },
                 ),
               ListTile(
@@ -2127,7 +2199,14 @@ class _WorkPageState extends State<WorkPage> {
                     t('重命名工作任务', 'Rename work task'),
                     initial: controller.session.title,
                   );
-                  if (next != null && mounted) await controller.rename(next.trim());
+                  final trimmed = next?.trim() ?? '';
+                  if (trimmed.isNotEmpty && mounted) {
+                    try {
+                      await controller.rename(trimmed);
+                    } catch (e) {
+                      if (context.mounted) toast(context, '$e', error: true);
+                    }
+                  }
                 },
           onContextTap: () => unawaited(_showContextSheet(work, controller)),
           onPickNode: (rect) {
@@ -2189,7 +2268,7 @@ class _WorkPageState extends State<WorkPage> {
             work: work,
             controller: controller,
             node: activeNode,
-            workspaceId: isNoProject ? '.' : workspacePath,
+            workspaceId: isNoProject ? '_none' : workspacePath,
             isGitWorkspace: isGitWorkspace,
             diffs: diffs,
             terminalOutput: controller?.terminalOutput ?? '',
@@ -2305,7 +2384,7 @@ class _WorkPageState extends State<WorkPage> {
     final noticeKey = '${assessment.kind.name}:${assessment.serverVersion}:${assessment.cloudVersion}';
     final showVersionBanner =
         !showLiveUpdate && assessment.hasMismatch && !work.isVersionNoticeDismissed(activeNode.id, noticeKey);
-    final effectiveWid = isNoProject ? '.' : workspacePath;
+    final effectiveWid = isNoProject ? '_none' : workspacePath;
     final workspaceKey = activeWs != null && activeWs.id.isNotEmpty ? activeWs.id : workspacePath;
     final branchCacheKey = '${activeNode.id}|$workspaceKey';
     final hasKnownZeroBranches =
@@ -2441,7 +2520,7 @@ class _WorkPageState extends State<WorkPage> {
             child: MissionPlanPill(
               steps: planSteps,
               sessionState: sessionState,
-              startedAt: controller?.session.updatedAt,
+              startedAt: controller?.activeTurnStartedAt,
               onStop: isRunning && controller != null ? () => unawaited(_showKillSwitchSheet(work, controller)) : null,
             ),
           ),
@@ -2483,7 +2562,11 @@ class _WorkPageState extends State<WorkPage> {
           if (pendingApprovals.isNotEmpty && controller != null)
             MewReadableColumn(
               maxWidth: kReadableWorkMaxWidth,
-              child: ApprovalDock(approvals: pendingApprovals, onRespond: controller.respondApproval),
+              child: ApprovalDock(
+                approvals: pendingApprovals,
+                onRespond: controller.respondApproval,
+                errorLookup: () => controller.lastError,
+              ),
             ),
           MewReadableColumn(
             maxWidth: kReadableWorkMaxWidth,
@@ -2505,19 +2588,19 @@ class _WorkPageState extends State<WorkPage> {
               sendOnEnter: sendOnEnter,
               onSend: (text) => _sendPrompt(work, text),
               onKillSwitch: () => unawaited(_showKillSwitchSheet(work, controller)),
-              onReasoningChanged: (effort) => unawaited(_updateReasoningEffort(work, controller, activeNode, effort)),
-              onExecutionTierChanged: (tier) => unawaited(_updateExecutionTier(work, controller, activeNode, tier)),
+              onReasoningAndTierChanged: (effort, tier) =>
+                  unawaited(_updateReasoningAndTier(work, controller, activeNode, effort, tier)),
               onPickModel: () => unawaited(_pickModel(work, controller)),
               onFlushOutbox: controller == null ? null : () => unawaited(controller.flushOutbox()),
               onCancelOutbox: controller == null ? null : (id) => unawaited(controller.cancelQueuedCommand(id)),
               pendingAttachments: _pendingAttachments,
               onPickAttachment: isOnline ? () => unawaited(_pickComposerAttachment(work)) : null,
               onRemoveAttachment: _removePendingAttachment,
-              workspaceFiles: _workspaceFilesCacheKey == '${activeNode.id}|${isNoProject ? '.' : workspacePath}'
+              workspaceFiles: _workspaceFilesCacheKey == '${activeNode.id}|${isNoProject ? '_none' : workspacePath}'
                   ? _workspaceFiles
                   : const [],
               onRequestWorkspaceFiles: () =>
-                  unawaited(_requestWorkspaceFiles(work, activeNode, isNoProject ? '.' : workspacePath)),
+                  unawaited(_requestWorkspaceFiles(work, activeNode, isNoProject ? '_none' : workspacePath)),
               availableSkills: work.activeSkills,
               showWorkspaceBar: true,
               selectedWorkspaceId: isNoProject ? '_none' : workspaceKey,
@@ -2791,16 +2874,24 @@ class _WorkPageState extends State<WorkPage> {
     switch (block) {
       case _AgentGroupTimelineBlock(:final groupId, :final agents):
         final anyRunning = agents.any((a) => a.isActive);
+        final anyError = agents.any((a) {
+          final st = a.status.trim().toLowerCase();
+          return st == 'failed' || st == 'error';
+        });
         return buildSticky(
           summary: workAgentGroupSummary(agents),
           icon: Icons.hub_outlined,
           isRunning: anyRunning,
-          isError: false,
-          accentColor: anyRunning ? scheme.primary : scheme.onSurfaceVariant,
-          surfaceColor: anyRunning
+          isError: anyError,
+          accentColor: anyError ? scheme.error : (anyRunning ? scheme.primary : scheme.onSurfaceVariant),
+          surfaceColor: anyError
+              ? scheme.error.withValues(alpha: dark ? 0.11 : 0.06)
+              : anyRunning
               ? scheme.primary.withValues(alpha: dark ? 0.11 : 0.06)
               : mew.cardSurface.withValues(alpha: dark ? 0.78 : 0.88),
-          borderColor: anyRunning
+          borderColor: anyError
+              ? scheme.error.withValues(alpha: dark ? 0.36 : 0.28)
+              : anyRunning
               ? scheme.primary.withValues(alpha: dark ? 0.34 : 0.24)
               : mew.cardBorder.withValues(alpha: dark ? 0.82 : 0.90),
           expandedBody: WorkAgentGroupCard(
@@ -2974,8 +3065,14 @@ class _WorkPageState extends State<WorkPage> {
       request: entry.request,
       onOpenL3: controller == null
           ? null
-          : () =>
-                unawaited(showL3ApprovalSheet(context, request: entry.request, onRespond: controller.respondApproval)),
+          : () => unawaited(
+              showL3ApprovalSheet(
+                context,
+                request: entry.request,
+                onRespond: controller.respondApproval,
+                errorLookup: () => controller.lastError,
+              ),
+            ),
     ),
     DiffSummaryEntry() => WorkDiffSummaryCard(
       entry: entry,
@@ -3057,7 +3154,15 @@ class _WorkPageState extends State<WorkPage> {
                 onRevertHunk: transport == null
                     ? null
                     : (path, hunkIndex) => transport.revertHunk(workspaceId, path: path, hunkIndex: hunkIndex),
-                onRefresh: transport == null ? null : () => transport.gitDiff(workspaceId),
+                onRefresh: transport == null
+                    ? null
+                    : () async {
+                        final latest = await transport.gitDiff(workspaceId);
+                        if (controller != null) {
+                          unawaited(controller.refreshDiffs());
+                        }
+                        return latest;
+                      },
                 onSendReviewFeedback: (prompt) => _sendReviewFeedback(work, prompt),
                 onOpenGitWorkflow: !isGitWorkspace
                     ? null
@@ -3898,6 +4003,7 @@ class _ConnectionBanner extends StatelessWidget {
     final color = isError ? scheme.error : mew.warning;
     final label = switch (state) {
       WorkConnectionState.degradedSse => t('当前通过 SSE 降级通道连接，实时性略降', 'Connected via SSE fallback channel'),
+      WorkConnectionState.syncing => t('正在同步远端工作会话…', 'Syncing with remote node…'),
       WorkConnectionState.connecting ||
       WorkConnectionState.handshaking ||
       WorkConnectionState.reconnecting => t('正在重连远端工作节点…', 'Reconnecting to remote node…'),

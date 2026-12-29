@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -288,4 +289,196 @@ func TestBuiltinWebMCPSearchFetchAndAcademic(t *testing.T) {
 	if !strings.Contains(s2RR.Body.String(), "S2 Paper") || !strings.Contains(s2RR.Body.String(), "10.2000/s2") {
 		t.Fatalf("unexpected semantic_scholar output: %s", s2RR.Body.String())
 	}
+}
+
+func TestBuiltinWebMCPDDGLiteFallbackCharsetBatchAndSSRF(t *testing.T) {
+	var seenUA string
+	ddgHTMLBlocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUA = r.Header.Get("User-Agent")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`<html><form id="challenge-form"></form><script src="anomaly.js"></script></html>`))
+	}))
+	defer ddgHTMLBlocked.Close()
+
+	// Lite returns single-quoted, reversed-attribute links.
+	ddgLiteOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<table>
+			<tr><td><a href='https://example.org/lite' class='result-link'>Lite Hit</a></td></tr>
+			<tr><td class='result-snippet'>Lite snippet text.</td></tr>
+		</table>`))
+	}))
+	defer ddgLiteOK.Close()
+
+	ddgLiteBlocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`anomaly-modal`))
+	}))
+	defer ddgLiteBlocked.Close()
+
+	// Windows-1252 fetch response + oversized >4MiB fetch response.
+	win1252Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=windows-1252")
+		// 0x80 = Euro sign (€), 0x93/0x94 = smart quotes (“ ”)
+		_, _ = w.Write([]byte("<html><head><title>Price</title></head><body><p>\x8010 \x93ok\x94</p></body></html>"))
+	}))
+	defer win1252Srv.Close()
+
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte(strings.Repeat("x", maxWebFetchBodyBytes+64)))
+	}))
+	defer bigSrv.Close()
+
+	// arXiv 429 once then 200.
+	var arxivHits int
+	var arxivQuery string
+	arxivRetrySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arxivHits++
+		arxivQuery = r.URL.Query().Get("search_query")
+		if arxivHits == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "application/atom+xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/1</id><title>Retry OK</title><published>2026-01-01</published></entry></feed>`))
+	}))
+	defer arxivRetrySrv.Close()
+
+	store, tm, tok := seedVaultWithSearch(t, nil)
+	p := NewProxy(store, tm, "", nil)
+	p.SetWebMCPOptions(WebMCPOptions{
+		AllowPrivateFetch:      true,
+		DuckDuckGoEndpoint:     ddgHTMLBlocked.URL,
+		DuckDuckGoLiteEndpoint: ddgLiteOK.URL,
+		ArxivEndpoint:          arxivRetrySrv.URL,
+	})
+
+	// 1. DDG 202 falls back to Lite with MewHub UA (no Mozilla/5.0 spoofing).
+	ddgRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "web_search", "arguments": map[string]any{"query": "test"}},
+	})
+	if strings.Contains(seenUA, "Mozilla") || !strings.Contains(seenUA, "MewHubWebMCP") {
+		t.Fatalf("expected honest MewHub UA without Mozilla spoofing, got %q", seenUA)
+	}
+	if !strings.Contains(ddgRR.Body.String(), "duckduckgo_lite") || !strings.Contains(ddgRR.Body.String(), "https://example.org/lite") {
+		t.Fatalf("expected DDG Lite fallback result, got %s", ddgRR.Body.String())
+	}
+
+	// 2. Both DDG endpoints blocked -> actionable error message.
+	p.SetWebMCPOptions(WebMCPOptions{
+		DuckDuckGoEndpoint:     ddgHTMLBlocked.URL,
+		DuckDuckGoLiteEndpoint: ddgLiteBlocked.URL,
+	})
+	blockedRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"params": map[string]any{"name": "web_search", "arguments": map[string]any{"query": "test"}},
+	})
+	if !strings.Contains(blockedRR.Body.String(), "Tavily") || !strings.Contains(blockedRR.Body.String(), `"isError":true`) {
+		t.Fatalf("expected actionable search API guidance when DDG blocked, got %s", blockedRR.Body.String())
+	}
+
+	// 3. SSRF trailing-dot localhost blocked, and socks5h:// DialContext preserved.
+	if _, err := validateFetchURL("http://localhost./secret", false); err == nil {
+		t.Fatal("expected trailing-dot localhost. blocked by validateFetchURL")
+	}
+	p.SetDefaultUpstreamProxy("socks5h://127.0.0.1:1080")
+	socksBase, err := p.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		t.Fatalf("clientForProvider socks5h: %v", err)
+	}
+	socksFetchClient, err := p.buildFetchHTTPClient(t.Context(), WebMCPOptions{AllowPrivateFetch: false}, mustParseTestURL("https://example.com"))
+	if err != nil {
+		t.Fatalf("buildFetchHTTPClient socks5h: %v", err)
+	}
+	baseTr := socksBase.Transport.(*http.Transport)
+	fetchTr := socksFetchClient.Transport.(*http.Transport)
+	if fetchTr.DialContext == nil || fetchTr.Proxy != nil || baseTr.DialContext == nil {
+		t.Fatal("expected socks5h DialContext preserved and HTTP Proxy nil")
+	}
+	p.SetDefaultUpstreamProxy("")
+
+	// 4. Charset decoding (windows-1252) & body_truncated (>4 MiB).
+	p.SetWebMCPOptions(WebMCPOptions{AllowPrivateFetch: true, ArxivEndpoint: arxivRetrySrv.URL})
+	winRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": "web_fetch", "arguments": map[string]any{"url": win1252Srv.URL}},
+	})
+	if !strings.Contains(winRR.Body.String(), "€10") || !strings.Contains(winRR.Body.String(), "windows-1252") {
+		t.Fatalf("expected windows-1252 decoded Euro sign, got %s", winRR.Body.String())
+	}
+	bigRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+		"params": map[string]any{"name": "web_fetch", "arguments": map[string]any{"url": bigSrv.URL, "max_chars": 500}},
+	})
+	if !strings.Contains(bigRR.Body.String(), `\"body_truncated\": true`) {
+		t.Fatalf("expected body_truncated:true for >4MiB fetch, got %s", bigRR.Body.String())
+	}
+
+	// 5. MCP protocol negotiation, jsonrpc 2.0 validation, batch array, and trailing slash.
+	negRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 5, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2099-01-01"},
+	})
+	if !strings.Contains(negRR.Body.String(), `"protocolVersion":"2025-11-25"`) {
+		t.Fatalf("expected unsupported protocolVersion negotiated to 2025-11-25, got %s", negRR.Body.String())
+	}
+	echo618 := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 51, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-06-18"},
+	})
+	if !strings.Contains(echo618.Body.String(), `"protocolVersion":"2025-06-18"`) {
+		t.Fatalf("expected supported protocolVersion 2025-06-18 echoed, got %s", echo618.Body.String())
+	}
+	echo2026 := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 52, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2026-03-01"},
+	})
+	if !strings.Contains(echo2026.Body.String(), `"protocolVersion":"2026-03-01"`) {
+		t.Fatalf("expected valid 2026 protocolVersion 2026-03-01 echoed, got %s", echo2026.Body.String())
+	}
+	bad2026 := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 53, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2026-13-40"},
+	})
+	if !strings.Contains(bad2026.Body.String(), `"protocolVersion":"2025-11-25"`) {
+		t.Fatalf("expected invalid 2026-13-40 protocolVersion negotiated to 2025-11-25, got %s", bad2026.Body.String())
+	}
+	badVerRR := postMCP(t, p.Handler(), tok, map[string]any{"jsonrpc": "1.0", "id": 6, "method": "ping"})
+	if !strings.Contains(badVerRR.Body.String(), "-32600") {
+		t.Fatalf("expected -32600 for non-2.0 jsonrpc, got %s", badVerRR.Body.String())
+	}
+	batchReq := httptest.NewRequest(http.MethodPost, "/mcp/mewhub_web/", strings.NewReader(`[{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":7,"method":"ping"}]`))
+	batchReq.Header.Set("Authorization", "Bearer "+tok)
+	batchRec := httptest.NewRecorder()
+	p.Handler().ServeHTTP(batchRec, batchReq)
+	if batchRec.Code != http.StatusOK || !strings.HasPrefix(strings.TrimSpace(batchRec.Body.String()), "[") || !strings.Contains(batchRec.Body.String(), `"id":7`) {
+		t.Fatalf("unexpected trailing-slash batch MCP response: %d %s", batchRec.Code, batchRec.Body.String())
+	}
+	emptyBatchReq := httptest.NewRequest(http.MethodPost, "/mcp/mewhub_web", strings.NewReader(`[]`))
+	emptyBatchReq.Header.Set("Authorization", "Bearer "+tok)
+	emptyBatchRec := httptest.NewRecorder()
+	p.Handler().ServeHTTP(emptyBatchRec, emptyBatchReq)
+	if !strings.Contains(emptyBatchRec.Body.String(), "-32600") {
+		t.Fatalf("expected -32600 for empty batch, got %s", emptyBatchRec.Body.String())
+	}
+
+	// 6. arXiv escaping + 429 retry once.
+	axRR := postMCP(t, p.Handler(), tok, map[string]any{
+		"jsonrpc": "2.0", "id": 8, "method": "tools/call",
+		"params": map[string]any{"name": "academic_search", "arguments": map[string]any{"query": `"large (models)"`, "source": "arxiv"}},
+	})
+	if arxivHits != 2 || strings.ContainsAny(arxivQuery, `"()`) || !strings.Contains(axRR.Body.String(), "Retry OK") {
+		t.Fatalf("expected arXiv escaped query + 429 retry once, hits=%d q=%q body=%s", arxivHits, arxivQuery, axRR.Body.String())
+	}
+}
+
+func mustParseTestURL(raw string) *url.URL {
+	u, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return u
 }

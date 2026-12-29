@@ -849,9 +849,14 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         await work.togglePinSession(session.id);
       case _WorkSessionMenuAction.rename:
         final next = await promptText(context, t('重命名工作任务', 'Rename work task'), initial: session.title);
-        if (next != null && mounted) {
-          final ctrl = await work.openSession(session.id);
-          await ctrl.rename(next.trim());
+        final trimmed = next?.trim() ?? '';
+        if (trimmed.isNotEmpty && mounted) {
+          try {
+            final ctrl = await work.openSession(session.id);
+            await ctrl.rename(trimmed);
+          } catch (e) {
+            if (mounted) toast(context, '$e', error: true);
+          }
         }
       case _WorkSessionMenuAction.branch:
         await _promptBranchSession(work, session);

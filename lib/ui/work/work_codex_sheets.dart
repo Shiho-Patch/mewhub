@@ -471,19 +471,31 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
   }
 
   Future<void> _reload() async {
-    if (_reloading) return;
+    if (_reloading || _loading) return;
     setState(() {
       _reloading = true;
       _error = null;
     });
     try {
-      final list = await widget.controller.reloadMcpServers();
+      final result = await widget.controller.reloadMcpServers();
       if (!mounted) return;
+      final errors = <String>[
+        if (result.reloadError.trim().isNotEmpty) result.reloadError.trim(),
+        if (result.liveError.trim().isNotEmpty) result.liveError.trim(),
+      ];
+      final combinedErr = errors.join('\n');
       setState(() {
-        _servers = list;
+        _servers = result.servers;
         _reloading = false;
+        _error = combinedErr.isEmpty ? null : combinedErr;
       });
-      toast(context, t('已重载 MCP 服务状态', 'MCP servers reloaded'));
+      if (combinedErr.isNotEmpty) {
+        toast(context, combinedErr, error: true);
+      } else if (!result.reloaded) {
+        toast(context, t('MCP 服务重载未生效', 'MCP reload did not complete'), error: true);
+      } else {
+        toast(context, t('已重载 MCP 服务状态', 'MCP servers reloaded'));
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -498,6 +510,9 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
     final scheme = Theme.of(context).colorScheme;
     final mew = MewThemeColors.of(context);
     final raw = s.status.trim().toLowerCase();
+    if (!s.enabled || raw == 'disabled') {
+      return (t('已禁用', 'Disabled'), scheme.onSurfaceVariant);
+    }
     if (s.toolsError.trim().isNotEmpty || raw.contains('error') || raw.contains('fail')) {
       return (t('错误', 'Error'), scheme.error);
     }
@@ -731,7 +746,7 @@ class _WorkMcpStatusSheetState extends State<_WorkMcpStatusSheet> {
                 Expanded(
                   child: OutlinedButton.icon(
                     key: const ValueKey('work-mcp-reload-btn'),
-                    onPressed: _reloading ? null : () => unawaited(_reload()),
+                    onPressed: _reloading || _loading ? null : () => unawaited(_reload()),
                     icon: _reloading
                         ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
                         : const Icon(Icons.sync_rounded, size: 17),
@@ -800,9 +815,9 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
     unawaited(_fetch());
   }
 
-  Future<void> _fetch() async {
+  Future<void> _fetch({bool showSpinner = true}) async {
     setState(() {
-      _loading = true;
+      if (showSpinner || _terminals.isEmpty) _loading = true;
       _error = null;
     });
     try {
@@ -829,7 +844,7 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
       unawaited(HapticFeedback.lightImpact());
       if (!mounted) return;
       toast(context, t('已终止后台终端', 'Background terminal terminated'));
-      await _fetch();
+      await _fetch(showSpinner: false);
     } catch (e) {
       if (mounted) toast(context, '$e', error: true);
     } finally {
@@ -838,14 +853,14 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
   }
 
   Future<void> _cleanAll() async {
-    if (_cleaning) return;
+    if (_cleaning || _loading || _terminals.isEmpty || _killingIds.isNotEmpty) return;
     setState(() => _cleaning = true);
     try {
       await widget.controller.cleanBackgroundTerminals();
       unawaited(HapticFeedback.lightImpact());
       if (!mounted) return;
       toast(context, t('已清理后台终端', 'Background terminals cleaned'));
-      await _fetch();
+      await _fetch(showSpinner: false);
     } catch (e) {
       if (mounted) toast(context, '$e', error: true);
     } finally {
@@ -1035,7 +1050,9 @@ class _WorkBackgroundTerminalsSheetState extends State<_WorkBackgroundTerminalsS
             const SizedBox(height: 12),
             FilledButton.tonalIcon(
               key: const ValueKey('work-bg-terminals-clean'),
-              onPressed: _cleaning ? null : () => unawaited(_cleanAll()),
+              onPressed: _cleaning || _loading || _terminals.isEmpty || _killingIds.isNotEmpty
+                  ? null
+                  : () => unawaited(_cleanAll()),
               icon: _cleaning
                   ? const SizedBox(width: 15, height: 15, child: CircularProgressIndicator(strokeWidth: 2))
                   : const Icon(Icons.cleaning_services_outlined, size: 17),

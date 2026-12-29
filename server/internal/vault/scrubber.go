@@ -42,8 +42,12 @@ func NewScrubber(secrets []string) *Scrubber {
 		addVariant(base64.RawStdEncoding.EncodeToString([]byte(s)))
 		addVariant(base64.URLEncoding.EncodeToString([]byte(s)))
 		addVariant(base64.RawURLEncoding.EncodeToString([]byte(s)))
-		addVariant(url.QueryEscape(s))
-		addVariant(url.PathEscape(s))
+		qEsc := url.QueryEscape(s)
+		addVariant(qEsc)
+		addVariant(lowercasePercentEscapes(qEsc))
+		pEsc := url.PathEscape(s)
+		addVariant(pEsc)
+		addVariant(lowercasePercentEscapes(pEsc))
 		if strings.Contains(s, "/") {
 			addVariant(strings.ReplaceAll(s, "/", `\/`))
 		}
@@ -144,4 +148,40 @@ func (sc *Scrubber) replaceAll(data []byte) []byte {
 		}
 	}
 	return cur
+}
+
+func lowercasePercentEscapes(esc string) string {
+	if !strings.ContainsRune(esc, '%') {
+		return esc
+	}
+	var b []byte
+	for i := 0; i < len(esc); i++ {
+		if esc[i] == '%' && i+2 < len(esc) && isHexByte(esc[i+1]) && isHexByte(esc[i+2]) {
+			lo1 := toLowerHex(esc[i+1])
+			lo2 := toLowerHex(esc[i+2])
+			if lo1 != esc[i+1] || lo2 != esc[i+2] {
+				if b == nil {
+					b = []byte(esc)
+				}
+				b[i+1] = lo1
+				b[i+2] = lo2
+			}
+			i += 2
+		}
+	}
+	if b == nil {
+		return esc
+	}
+	return string(b)
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func toLowerHex(c byte) byte {
+	if c >= 'A' && c <= 'F' {
+		return c + ('a' - 'A')
+	}
+	return c
 }

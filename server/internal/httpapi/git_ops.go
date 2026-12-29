@@ -155,6 +155,9 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request, _
 	if (filesDeleted || deletedSessions > 0) && s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
 	}
+	if filesDeleted || deletedSessions > 0 {
+		s.invalidateStorageOverviewCache()
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":          true,

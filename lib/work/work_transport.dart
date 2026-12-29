@@ -125,23 +125,40 @@ class WorkTransportClient {
   int _reconnectAttempt = 0;
   bool _closed = false;
   bool _wantConnected = false;
+  Future<bool>? _refreshInFlight;
 
   WorkNode get node => _node;
   WorkNodeSecrets get secrets => _secrets;
   WorkConnectionState get connectionState => _connectionState;
   bool get isConnected =>
       _connectionState == WorkConnectionState.connected || _connectionState == WorkConnectionState.degradedSse;
+  int? subscribedSeq(String sessionId) => _subscriptions[sessionId];
 
   /// Broadcast stream of normalized [WorkEvent] envelopes received over WSS or SSE.
   Stream<WorkEvent> get events => _eventsController.stream;
 
   void updateNodeAndSecrets(WorkNode node, WorkNodeSecrets secrets) {
     final pinChanged = normalizeSpkiPin(_node.spkiPin) != normalizeSpkiPin(node.spkiPin);
+    final baseUriChanged = _node.baseUri.toString() != node.baseUri.toString();
     _node = node;
     _secrets = secrets;
     if (pinChanged) {
-      _http.close();
+      // Allow in-flight requests to drain gracefully instead of abruptly tearing down shared socket.
+      final oldClient = _http;
+      final oldRaw = _rawHttp;
       _rebuildHttpClient();
+      unawaited(
+        Future<void>.delayed(const Duration(seconds: 5), () {
+          try {
+            oldClient.close();
+            oldRaw.close();
+          } catch (_) {}
+        }),
+      );
+    }
+    if ((pinChanged || baseUriChanged) && _wantConnected && !_closed) {
+      _reconnectAttempt = 0;
+      unawaited(_connectInternal());
     }
   }
 
@@ -341,7 +358,7 @@ class WorkTransportClient {
     _setConnectionState(WorkConnectionState.disconnected);
   }
 
-  Future<void> _connectInternal() async {
+  Future<void> _connectInternal({bool allowWsRefreshRetry = true}) async {
     if (_closed || !_wantConnected) return;
     await _teardownStreams();
     _setConnectionState(_reconnectAttempt == 0 ? WorkConnectionState.connecting : WorkConnectionState.reconnecting);
@@ -372,17 +389,46 @@ class WorkTransportClient {
       _startPingLoop();
       await _resubscribeAllOverWs();
     } on WebSocketException catch (e) {
+      if (allowWsRefreshRetry && _looksLikeHttp401(e.message) && !_isDpopAuthError(e.message)) {
+        final refreshed = await _tryRefreshToken();
+        if (refreshed && !_closed && _wantConnected) {
+          await _connectInternal(allowWsRefreshRetry: false);
+          return;
+        }
+      }
       // Middlebox or reverse proxy blocked WebSocket upgrade -> fall back to SSE.
       await _startSseFallback('WebSocket upgrade failed ($e), switching to SSE');
     } on HttpException catch (e) {
+      if (allowWsRefreshRetry && _looksLikeHttp401(e.message) && !_isDpopAuthError(e.message)) {
+        final refreshed = await _tryRefreshToken();
+        if (refreshed && !_closed && _wantConnected) {
+          await _connectInternal(allowWsRefreshRetry: false);
+          return;
+        }
+      }
       await _startSseFallback('WebSocket HTTP error ($e), switching to SSE');
     } catch (e) {
       _handleDisconnect(e.toString());
     }
   }
 
-  Future<void> _startSseFallback(String reason) async {
+  Future<void> _cancelSseStream() async {
+    final oldCancel = _sseCancel;
+    _sseCancel = null;
+    oldCancel?.cancel();
+    final oldSub = _sseSub;
+    _sseSub = null;
+    try {
+      await oldSub?.cancel();
+    } catch (_) {}
+  }
+
+  Future<void> _startSseFallback(String reason, {bool allowRefreshRetry = true}) async {
     if (_closed || !_wantConnected) return;
+    await _cancelSseStream();
+    if (_closed || !_wantConnected) return;
+    final cancel = CancelToken();
+    _sseCancel = cancel;
     try {
       final ssePath = '/api/v1/events/sse';
       final query = <String, String>{};
@@ -393,28 +439,46 @@ class WorkTransportClient {
       final headers = await _authHeaders('GET', uri.path);
       headers['Accept'] = 'text/event-stream';
 
-      final cancel = CancelToken();
-      _sseCancel = cancel;
       final req = http.AbortableRequest('GET', uri, abortTrigger: cancel.future)..headers.addAll(headers);
       final streamed = await _http.send(req).timeout(_requestTimeout);
-      if (streamed.statusCode == 401 && await _tryRefreshToken()) {
-        await _startSseFallback(reason);
+      if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) {
+        try {
+          await streamed.stream.drain<void>();
+        } catch (_) {}
         return;
       }
+      if (streamed.statusCode == 401) {
+        final errBytes = await streamed.stream.toBytes().catchError((_) => Uint8List(0));
+        final errBody = utf8.decode(errBytes, allowMalformed: true);
+        if (allowRefreshRetry && !_isDpopAuthError(errBody) && await _tryRefreshToken()) {
+          if (_sseCancel == cancel) {
+            await _startSseFallback(reason, allowRefreshRetry: false);
+          }
+          return;
+        }
+        throw ApiException(extractErrorMessage(errBody, streamed.reasonPhrase), status: 401, body: errBody);
+      }
       if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-        throw ApiException('SSE fallback failed', status: streamed.statusCode);
+        final errBytes = await streamed.stream.toBytes().catchError((_) => Uint8List(0));
+        final errBody = utf8.decode(errBytes, allowMalformed: true);
+        throw ApiException(
+          extractErrorMessage(errBody, streamed.reasonPhrase),
+          status: streamed.statusCode,
+          body: errBody,
+        );
       }
 
       _reconnectAttempt = 0;
       _setConnectionState(WorkConnectionState.degradedSse);
 
       final safeByteStream = streamed.stream.handleError((Object err, StackTrace st) {
-        if (_closed || !_wantConnected || cancel.isCancelled) return;
+        if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) return;
         _handleDisconnect('SSE stream error: $err');
-      }, test: (_) => _closed || !_wantConnected || cancel.isCancelled);
+      }, test: (_) => _closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel);
 
       _sseSub = parseSse(safeByteStream).listen(
         (sse) {
+          if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) return;
           final raw = sse.data.trim();
           if (raw.isEmpty || raw == '[DONE]') return;
           final parsed = tryJsonDecode(raw);
@@ -425,17 +489,17 @@ class WorkTransportClient {
           }
         },
         onError: (Object err) {
-          if (_closed || !_wantConnected || cancel.isCancelled) return;
+          if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) return;
           _handleDisconnect('SSE error: $err');
         },
         onDone: () {
-          if (_closed || !_wantConnected || cancel.isCancelled) return;
+          if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) return;
           _handleDisconnect('SSE stream closed');
         },
         cancelOnError: true,
       );
     } catch (e) {
-      if (_closed || !_wantConnected) return;
+      if (_closed || !_wantConnected || cancel.isCancelled || _sseCancel != cancel) return;
       _handleDisconnect('$reason; SSE fallback failed: $e');
     }
   }
@@ -1357,12 +1421,20 @@ class WorkTransportClient {
     return mapList(map['servers'] ?? map['data'] ?? map['mcp_servers'], WorkMcpServerStatus.fromJson);
   }
 
-  Future<List<WorkMcpServerStatus>> reloadSessionMcp(String sessionId) async {
+  Future<({List<WorkMcpServerStatus> servers, bool reloaded, String reloadError, String liveError})> reloadSessionMcp(
+    String sessionId,
+  ) async {
     final sid = Uri.encodeComponent(sessionId);
     final data = await _requestJson('POST', '/api/v1/sessions/$sid/mcp/reload', body: const <String, dynamic>{});
-    if (data is List) return mapList(data, WorkMcpServerStatus.fromJson);
+    if (data is List) {
+      return (servers: mapList(data, WorkMcpServerStatus.fromJson), reloaded: true, reloadError: '', liveError: '');
+    }
     final map = asMap(data);
-    return mapList(map['servers'] ?? map['data'] ?? map['mcp_servers'], WorkMcpServerStatus.fromJson);
+    final servers = mapList(map['servers'] ?? map['data'] ?? map['mcp_servers'], WorkMcpServerStatus.fromJson);
+    final reloadError = asStr(map['reload_error'] ?? map['reloadError']);
+    final liveError = asStr(map['live_error'] ?? map['liveError']);
+    final reloaded = map.containsKey('reloaded') ? asBool(map['reloaded']) : reloadError.isEmpty;
+    return (servers: servers, reloaded: reloaded, reloadError: reloadError, liveError: liveError);
   }
 
   Future<List<WorkBackgroundTerminal>> listBackgroundTerminals(String sessionId) async {
@@ -1624,7 +1696,7 @@ class WorkTransportClient {
       ...map,
       if (asStr(map['node_id'] ?? map['nodeId']).isEmpty) 'node_id': _node.id,
       if (map['workspace_path'] == null && map['workspace_id'] == null && map['workspacePath'] == null)
-        'workspace_path': workspaceId,
+        'workspace_id': workspaceId,
     });
   }
 
@@ -1895,14 +1967,23 @@ class WorkTransportClient {
     final req = http.Request('GET', uri)..headers.addAll(headers);
     final streamed = await _http.send(req).timeout(_requestTimeout);
 
-    if (streamed.statusCode == 401 && allowRefreshRetry && await _tryRefreshToken()) {
-      await streamed.stream.drain<void>();
-      return _downloadFileRaw(
-        path,
-        query: query,
-        fallbackPath: fallbackPath,
-        onProgress: onProgress,
-        allowRefreshRetry: false,
+    if (streamed.statusCode == 401) {
+      final errBytes = await streamed.stream.toBytes();
+      final errBody = utf8.decode(errBytes, allowMalformed: true);
+      if (allowRefreshRetry && !_isDpopAuthError(errBody) && await _tryRefreshToken()) {
+        return _downloadFileRaw(
+          path,
+          query: query,
+          fallbackPath: fallbackPath,
+          onProgress: onProgress,
+          allowRefreshRetry: false,
+        );
+      }
+      throw ApiException(
+        extractErrorMessage(errBody, streamed.reasonPhrase),
+        status: streamed.statusCode,
+        body: errBody,
+        retryAfter: parseRetryAfter(streamed.headers['retry-after']),
       );
     }
 
@@ -1979,7 +2060,7 @@ class WorkTransportClient {
     final streamed = await _http.send(req).timeout(effectiveTimeout);
     final resp = await http.Response.fromStream(streamed).timeout(effectiveTimeout);
 
-    if (resp.statusCode == 401 && allowRefreshRetry && await _tryRefreshToken()) {
+    if (resp.statusCode == 401 && allowRefreshRetry && !_isDpopAuthError(resp.body) && await _tryRefreshToken()) {
       return _requestRaw(
         method,
         path,
@@ -2002,7 +2083,20 @@ class WorkTransportClient {
     return resp;
   }
 
-  Future<bool> _tryRefreshToken() async {
+  Future<bool> _tryRefreshToken() {
+    final existing = _refreshInFlight;
+    if (existing != null) return existing;
+    final future = _performRefreshToken();
+    _refreshInFlight = future;
+    future.whenComplete(() {
+      if (identical(_refreshInFlight, future)) {
+        _refreshInFlight = null;
+      }
+    });
+    return future;
+  }
+
+  Future<bool> _performRefreshToken() async {
     if (_secrets.deviceId.isEmpty || _secrets.deviceEd25519PrivB64.isEmpty) return false;
     try {
       final uri = _joinPath(_node.baseUri, '/api/v1/auth/refresh');
@@ -2020,6 +2114,17 @@ class WorkTransportClient {
     } catch (_) {
       return false;
     }
+  }
+
+  static bool _looksLikeHttp401(String message) =>
+      message.contains('401') || message.toLowerCase().contains('unauthorized');
+
+  static bool _isDpopAuthError(String body) {
+    final lower = body.toLowerCase();
+    return lower.contains('dpop') ||
+        lower.contains('replayed') ||
+        lower.contains('allowed window') ||
+        lower.contains('clock skew');
   }
 
   Future<Map<String, String>> _authHeaders(String method, String path) async {

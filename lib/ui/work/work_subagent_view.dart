@@ -40,18 +40,48 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
   bool _stepsExpanded = false;
   final Set<String> _expandedCardIds = <String>{};
 
+  String? _lastWatchedAgentStatus;
+  int _lastWatchedAgentUpdatedMs = 0;
+
   @override
   void initState() {
     super.initState();
+    _lastWatchedAgentStatus = widget.initialAgent.status;
+    _lastWatchedAgentUpdatedMs = widget.initialAgent.updatedAtMs;
+    widget.controller?.addListener(_onControllerUpdated);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) unawaited(_fetchEvents());
     });
   }
 
   @override
+  void didUpdateWidget(covariant WorkSubagentChatPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller?.removeListener(_onControllerUpdated);
+      widget.controller?.addListener(_onControllerUpdated);
+    }
+  }
+
+  @override
   void dispose() {
+    widget.controller?.removeListener(_onControllerUpdated);
     _scrollCtrl.dispose();
     super.dispose();
+  }
+
+  void _onControllerUpdated() {
+    final ctrl = widget.controller;
+    if (!mounted || ctrl == null || _loading) return;
+    final matching = ctrl.agents.where((a) => a.agentId == _activeAgentId).firstOrNull;
+    if (matching == null) return;
+    final changed = matching.status != _lastWatchedAgentStatus || matching.updatedAtMs > _lastWatchedAgentUpdatedMs;
+    if (!changed) return;
+    _lastWatchedAgentStatus = matching.status;
+    _lastWatchedAgentUpdatedMs = matching.updatedAtMs;
+    if (_connectedTransport != null) {
+      unawaited(_fetchEvents());
+    }
   }
 
   String get _sessionId {
@@ -72,7 +102,14 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
     final transport = _connectedTransport;
     final sid = _sessionId;
     if (transport == null || sid.isEmpty || _activeAgentId.isEmpty) {
-      if (mounted && _loading) setState(() => _loading = false);
+      if (mounted) {
+        setState(() {
+          _loading = false;
+          if (transport == null && _fetchedEvents.isEmpty) {
+            _loadError = t('当前离线，无法同步远端记录', 'Offline; remote transcript unavailable');
+          }
+        });
+      }
       return;
     }
     final token = ++_fetchToken;
@@ -436,7 +473,7 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                                 ],
                               ),
                             )
-                          else if (_loadError != null && canRefresh)
+                          else if (_loadError != null)
                             Padding(
                               padding: const EdgeInsets.only(bottom: 12),
                               child: Container(
@@ -452,15 +489,21 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                                     const SizedBox(width: 7),
                                     Expanded(
                                       child: Text(
-                                        t('远端记录拉取失败，当前显示本地快照', 'Remote history unavailable; showing local snapshot'),
+                                        canRefresh
+                                            ? t(
+                                                '远端记录拉取失败，当前显示本地快照',
+                                                'Remote history unavailable; showing local snapshot',
+                                              )
+                                            : _loadError!,
                                         style: theme.textTheme.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
                                       ),
                                     ),
-                                    TextButton(
-                                      style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
-                                      onPressed: () => unawaited(_fetchEvents()),
-                                      child: Text(t('重试', 'Retry')),
-                                    ),
+                                    if (canRefresh)
+                                      TextButton(
+                                        style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
+                                        onPressed: () => unawaited(_fetchEvents()),
+                                        child: Text(t('重试', 'Retry')),
+                                      ),
                                   ],
                                 ),
                               ),
@@ -631,14 +674,71 @@ class _WorkSubagentChatPageState extends State<WorkSubagentChatPage> {
                             const SizedBox(height: 10),
                           ],
                           if (showOutputBubble) ...[
-                            _AssistantReplyBubble(
-                              key: const ValueKey('subagent-output-bubble'),
-                              agentName: agentDisplayName,
-                              roleIcon: roleIcon,
-                              roleColor: roleColor,
-                              text: outputPreview,
-                              streaming: false,
-                            ),
+                            if (agent.status.trim().toLowerCase() == 'failed' ||
+                                agent.status.trim().toLowerCase() == 'error' ||
+                                agent.status.trim().toLowerCase() == 'cancelled' ||
+                                agent.status.trim().toLowerCase() == 'canceled')
+                              Align(
+                                key: const ValueKey('subagent-output-bubble'),
+                                alignment: Alignment.centerLeft,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(maxWidth: _bubbleMaxWidth(context)),
+                                  child: Container(
+                                    padding: const EdgeInsets.fromLTRB(13, 10, 13, 10),
+                                    decoration: BoxDecoration(
+                                      color:
+                                          (agent.status.trim().toLowerCase().startsWith('cancel')
+                                                  ? mew.warning
+                                                  : scheme.error)
+                                              .withValues(alpha: dark ? 0.14 : 0.08),
+                                      borderRadius: BorderRadius.circular(16),
+                                      border: Border.all(
+                                        color:
+                                            (agent.status.trim().toLowerCase().startsWith('cancel')
+                                                    ? mew.warning
+                                                    : scheme.error)
+                                                .withValues(alpha: 0.38),
+                                        width: 0.85,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Icon(
+                                          agent.status.trim().toLowerCase().startsWith('cancel')
+                                              ? Icons.cancel_outlined
+                                              : Icons.error_outline_rounded,
+                                          size: 16,
+                                          color: agent.status.trim().toLowerCase().startsWith('cancel')
+                                              ? mew.warning
+                                              : scheme.error,
+                                        ),
+                                        const SizedBox(width: 8),
+                                        Expanded(
+                                          child: SelectableText(
+                                            outputPreview,
+                                            style: theme.textTheme.bodySmall?.copyWith(
+                                              color: agent.status.trim().toLowerCase().startsWith('cancel')
+                                                  ? mew.warning
+                                                  : scheme.error,
+                                              height: 1.4,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              )
+                            else
+                              _AssistantReplyBubble(
+                                key: const ValueKey('subagent-output-bubble'),
+                                agentName: agentDisplayName,
+                                roleIcon: roleIcon,
+                                roleColor: roleColor,
+                                text: outputPreview,
+                                streaming: false,
+                              ),
                             const SizedBox(height: 10),
                           ],
                           // Live working bubble while active.

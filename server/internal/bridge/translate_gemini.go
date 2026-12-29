@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,14 +14,46 @@ import (
 
 // sanitizeGeminiSchema recursively strips JSON Schema keywords rejected by
 // Google Gemini / Vertex function declarations ($schema, additionalProperties,
-// strict, const, etc.) and normalizes nullable type unions.
+// strict, const, etc.), resolves local $ref definitions when possible, and
+// normalizes nullable type unions.
 func sanitizeGeminiSchema(v any) any {
+	var defs map[string]any
+	if root, ok := v.(map[string]any); ok {
+		defs = make(map[string]any)
+		for _, dk := range []string{"$defs", "definitions"} {
+			if dm, ok := root[dk].(map[string]any); ok {
+				for k, dv := range dm {
+					defs[dk+"/"+k] = dv
+				}
+			}
+		}
+	}
+	return sanitizeGeminiSchemaNode(v, defs, map[string]bool{}, 0)
+}
+
+func sanitizeGeminiSchemaNode(v any, defs map[string]any, seen map[string]bool, depth int) any {
+	if depth > 24 {
+		return map[string]any{"type": "object"}
+	}
 	switch cur := v.(type) {
 	case map[string]any:
+		if ref := asString(cur["$ref"]); ref != "" && strings.HasPrefix(ref, "#/") && len(defs) > 0 {
+			key := strings.TrimPrefix(ref, "#/")
+			if target, ok := defs[key]; ok && !seen[key] {
+				seen[key] = true
+				resolved := sanitizeGeminiSchemaNode(target, defs, seen, depth+1)
+				delete(seen, key)
+				return resolved
+			}
+		}
 		out := make(map[string]any, len(cur))
+		hadRef := false
 		for k, val := range cur {
 			switch k {
-			case "$schema", "$id", "$ref", "$defs", "definitions", "$comment",
+			case "$ref":
+				hadRef = true
+				continue
+			case "$schema", "$id", "$defs", "definitions", "$comment",
 				"additionalProperties", "strict", "default", "examples",
 				"exclusiveMinimum", "exclusiveMaximum", "propertyNames",
 				"patternProperties", "minProperties", "maxProperties":
@@ -54,29 +87,32 @@ func sanitizeGeminiSchema(v any) any {
 				if props, ok := val.(map[string]any); ok {
 					cleanProps := make(map[string]any, len(props))
 					for pk, pv := range props {
-						cleanProps[pk] = sanitizeGeminiSchema(pv)
+						cleanProps[pk] = sanitizeGeminiSchemaNode(pv, defs, seen, depth+1)
 					}
 					out["properties"] = cleanProps
 				}
 			case "items":
-				out["items"] = sanitizeGeminiSchema(val)
+				out["items"] = sanitizeGeminiSchemaNode(val, defs, seen, depth+1)
 			case "anyOf", "oneOf", "allOf":
 				if list, ok := val.([]any); ok {
 					cleaned := make([]any, 0, len(list))
 					for _, item := range list {
-						cleaned = append(cleaned, sanitizeGeminiSchema(item))
+						cleaned = append(cleaned, sanitizeGeminiSchemaNode(item, defs, seen, depth+1))
 					}
 					out[k] = cleaned
 				}
 			default:
-				out[k] = sanitizeGeminiSchema(val)
+				out[k] = sanitizeGeminiSchemaNode(val, defs, seen, depth+1)
 			}
+		}
+		if hadRef && len(out) == 0 {
+			out["type"] = "object"
 		}
 		return out
 	case []any:
 		out := make([]any, len(cur))
 		for i, elem := range cur {
-			out[i] = sanitizeGeminiSchema(elem)
+			out[i] = sanitizeGeminiSchemaNode(elem, defs, seen, depth+1)
 		}
 		return out
 	default:
@@ -89,7 +125,7 @@ func (p *Proxy) buildGeminiRequest(
 	provider vault.ProviderEntry,
 	modelCfg *vault.ModelEntry,
 	keyDomain string,
-) (map[string]any, map[string]bool) {
+) (map[string]any, *outboundToolMap) {
 	model := asString(req["model"])
 	out := map[string]any{}
 
@@ -103,27 +139,37 @@ func (p *Proxy) buildGeminiRequest(
 	if v := asInt64(req["max_output_tokens"]); v > 0 {
 		genCfg["maxOutputTokens"] = v
 	}
+	if stops, ok := req["stop"].([]any); ok && len(stops) > 0 {
+		genCfg["stopSequences"] = stops
+	} else if stops, ok := req["stop"].([]string); ok && len(stops) > 0 {
+		genCfg["stopSequences"] = stops
+	}
+	var effort string
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
-		effort := normalizeReasoningEffort(asString(reasoning["effort"]))
-		if effort != "" && effort != "none" {
-			if strings.Contains(strings.ToLower(model), "gemini-3") {
-				if level := effortToGeminiThinkingLevel(effort); level != "" {
-					genCfg["thinkingConfig"] = map[string]any{
-						"includeThoughts": true,
-						"thinkingLevel":   level,
-					}
-				}
-			} else if budget := effortToAnthropicBudget(effort); budget > 0 {
+		effort = normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
+	} else {
+		effort = normalizeOutboundReasoningEffort(asString(req["reasoning_effort"]))
+	}
+	if effort != "" && effort != "none" {
+		if strings.Contains(strings.ToLower(model), "gemini-3") {
+			if level := effortToGeminiThinkingLevel(effort); level != "" {
 				genCfg["thinkingConfig"] = map[string]any{
 					"includeThoughts": true,
-					"thinkingBudget":  budget,
+					"thinkingLevel":   level,
 				}
+			}
+		} else if budget := effortToAnthropicBudget(effort); budget > 0 {
+			genCfg["thinkingConfig"] = map[string]any{
+				"includeThoughts": true,
+				"thinkingBudget":  budget,
 			}
 		}
 	}
 	if len(genCfg) > 0 {
 		out["generationConfig"] = genCfg
 	}
+
+	toolMap := collectResponsesTools(req)
 
 	var sysParts []map[string]any
 	if inst := strings.TrimSpace(asString(req["instructions"])); inst != "" {
@@ -152,6 +198,10 @@ func (p *Proxy) buildGeminiRequest(
 		role := asString(item["role"])
 
 		switch itemType {
+		case "additional_tools":
+			// Hoisted into out["tools"] by collectResponsesTools.
+			continue
+
 		case "reasoning":
 			enc := asString(item["encrypted_content"])
 			if sig, _, ok := unwrapSignatureEnvelope(enc, "google", model, keyDomain); ok {
@@ -168,12 +218,12 @@ func (p *Proxy) buildGeminiRequest(
 			if callID == "" {
 				callID = asString(item["id"])
 			}
-			name := asString(item["name"])
-			callNames[callID] = name
+			flatName := toolMap.lookupFlat(asString(item["namespace"]), asString(item["name"]))
+			callNames[callID] = flatName
 			part := map[string]any{
 				"functionCall": map[string]any{
 					"id":   callID,
-					"name": name,
+					"name": flatName,
 					"args": parseJSONObjectOrEmpty(asString(item["arguments"])),
 				},
 			}
@@ -187,12 +237,12 @@ func (p *Proxy) buildGeminiRequest(
 			if callID == "" {
 				callID = asString(item["id"])
 			}
-			name := asString(item["name"])
-			callNames[callID] = name
+			flatName := toolMap.lookupFlat(asString(item["namespace"]), asString(item["name"]))
+			callNames[callID] = flatName
 			part := map[string]any{
 				"functionCall": map[string]any{
 					"id":   callID,
-					"name": name,
+					"name": flatName,
 					"args": map[string]any{"input": asString(item["input"])},
 				},
 			}
@@ -205,20 +255,32 @@ func (p *Proxy) buildGeminiRequest(
 			callID := asString(item["call_id"])
 			name := callNames[callID]
 			if name == "" {
-				name = asString(item["name"])
+				name = toolMap.lookupFlat(asString(item["namespace"]), asString(item["name"]))
 			}
 			if name == "" {
 				name = "tool"
 			}
+			outText, images := splitToolOutputContent(item)
 			appendPart("user", map[string]any{
 				"functionResponse": map[string]any{
 					"id":   callID,
 					"name": name,
 					"response": map[string]any{
-						"output": stringifyOutput(item["output"]),
+						"output": outText,
 					},
 				},
 			})
+			for _, img := range images {
+				imgURL, _ := extractImageURLAndDetail(img)
+				if mt, b64, ok := parseDataURI(imgURL); ok {
+					appendPart("user", map[string]any{
+						"inlineData": map[string]any{
+							"mimeType": mt,
+							"data":     b64,
+						},
+					})
+				}
+			}
 
 		default:
 			if role == "system" || role == "developer" {
@@ -242,42 +304,28 @@ func (p *Proxy) buildGeminiRequest(
 	}
 	out["contents"] = contents
 
-	freeformTools := make(map[string]bool)
-	if rawTools, ok := req["tools"].([]any); ok && len(rawTools) > 0 {
-		decls := make([]map[string]any, 0, len(rawTools))
-		for _, rt := range rawTools {
-			tm, ok := rt.(map[string]any)
-			if !ok {
-				continue
-			}
-			tType := asString(tm["type"])
-			if isHostedOpenAITool(tType) {
-				continue
-			}
-			switch tType {
+	if len(toolMap.declaredArr) > 0 {
+		decls := make([]map[string]any, 0, len(toolMap.declaredArr))
+		for _, t := range toolMap.declaredArr {
+			switch t.toolType {
 			case "function":
 				decl := map[string]any{
-					"name": asString(tm["name"]),
+					"name": t.flatName,
 				}
-				if desc := asString(tm["description"]); desc != "" {
-					decl["description"] = desc
+				if t.description != "" {
+					decl["description"] = t.description
 				}
-				if params, ok := tm["parameters"]; ok && params != nil {
-					decl["parameters"] = sanitizeGeminiSchema(params)
+				if t.parameters != nil {
+					decl["parameters"] = sanitizeGeminiSchema(t.parameters)
 				}
 				decls = append(decls, decl)
 			case "custom":
-				name := asString(tm["name"])
-				if name == "" {
-					continue
-				}
-				freeformTools[name] = true
-				desc := asString(tm["description"])
+				desc := t.description
 				if desc == "" {
 					desc = "Freeform tool downgraded to JSON schema function by MewHub bridge"
 				}
 				decls = append(decls, map[string]any{
-					"name":        name,
+					"name":        t.flatName,
 					"description": desc,
 					"parameters": map[string]any{
 						"type": "object",
@@ -294,11 +342,37 @@ func (p *Proxy) buildGeminiRequest(
 		}
 	}
 
+	if tc, ok := req["tool_choice"]; ok && tc != nil {
+		switch v := tc.(type) {
+		case string:
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "auto":
+				out["toolConfig"] = map[string]any{"functionCallingConfig": map[string]any{"mode": "AUTO"}}
+			case "none":
+				out["toolConfig"] = map[string]any{"functionCallingConfig": map[string]any{"mode": "NONE"}}
+			case "required":
+				out["toolConfig"] = map[string]any{"functionCallingConfig": map[string]any{"mode": "ANY"}}
+			}
+		case map[string]any:
+			if t := strings.ToLower(strings.TrimSpace(asString(v["type"]))); t == "function" || t == "custom" {
+				if name := asString(v["name"]); name != "" {
+					flat := toolMap.lookupFlat(asString(v["namespace"]), name)
+					out["toolConfig"] = map[string]any{
+						"functionCallingConfig": map[string]any{
+							"mode":                 "ANY",
+							"allowedFunctionNames": []string{flat},
+						},
+					}
+				}
+			}
+		}
+	}
+
 	mergeCustomBodies(out, provider.CustomBodies)
 	if modelCfg != nil {
 		mergeCustomBodies(out, modelCfg.CustomBodies)
 	}
-	return out, freeformTools
+	return out, toolMap
 }
 
 func (p *Proxy) lookupGeminiSignature(item map[string]any, callID, model, keyDomain string) string {
@@ -307,9 +381,11 @@ func (p *Proxy) lookupGeminiSignature(item map[string]any, callID, model, keyDom
 			return sig
 		}
 	}
-	if wrapped, ok := p.sigSide.Get(callID); ok {
-		if sig, _, ok := unwrapSignatureEnvelope(wrapped, "google", model, keyDomain); ok {
-			return sig
+	if p.gemSigSide != nil {
+		if wrapped, ok := p.gemSigSide.Get(callID); ok {
+			if sig, _, ok := unwrapSignatureEnvelope(wrapped, "google", model, keyDomain); ok {
+				return sig
+			}
 		}
 	}
 	return ""
@@ -335,12 +411,7 @@ func convertContentToGemini(content any) []map[string]any {
 					parts = append(parts, map[string]any{"text": txt})
 				}
 			case "input_image":
-				imgURL := asString(m["image_url"])
-				if imgURL == "" {
-					if nested, ok := m["image_url"].(map[string]any); ok {
-						imgURL = asString(nested["url"])
-					}
-				}
+				imgURL, _ := extractImageURLAndDetail(m)
 				if mt, b64, ok := parseDataURI(imgURL); ok {
 					parts = append(parts, map[string]any{
 						"inlineData": map[string]any{
@@ -362,14 +433,14 @@ func (p *Proxy) streamGeminiToResponses(
 	upstreamBody io.Reader,
 	model string,
 	keyDomain string,
-	freeformTools map[string]bool,
+	toolMap *outboundToolMap,
 	scrubber *vault.Scrubber,
 ) (respID string, outputItems []any, usage UsageEvent, err error) {
 	sw := newSSEWriter(w, scrubber)
 	respID = newID("resp")
 	createdAt := time.Now().Unix()
 
-	baseResp := func(status string, out []any, u map[string]any) map[string]any {
+	baseResp := func(status string, out []any, u map[string]any, incompleteDetails map[string]any) map[string]any {
 		r := map[string]any{
 			"id":         respID,
 			"object":     "response",
@@ -381,16 +452,18 @@ func (p *Proxy) streamGeminiToResponses(
 		if u != nil {
 			r["usage"] = u
 		}
+		if incompleteDetails != nil {
+			r["incomplete_details"] = incompleteDetails
+		}
 		return r
 	}
 
-	_ = sw.Emit("response.created", map[string]any{"response": baseResp("in_progress", []any{}, nil)})
-	_ = sw.Emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []any{}, nil)})
+	_ = sw.Emit("response.created", map[string]any{"response": baseResp("in_progress", []any{}, nil, nil)})
+	_ = sw.Emit("response.in_progress", map[string]any{"response": baseResp("in_progress", []any{}, nil, nil)})
 
 	var (
 		nextOutputIdx   int
 		reasoningOpen   bool
-		reasoningDone   bool
 		reasoningItemID string
 		reasoningOutIdx int
 		reasoningBuf    strings.Builder
@@ -400,14 +473,17 @@ func (p *Proxy) streamGeminiToResponses(
 		msgItemID string
 		msgOutIdx int
 		msgBuf    strings.Builder
+
+		lastFinishReason string
 	)
 
 	closeReasoning := func() {
-		if !reasoningOpen || reasoningDone {
+		if !reasoningOpen {
 			return
 		}
-		reasoningDone = true
+		reasoningOpen = false
 		full := reasoningBuf.String()
+		reasoningBuf.Reset()
 		_ = sw.Emit("response.reasoning_summary_text.done", map[string]any{
 			"item_id":       reasoningItemID,
 			"output_index":  reasoningOutIdx,
@@ -422,12 +498,38 @@ func (p *Proxy) streamGeminiToResponses(
 		}
 		if reasoningSig != "" {
 			item["encrypted_content"] = wrapSignatureEnvelope("google", model, keyDomain, reasoningSig, false)
+			reasoningSig = ""
 		}
 		_ = sw.Emit("response.output_item.done", map[string]any{
 			"output_index": reasoningOutIdx,
 			"item":         item,
 		})
 		outputItems = append(outputItems, item)
+		reasoningItemID = ""
+	}
+
+	closeMsg := func() {
+		if !msgOpen {
+			return
+		}
+		msgOpen = false
+		full := msgBuf.String()
+		msgBuf.Reset()
+		part := map[string]any{"type": "output_text", "text": full, "annotations": []any{}}
+		_ = sw.Emit("response.output_text.done", map[string]any{
+			"item_id": msgItemID, "output_index": msgOutIdx, "content_index": 0, "text": full,
+		})
+		_ = sw.Emit("response.content_part.done", map[string]any{
+			"item_id": msgItemID, "output_index": msgOutIdx, "content_index": 0, "part": part,
+		})
+		item := map[string]any{
+			"id": msgItemID, "type": "message", "status": "completed", "role": "assistant", "content": []any{part},
+		}
+		_ = sw.Emit("response.output_item.done", map[string]any{
+			"output_index": msgOutIdx, "item": item,
+		})
+		outputItems = append(outputItems, item)
+		msgItemID = ""
 	}
 
 	err = readSSEStream(upstreamBody, func(frame sseFrame) error {
@@ -437,7 +539,13 @@ func (p *Proxy) streamGeminiToResponses(
 		}
 		var chunk map[string]any
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			if strings.EqualFold(frame.Event, "error") {
+				return errors.New(truncateRunes(data, 512))
+			}
 			return nil
+		}
+		if msg := extractSSEErrorMessage(frame, chunk); msg != "" {
+			return errors.New(msg)
 		}
 		if um, ok := chunk["usageMetadata"].(map[string]any); ok {
 			extractGeminiUsage(um, &usage)
@@ -448,6 +556,9 @@ func (p *Proxy) streamGeminiToResponses(
 			return nil
 		}
 		cand, _ := cands[0].(map[string]any)
+		if fr := asString(cand["finishReason"]); fr != "" {
+			lastFinishReason = fr
+		}
 		content, _ := cand["content"].(map[string]any)
 		parts, _ := content["parts"].([]any)
 
@@ -462,6 +573,9 @@ func (p *Proxy) streamGeminiToResponses(
 			}
 
 			if asBool(pm["thought"], false) {
+				if msgOpen {
+					closeMsg()
+				}
 				if sig != "" {
 					reasoningSig = sig
 				}
@@ -494,7 +608,9 @@ func (p *Proxy) streamGeminiToResponses(
 
 			if fc, ok := pm["functionCall"].(map[string]any); ok {
 				closeReasoning()
-				name := asString(fc["name"])
+				closeMsg()
+				rawName := asString(fc["name"])
+				localName, ns, isFF := toolMap.restore(rawName)
 				callID := asString(fc["id"])
 				if callID == "" {
 					callID = newID("call")
@@ -512,28 +628,37 @@ func (p *Proxy) streamGeminiToResponses(
 				wrappedSig := ""
 				if sig != "" {
 					wrappedSig = wrapSignatureEnvelope("google", model, keyDomain, sig, false)
-					p.sigSide.Put(callID, wrappedSig)
+					if p.gemSigSide != nil {
+						p.gemSigSide.Put(callID, wrappedSig)
+					}
 				}
 
-				if freeformTools[name] {
+				if isFF {
 					unwrapped := unwrapFreeformInput(argsStr)
 					item := map[string]any{
 						"id":      itemID,
 						"type":    "custom_tool_call",
 						"status":  "completed",
 						"call_id": callID,
-						"name":    name,
+						"name":    localName,
 						"input":   unwrapped,
+					}
+					if ns != "" {
+						item["namespace"] = ns
 					}
 					if wrappedSig != "" {
 						item["encrypted_content"] = wrappedSig
 					}
+					addedItem := map[string]any{
+						"id": itemID, "type": "custom_tool_call", "status": "in_progress",
+						"call_id": callID, "name": localName, "input": "",
+					}
+					if ns != "" {
+						addedItem["namespace"] = ns
+					}
 					_ = sw.Emit("response.output_item.added", map[string]any{
 						"output_index": outIdx,
-						"item": map[string]any{
-							"id": itemID, "type": "custom_tool_call", "status": "in_progress",
-							"call_id": callID, "name": name, "input": "",
-						},
+						"item":         addedItem,
 					})
 					_ = sw.Emit("response.custom_tool_call_input.delta", map[string]any{
 						"item_id": itemID, "output_index": outIdx, "delta": unwrapped,
@@ -551,18 +676,25 @@ func (p *Proxy) streamGeminiToResponses(
 						"type":      "function_call",
 						"status":    "completed",
 						"call_id":   callID,
-						"name":      name,
+						"name":      localName,
 						"arguments": argsStr,
+					}
+					if ns != "" {
+						item["namespace"] = ns
 					}
 					if wrappedSig != "" {
 						item["encrypted_content"] = wrappedSig
 					}
+					addedItem := map[string]any{
+						"id": itemID, "type": "function_call", "status": "in_progress",
+						"call_id": callID, "name": localName, "arguments": "",
+					}
+					if ns != "" {
+						addedItem["namespace"] = ns
+					}
 					_ = sw.Emit("response.output_item.added", map[string]any{
 						"output_index": outIdx,
-						"item": map[string]any{
-							"id": itemID, "type": "function_call", "status": "in_progress",
-							"call_id": callID, "name": name, "arguments": "",
-						},
+						"item":         addedItem,
 					})
 					_ = sw.Emit("response.function_call_arguments.delta", map[string]any{
 						"item_id": itemID, "output_index": outIdx, "delta": argsStr,
@@ -618,26 +750,15 @@ func (p *Proxy) streamGeminiToResponses(
 	}
 
 	closeReasoning()
-	if msgOpen {
-		full := msgBuf.String()
-		part := map[string]any{"type": "output_text", "text": full, "annotations": []any{}}
-		_ = sw.Emit("response.output_text.done", map[string]any{
-			"item_id": msgItemID, "output_index": msgOutIdx, "content_index": 0, "text": full,
-		})
-		_ = sw.Emit("response.content_part.done", map[string]any{
-			"item_id": msgItemID, "output_index": msgOutIdx, "content_index": 0, "part": part,
-		})
-		item := map[string]any{
-			"id": msgItemID, "type": "message", "status": "completed", "role": "assistant", "content": []any{part},
-		}
-		_ = sw.Emit("response.output_item.done", map[string]any{
-			"output_index": msgOutIdx, "item": item,
-		})
-		outputItems = append(outputItems, item)
-	}
+	closeMsg()
 
-	_ = sw.Emit("response.completed", map[string]any{
-		"response": baseResp("completed", outputItems, formatResponsesUsage(usage)),
+	status, incompleteDetails := canonicalStatusFromFinish(lastFinishReason)
+	termEvent := "response.completed"
+	if status == "incomplete" {
+		termEvent = "response.incomplete"
+	}
+	_ = sw.Emit(termEvent, map[string]any{
+		"response": baseResp(status, outputItems, formatResponsesUsage(usage), incompleteDetails),
 	})
 	return respID, outputItems, usage, nil
 }
@@ -647,7 +768,7 @@ func (p *Proxy) nonStreamGeminiToResponses(
 	rawBody []byte,
 	model string,
 	keyDomain string,
-	freeformTools map[string]bool,
+	toolMap *outboundToolMap,
 	scrubber *vault.Scrubber,
 ) (respID string, outputItems []any, usage UsageEvent, err error) {
 	var parsed map[string]any
@@ -659,10 +780,12 @@ func (p *Proxy) nonStreamGeminiToResponses(
 	}
 	respID = newID("resp")
 	outputItems = []any{}
+	finishReason := ""
 
 	cands, _ := parsed["candidates"].([]any)
 	if len(cands) > 0 {
 		cand, _ := cands[0].(map[string]any)
+		finishReason = asString(cand["finishReason"])
 		content, _ := cand["content"].(map[string]any)
 		parts, _ := content["parts"].([]any)
 		for _, rawPart := range parts {
@@ -686,21 +809,31 @@ func (p *Proxy) nonStreamGeminiToResponses(
 				}
 				outputItems = append(outputItems, item)
 			} else if fc, ok := pm["functionCall"].(map[string]any); ok {
-				name := asString(fc["name"])
+				rawName := asString(fc["name"])
+				localName, ns, isFF := toolMap.restore(rawName)
 				callID := asString(fc["id"])
 				if callID == "" {
 					callID = newID("call")
 				}
 				argsBytes, _ := json.Marshal(fc["args"])
+				argsStr := string(argsBytes)
+				if argsStr == "" || argsStr == "null" {
+					argsStr = "{}"
+				}
 				wrappedSig := ""
 				if sig != "" {
 					wrappedSig = wrapSignatureEnvelope("google", model, keyDomain, sig, false)
-					p.sigSide.Put(callID, wrappedSig)
+					if p.gemSigSide != nil {
+						p.gemSigSide.Put(callID, wrappedSig)
+					}
 				}
-				if freeformTools[name] {
+				if isFF {
 					item := map[string]any{
 						"id": newID("fc"), "type": "custom_tool_call", "status": "completed",
-						"call_id": callID, "name": name, "input": unwrapFreeformInput(string(argsBytes)),
+						"call_id": callID, "name": localName, "input": unwrapFreeformInput(argsStr),
+					}
+					if ns != "" {
+						item["namespace"] = ns
 					}
 					if wrappedSig != "" {
 						item["encrypted_content"] = wrappedSig
@@ -709,7 +842,10 @@ func (p *Proxy) nonStreamGeminiToResponses(
 				} else {
 					item := map[string]any{
 						"id": newID("fc"), "type": "function_call", "status": "completed",
-						"call_id": callID, "name": name, "arguments": string(argsBytes),
+						"call_id": callID, "name": localName, "arguments": argsStr,
+					}
+					if ns != "" {
+						item["namespace"] = ns
 					}
 					if wrappedSig != "" {
 						item["encrypted_content"] = wrappedSig
@@ -725,30 +861,52 @@ func (p *Proxy) nonStreamGeminiToResponses(
 		}
 	}
 
+	status, incompleteDetails := canonicalStatusFromFinish(finishReason)
 	respObj := map[string]any{
 		"id":         respID,
 		"object":     "response",
 		"created_at": time.Now().Unix(),
 		"model":      model,
-		"status":     "completed",
+		"status":     status,
 		"output":     outputItems,
 		"usage":      formatResponsesUsage(usage),
+	}
+	if incompleteDetails != nil {
+		respObj["incomplete_details"] = incompleteDetails
 	}
 	writeScrubbedJSON(w, http.StatusOK, respObj, scrubber)
 	return respID, outputItems, usage, nil
 }
 
 func extractGeminiUsage(um map[string]any, dst *UsageEvent) {
-	if v := asInt64(um["promptTokenCount"]); v > 0 {
-		dst.InputTokens = v
+	prompt := asInt64(um["promptTokenCount"])
+	if prompt > 0 {
+		dst.InputTokens = prompt
 	}
 	if v := asInt64(um["cachedContentTokenCount"]); v > 0 {
 		dst.CachedTokens = v
 	}
-	if v := asInt64(um["candidatesTokenCount"]); v > 0 {
-		dst.OutputTokens = v
+	_, hasCand := um["candidatesTokenCount"]
+	_, hasThoughts := um["thoughtsTokenCount"]
+	cand := asInt64(um["candidatesTokenCount"])
+	thoughts := asInt64(um["thoughtsTokenCount"])
+	total := asInt64(um["totalTokenCount"])
+	prevReasoning := dst.ReasoningTokens
+	if thoughts > 0 {
+		dst.ReasoningTokens = thoughts
 	}
-	if v := asInt64(um["thoughtsTokenCount"]); v > 0 {
-		dst.ReasoningTokens = v
+	if hasCand || hasThoughts {
+		effCand := cand
+		if !hasCand && dst.OutputTokens > prevReasoning {
+			effCand = dst.OutputTokens - prevReasoning
+		}
+		// Gemini's native candidatesTokenCount excludes thoughtsTokenCount; fold
+		// thoughts into canonical OutputTokens unless totalTokenCount confirms
+		// the upstream proxy already included thoughts in candidatesTokenCount.
+		if total > 0 && dst.InputTokens > 0 && effCand > 0 && total <= dst.InputTokens+effCand {
+			dst.OutputTokens = effCand
+		} else {
+			dst.OutputTokens = effCand + dst.ReasoningTokens
+		}
 	}
 }

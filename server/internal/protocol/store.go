@@ -165,7 +165,8 @@ func migrateSchema(db *sql.DB) error {
 			resolved_by TEXT NOT NULL DEFAULT '',
 			expires_at INTEGER NOT NULL,
 			created_at INTEGER NOT NULL,
-			resolved_at INTEGER NOT NULL DEFAULT 0
+			resolved_at INTEGER NOT NULL DEFAULT 0,
+			meta_json TEXT NOT NULL DEFAULT '{}'
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_approvals_session_status ON pending_approvals(session_id, status);`,
 		`CREATE TABLE IF NOT EXISTS client_dedup (
@@ -216,6 +217,7 @@ func migrateSchema(db *sql.DB) error {
 		`ALTER TABLE sessions ADD COLUMN last_completed_at INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE sessions ADD COLUMN last_read_seq INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE sessions ADD COLUMN last_read_at INTEGER NOT NULL DEFAULT 0;`,
+		`ALTER TABLE pending_approvals ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}';`,
 	}
 	for _, stmt := range alterStmts {
 		if _, err := db.Exec(stmt); err != nil {
@@ -241,6 +243,7 @@ type SessionUpdate struct {
 	WorkspaceName   *string
 	WorkspacePath   *string
 	GitBranch       *string
+	MetaJSON        *string
 }
 
 const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, (SELECT COUNT(*) FROM session_queue q WHERE q.session_id = sessions.session_id), meta_json`
@@ -444,6 +447,10 @@ func (s *Store) UpdateSessionFields(sessionID string, opts SessionUpdate) (*Sess
 	if opts.GitBranch != nil {
 		setClauses = append(setClauses, "git_branch = ?")
 		args = append(args, *opts.GitBranch)
+	}
+	if opts.MetaJSON != nil {
+		setClauses = append(setClauses, "meta_json = ?")
+		args = append(args, *opts.MetaJSON)
 	}
 	args = append(args, sessionID)
 
@@ -951,6 +958,15 @@ func (s *Store) ListRecentEvents(sessionID string, limit int) ([]EventEnvelope, 
 	return out, rows.Err()
 }
 
+type approvalMeta struct {
+	Title            string           `json:"title,omitempty"`
+	CallID           string           `json:"call_id,omitempty"`
+	MCPArgs          any              `json:"mcp_args,omitempty"`
+	Rationale        string           `json:"rationale,omitempty"`
+	AllowedDecisions []string         `json:"allowed_decisions,omitempty"`
+	Questions        []map[string]any `json:"questions,omitempty"`
+}
+
 // SavePendingApproval persists an approval request.
 func (s *Store) SavePendingApproval(a PendingApproval) error {
 	if a.CreatedAt == 0 {
@@ -961,17 +977,26 @@ func (s *Store) SavePendingApproval(a PendingApproval) error {
 	}
 	reasonsJSON, _ := json.Marshal(a.RiskReasons)
 	brJSON, _ := json.Marshal(a.BlastRadius)
+	metaJSON, _ := json.Marshal(approvalMeta{
+		Title:            a.Title,
+		CallID:           a.CallID,
+		MCPArgs:          a.MCPArgs,
+		Rationale:        a.Rationale,
+		AllowedDecisions: a.AllowedDecisions,
+		Questions:        a.Questions,
+	})
 	_, err := s.db.Exec(`
-		INSERT INTO pending_approvals (approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO pending_approvals (approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at, meta_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(approval_id) DO UPDATE SET
 			status = excluded.status,
 			decision = excluded.decision,
 			resolved_by = excluded.resolved_by,
-			resolved_at = excluded.resolved_at`,
+			resolved_at = excluded.resolved_at,
+			meta_json = excluded.meta_json`,
 		a.ApprovalID, a.SessionID, a.TurnID, a.RPCID, a.Kind, a.RiskLevel,
 		string(reasonsJSON), a.Command, a.DiffPreview, string(brJSON),
-		a.Status, a.Decision, a.ResolvedBy, a.ExpiresAt, a.CreatedAt, a.ResolvedAt,
+		a.Status, a.Decision, a.ResolvedBy, a.ExpiresAt, a.CreatedAt, a.ResolvedAt, string(metaJSON),
 	)
 	return err
 }
@@ -999,11 +1024,11 @@ func (s *Store) ListPendingApprovals(sessionID string) ([]PendingApproval, error
 	var err error
 	if sessionID != "" {
 		rows, err = s.db.Query(`
-			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at
+			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at, meta_json
 			FROM pending_approvals WHERE session_id = ? AND status = 'pending' ORDER BY created_at ASC`, sessionID)
 	} else {
 		rows, err = s.db.Query(`
-			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at
+			SELECT approval_id, session_id, turn_id, rpc_id, kind, risk_level, risk_reasons_json, command, diff_preview, blast_radius_json, status, decision, resolved_by, expires_at, created_at, resolved_at, meta_json
 			FROM pending_approvals WHERE status = 'pending' ORDER BY created_at ASC`)
 	}
 	if err != nil {
@@ -1013,16 +1038,27 @@ func (s *Store) ListPendingApprovals(sessionID string) ([]PendingApproval, error
 	out := []PendingApproval{}
 	for rows.Next() {
 		var a PendingApproval
-		var reasonsStr, brStr string
+		var reasonsStr, brStr, metaStr string
 		if err := rows.Scan(&a.ApprovalID, &a.SessionID, &a.TurnID, &a.RPCID, &a.Kind, &a.RiskLevel,
 			&reasonsStr, &a.Command, &a.DiffPreview, &brStr,
-			&a.Status, &a.Decision, &a.ResolvedBy, &a.ExpiresAt, &a.CreatedAt, &a.ResolvedAt); err != nil {
+			&a.Status, &a.Decision, &a.ResolvedBy, &a.ExpiresAt, &a.CreatedAt, &a.ResolvedAt, &metaStr); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(reasonsStr), &a.RiskReasons)
 		var br any
 		if err := json.Unmarshal([]byte(brStr), &br); err == nil {
 			a.BlastRadius = br
+		}
+		if metaStr != "" {
+			var meta approvalMeta
+			if err := json.Unmarshal([]byte(metaStr), &meta); err == nil {
+				a.Title = meta.Title
+				a.CallID = meta.CallID
+				a.MCPArgs = meta.MCPArgs
+				a.Rationale = meta.Rationale
+				a.AllowedDecisions = meta.AllowedDecisions
+				a.Questions = meta.Questions
+			}
 		}
 		out = append(out, a)
 	}

@@ -75,56 +75,113 @@ func unwrapSignatureEnvelope(encoded, wantKind, wantModel, wantKeyDomain string)
 	return ws.SigBlob, ws.Redacted, true
 }
 
-// boundedResponseCache stores full input+output items by response_id so
-// previous_response_id can be expanded into stateless input[] for any upstream.
+// boundedResponseCache stores full input+output items scoped by (sessionID,
+// response_id) so previous_response_id can be expanded into stateless input[]
+// without cross-session leakage or unbounded memory growth.
 type boundedResponseCache struct {
-	mu      sync.Mutex
-	maxSize int
-	order   []string
-	entries map[string][]any
+	mu       sync.Mutex
+	maxSize  int
+	maxBytes int
+	curBytes int
+	order    []string
+	entries  map[string]responseCacheEntry
 }
 
+type responseCacheEntry struct {
+	items []any
+	bytes int
+}
+
+const defaultRespCacheMaxBytes = 64 << 20 // 64 MiB
+
 func newBoundedResponseCache(maxSize int) *boundedResponseCache {
+	return newBoundedResponseCacheWithLimit(maxSize, defaultRespCacheMaxBytes)
+}
+
+func newBoundedResponseCacheWithLimit(maxSize, maxBytes int) *boundedResponseCache {
 	if maxSize <= 0 {
 		maxSize = 256
 	}
+	if maxBytes <= 0 {
+		maxBytes = defaultRespCacheMaxBytes
+	}
 	return &boundedResponseCache{
-		maxSize: maxSize,
-		entries: make(map[string][]any),
+		maxSize:  maxSize,
+		maxBytes: maxBytes,
+		entries:  make(map[string]responseCacheEntry),
 	}
 }
 
+func respCacheKey(sessionID, responseID string) string {
+	return sessionID + "\x00" + responseID
+}
+
 func (c *boundedResponseCache) Put(responseID string, items []any) {
+	c.PutForSession("", responseID, items)
+}
+
+func (c *boundedResponseCache) PutForSession(sessionID, responseID string, items []any) {
 	if responseID == "" || len(items) == 0 {
 		return
 	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return
+	}
+	sz := len(raw)
+	// Do not cache single oversized payloads that would immediately evict the cache.
+	if sz > c.maxBytes/4 {
+		return
+	}
+	key := respCacheKey(sessionID, responseID)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.entries[responseID]; !exists {
-		c.order = append(c.order, responseID)
+	if prev, exists := c.entries[key]; exists {
+		c.curBytes -= prev.bytes
+		c.removeFromOrderLocked(key)
 	}
+	c.order = append(c.order, key)
 	copied := make([]any, len(items))
 	copy(copied, items)
-	c.entries[responseID] = copied
-	for len(c.order) > c.maxSize {
+	c.entries[key] = responseCacheEntry{items: copied, bytes: sz}
+	c.curBytes += sz
+	for len(c.order) > 0 && (len(c.order) > c.maxSize || c.curBytes > c.maxBytes) {
 		evict := c.order[0]
 		c.order = c.order[1:]
-		delete(c.entries, evict)
+		if ent, ok := c.entries[evict]; ok {
+			c.curBytes -= ent.bytes
+			delete(c.entries, evict)
+		}
+	}
+}
+
+func (c *boundedResponseCache) removeFromOrderLocked(key string) {
+	for i, k := range c.order {
+		if k == key {
+			c.order = append(c.order[:i], c.order[i+1:]...)
+			return
+		}
 	}
 }
 
 func (c *boundedResponseCache) Get(responseID string) ([]any, bool) {
+	return c.GetForSession("", responseID)
+}
+
+func (c *boundedResponseCache) GetForSession(sessionID, responseID string) ([]any, bool) {
 	if responseID == "" {
 		return nil, false
 	}
+	key := respCacheKey(sessionID, responseID)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	items, ok := c.entries[responseID]
+	ent, ok := c.entries[key]
 	if !ok {
 		return nil, false
 	}
-	copied := make([]any, len(items))
-	copy(copied, items)
+	copied := make([]any, len(ent.items))
+	copy(copied, ent.items)
 	return copied, true
 }
 
@@ -140,7 +197,7 @@ type signatureSideTable struct {
 
 func newSignatureSideTable(maxSize int) *signatureSideTable {
 	if maxSize <= 0 {
-		maxSize = 512
+		maxSize = 2048
 	}
 	return &signatureSideTable{
 		maxSize: maxSize,
@@ -154,9 +211,15 @@ func (t *signatureSideTable) Put(key, wrapped string) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, exists := t.entries[key]; !exists {
-		t.order = append(t.order, key)
+	if _, exists := t.entries[key]; exists {
+		for i, k := range t.order {
+			if k == key {
+				t.order = append(t.order[:i], t.order[i+1:]...)
+				break
+			}
+		}
 	}
+	t.order = append(t.order, key)
 	t.entries[key] = wrapped
 	for len(t.order) > t.maxSize {
 		evict := t.order[0]

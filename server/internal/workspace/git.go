@@ -55,11 +55,12 @@ type GitFileStatus struct {
 
 // GitStatusResult summarizes repository branch and dirty files.
 type GitStatusResult struct {
-	IsGitRepo bool            `json:"is_git_repo"`
-	Branch    string          `json:"branch"`
-	HeadSHA   string          `json:"head_sha,omitempty"`
-	Clean     bool            `json:"clean"`
-	Files     []GitFileStatus `json:"files"`
+	IsGitRepo   bool               `json:"is_git_repo"`
+	Branch      string             `json:"branch"`
+	HeadSHA     string             `json:"head_sha,omitempty"`
+	Clean       bool               `json:"clean"`
+	Files       []GitFileStatus    `json:"files"`
+	Checkpoints []ShadowCheckpoint `json:"checkpoints,omitempty"`
 }
 
 // DiffHunk is a parsed unified diff hunk supporting per-hunk revert.
@@ -105,7 +106,7 @@ type ShadowCheckpoint struct {
 // GitStatus inspects repository branch and working tree status.
 func GitStatus(ctx context.Context, root string) (*GitStatusResult, error) {
 	if _, err := runGit(ctx, root, nil, nil, "rev-parse", "--is-inside-work-tree"); err != nil {
-		return &GitStatusResult{IsGitRepo: false, Clean: true, Files: []GitFileStatus{}}, nil
+		return &GitStatusResult{IsGitRepo: false, Clean: true, Files: []GitFileStatus{}, Checkpoints: []ShadowCheckpoint{}}, nil
 	}
 
 	out, err := runGit(ctx, root, nil, nil, "status", "--porcelain=v1", "-b")
@@ -115,9 +116,10 @@ func GitStatus(ctx context.Context, root string) (*GitStatusResult, error) {
 	headOut, _ := runGit(ctx, root, nil, nil, "rev-parse", "--short", "HEAD")
 
 	res := &GitStatusResult{
-		IsGitRepo: true,
-		HeadSHA:   strings.TrimSpace(headOut),
-		Files:     []GitFileStatus{},
+		IsGitRepo:   true,
+		HeadSHA:     strings.TrimSpace(headOut),
+		Files:       []GitFileStatus{},
+		Checkpoints: []ShadowCheckpoint{},
 	}
 
 	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
@@ -164,6 +166,9 @@ func GitStatus(ctx context.Context, root string) (*GitStatusResult, error) {
 		})
 	}
 	res.Clean = len(res.Files) == 0
+	if cps, cpErr := ListShadowCheckpoints(ctx, root); cpErr == nil && cps != nil {
+		res.Checkpoints = cps
+	}
 	return res, nil
 }
 
@@ -452,18 +457,47 @@ func ParseUnifiedDiff(raw string) []DiffFile {
 }
 
 // RevertHunk reverses a single hunk (0-indexed) in filePath using git apply -R.
+// Falls back to staged hunks (via git diff --cached + git apply -R --index) and
+// untracked added files (deleting the file when hunkIndex == 0).
 func RevertHunk(ctx context.Context, root, filePath string, hunkIndex int) error {
-	if _, err := ResolveBeneath(root, filePath); err != nil {
-		return err
-	}
-	// Diff working tree against index/HEAD for this file.
-	raw, err := runGit(ctx, root, nil, nil, "diff", "--no-color", "--unified=3", "--", filepath.ToSlash(filePath))
+	target, err := ResolveBeneath(root, filePath)
 	if err != nil {
 		return err
 	}
+	slashed := filepath.ToSlash(filePath)
+	// 1. Try unstaged diff working tree against index.
+	raw, err := runGit(ctx, root, nil, nil, "diff", "--no-color", "--unified=3", "--", slashed)
+	if err != nil {
+		return err
+	}
+	staged := false
 	files := ParseUnifiedDiff(raw)
 	if len(files) == 0 {
-		return errors.New("no unstaged diff hunks found for file")
+		// 2. Fallback to staged diff against HEAD (or empty tree when unborn).
+		cachedRaw, cErr := runGit(ctx, root, nil, nil, "diff", "--cached", "--no-color", "--unified=3", "--", slashed)
+		if cErr == nil {
+			files = ParseUnifiedDiff(cachedRaw)
+			if len(files) > 0 {
+				staged = true
+			}
+		}
+	}
+	if len(files) == 0 {
+		// 3. Fallback to untracked added file (synthesized as a single hunk 0).
+		if untracked, uErr := runGit(ctx, root, nil, nil, "ls-files", "--others", "--exclude-standard", "--", slashed); uErr == nil && strings.TrimSpace(untracked) != "" {
+			if hunkIndex != 0 {
+				return fmt.Errorf("hunk index %d out of range (0..0)", hunkIndex)
+			}
+			realRoot, rErr := ResolveBeneath(root, "")
+			if rErr != nil {
+				return rErr
+			}
+			if isProtectedGitWrite(realRoot, target) {
+				return ErrProtectedPath
+			}
+			return os.Remove(target)
+		}
+		return errors.New("no diff hunks found for file")
 	}
 	df := files[0]
 	if hunkIndex < 0 || hunkIndex >= len(df.Hunks) {
@@ -483,6 +517,10 @@ func RevertHunk(ctx context.Context, root, filePath string, hunkIndex int) error
 		patch.WriteByte('\n')
 	}
 
+	if staged {
+		_, err = runGit(ctx, root, nil, strings.NewReader(patch.String()), "apply", "-R", "--index", "--unidiff-zero", "-")
+		return err
+	}
 	_, err = runGit(ctx, root, nil, strings.NewReader(patch.String()), "apply", "-R", "--unidiff-zero", "-")
 	return err
 }

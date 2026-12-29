@@ -49,11 +49,18 @@ func TestWriteCodexConfigTOMLAndNoProxyEnv(t *testing.T) {
 	}
 
 	t.Setenv("OPENAI_API_KEY", "sk-must-not-leak")
+	t.Setenv("CODEX_API_KEY", "sk-codex-must-not-leak")
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-must-not-leak")
+	t.Setenv("DEEPSEEK_API_KEY", "sk-ds-must-not-leak")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "ant-must-not-leak")
+	cfg.ExtraEnv = []string{"CODEX_API_KEY=extra-secret", "SAFE_EXTRA=ok"}
 	env := BuildSubprocessEnv(cfg)
-	var sawNoProxy, sawToken bool
+	var sawNoProxy, sawToken, sawSafeExtra bool
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "OPENAI_API_KEY=") {
-			t.Fatalf("OPENAI_API_KEY leaked into subprocess env!")
+		for _, banned := range []string{"OPENAI_API_KEY=", "CODEX_API_KEY=", "OPENROUTER_API_KEY=", "DEEPSEEK_API_KEY=", "ANTHROPIC_AUTH_TOKEN="} {
+			if strings.HasPrefix(kv, banned) {
+				t.Fatalf("%s leaked into subprocess env: %q", banned, kv)
+			}
 		}
 		if kv == "NO_PROXY=127.0.0.1,localhost,::1,*.mewhub.internal" {
 			sawNoProxy = true
@@ -61,9 +68,12 @@ func TestWriteCodexConfigTOMLAndNoProxyEnv(t *testing.T) {
 		if kv == "MEWHUB_SESSION_TOKEN=mht_v1.s1.deadbeef" {
 			sawToken = true
 		}
+		if kv == "SAFE_EXTRA=ok" {
+			sawSafeExtra = true
+		}
 	}
-	if !sawNoProxy || !sawToken {
-		t.Fatalf("missing required env vars: noProxy=%v token=%v", sawNoProxy, sawToken)
+	if !sawNoProxy || !sawToken || !sawSafeExtra {
+		t.Fatalf("missing required env vars: noProxy=%v token=%v safeExtra=%v", sawNoProxy, sawToken, sawSafeExtra)
 	}
 }
 

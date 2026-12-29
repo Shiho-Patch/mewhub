@@ -377,3 +377,75 @@ func TestGitDiffUntrackedAndGitOpsWithAskPassCleanup(t *testing.T) {
 		t.Fatalf("token leaked in scrubbed error: %v", scrubbed)
 	}
 }
+
+func TestListTreeModTimeMilliseconds(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "hello.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := ListTree(ws, "", 2)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ListTree: %+v err=%v", entries, err)
+	}
+	if entries[0].ModTime < 1_000_000_000_000 {
+		t.Fatalf("expected mod_time in Unix milliseconds (>=1e12), got %d", entries[0].ModTime)
+	}
+	single, err := ListTree(ws, "hello.txt", 1)
+	if err != nil || len(single) != 1 || single[0].ModTime < 1_000_000_000_000 {
+		t.Fatalf("single-file ListTree expected UnixMilli mod_time, got %+v err=%v", single, err)
+	}
+}
+
+func TestGitStatusCheckpointsAndRevertHunkStagedUntracked(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+		return string(out)
+	}
+	git("init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\ntwo\n"), 0o644)
+	git("add", "a.txt")
+	git("commit", "-m", "init")
+
+	if _, err := CreateShadowCheckpoint(ctx, repo, "trn_cp_1"); err != nil {
+		t.Fatalf("CreateShadowCheckpoint: %v", err)
+	}
+	st, err := GitStatus(ctx, repo)
+	if err != nil || !st.IsGitRepo || len(st.Checkpoints) != 1 || st.Checkpoints[0].TurnID != "trn_cp_1" {
+		t.Fatalf("expected GitStatus.Checkpoints to contain trn_cp_1, got %+v err=%v", st, err)
+	}
+
+	// Stage a change and revert it via RevertHunk.
+	_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\nstaged-change\n"), 0o644)
+	git("add", "a.txt")
+	if err := RevertHunk(ctx, repo, "a.txt", 0); err != nil {
+		t.Fatalf("RevertHunk staged: %v", err)
+	}
+	gotA, _ := os.ReadFile(filepath.Join(repo, "a.txt"))
+	if string(gotA) != "one\ntwo\n" {
+		t.Fatalf("expected staged revert to restore a.txt, got %q", string(gotA))
+	}
+
+	// Untracked file removed via RevertHunk(0).
+	newFile := filepath.Join(repo, "untracked.txt")
+	_ = os.WriteFile(newFile, []byte("new"), 0o644)
+	if err := RevertHunk(ctx, repo, "untracked.txt", 0); err != nil {
+		t.Fatalf("RevertHunk untracked: %v", err)
+	}
+	if _, err := os.Stat(newFile); !os.IsNotExist(err) {
+		t.Fatalf("expected untracked.txt removed by RevertHunk, err=%v", err)
+	}
+}

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -86,10 +87,11 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, Map<String, bool>> _workspacePinOverrides = {};
   final Map<String, bool> _sessionPinOverrides = {};
 
-  String _clientAppVersion = '2.6.0';
+  String _clientAppVersion = '2.7.0';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
+  String? _lastSyncSettingsSignature;
   bool _isAppInForeground = true;
   bool _initialized = false;
   bool _disposed = false;
@@ -323,6 +325,7 @@ class WorkAppState extends ChangeNotifier {
     } else {
       _activeSessionId = null;
     }
+    _lastSyncSettingsSignature = _computeSyncSettingsSignature();
     store.addListener(_onSettingsStoreChanged);
     _initialized = true;
     notifyListeners();
@@ -686,6 +689,7 @@ class WorkAppState extends ChangeNotifier {
     _lastUpgradeOutcomeByNode.remove(nodeId);
     _conflictsByNode.remove(nodeId);
     _syncStatusByNode.remove(nodeId);
+    _workspacePinOverrides.remove(nodeId);
     _sessionPinOverrides.removeWhere((id, _) => removedSessionIds.contains(id));
 
     if (_activeNodeId == nodeId) {
@@ -1034,7 +1038,13 @@ class WorkAppState extends ChangeNotifier {
     final isEmptySession =
         session != null &&
         session.nodeId == targetNodeId &&
-        (controller == null || (controller.entries.isEmpty && !controller.isRunning && controller.lastSeq == 0)) &&
+        session.queuedCount == 0 &&
+        (controller == null ||
+            (controller.entries.isEmpty &&
+                !controller.isRunning &&
+                controller.lastSeq == 0 &&
+                controller.pendingOutbox.isEmpty &&
+                controller.cloudQueue.isEmpty)) &&
         session.lastAckedSeq == 0 &&
         !session.state.isActive;
 
@@ -1053,8 +1063,11 @@ class WorkAppState extends ChangeNotifier {
       WorkSession? remote;
       try {
         remote = await transport.updateRemoteSession(session.id, workspaceId: normalizedTarget);
-      } catch (_) {
-        return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
+      } on ApiException catch (e) {
+        if (e.status == 409) {
+          return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
+        }
+        rethrow;
       }
       final matched =
           remote != null &&
@@ -1195,6 +1208,7 @@ class WorkAppState extends ChangeNotifier {
       }
     }
     for (final session in candidates) {
+      if (session.worktreePath.trim().isNotEmpty) continue;
       final normalizedSessionPath = _normalizeWorkspacePath(session.workspacePath);
       final matches =
           session.workspacePath == workspaceId ||
@@ -1547,9 +1561,28 @@ class WorkAppState extends ChangeNotifier {
     if (session == null) {
       throw StateError('Work session "$sessionId" not found');
     }
+    final previousNodeId = _activeNodeId;
+    final previousSessionId = _activeSessionId;
+    final nodeChanged = previousNodeId != null && previousNodeId != session.nodeId;
     _activeSessionId = session.id;
     _activeNodeId = session.nodeId;
+    if (nodeChanged) {
+      _selectedWorkspaceFilter = null;
+      _activeWorkspaces = const [];
+      _activeSkills = const [];
+      final prevTransport = _transports[previousNodeId];
+      if (prevTransport != null && prevTransport.isConnected) {
+        if (previousSessionId != null) {
+          unawaited(prevTransport.unsubscribeSession(previousSessionId).catchError((Object _) {}));
+        }
+        unawaited(disconnectNode(previousNodeId).catchError((Object _) {}));
+      }
+      if (store.value.work.activeNodeId != session.nodeId) {
+        store.update((s) => s.copyWith(work: s.work.copyWith(activeNodeId: session.nodeId)));
+      }
+    }
     final controller = await _ensureController(session);
+    if (_disposed) return controller;
 
     if (controller.session.modelRef.trim().isEmpty) {
       final resolvedModel = resolveEffectiveWorkModelRef(
@@ -1558,9 +1591,11 @@ class WorkAppState extends ChangeNotifier {
         session: controller.session,
         node: _findNode(session.nodeId),
         nodeSessions: sessionsForNode(session.nodeId),
+        allowedProviderIds: store.value.work.syncedProvidersFor(session.nodeId).toSet(),
       );
       if (resolvedModel.isNotEmpty) {
-        await controller.updateModelRef(resolvedModel);
+        await controller.updateModelRef(resolvedModel, awaitRemote: false);
+        if (_disposed) return controller;
       }
     }
 
@@ -1571,14 +1606,24 @@ class WorkAppState extends ChangeNotifier {
 
     final transport = _transports[session.nodeId];
     if (transport != null && transport.isConnected) {
+      if (nodeChanged) {
+        unawaited(refreshActiveWorkspaces());
+        unawaited(refreshActiveSkills(workspaceId: session.workspacePath));
+      }
       unawaited(
         controller
             .hydrateFromRemote()
             .catchError((Object _) => 0)
             .then((_) async {
               if (_disposed || !transport.isConnected) return;
-              if (_activeSessionId == session.id &&
-                  _mode == AppWorkspaceMode.work &&
+              if (_activeSessionId != session.id) return;
+              if (!nodeChanged && previousSessionId != null && previousSessionId != session.id) {
+                final prevCtrl = _controllers[previousSessionId];
+                if (prevCtrl == null || !prevCtrl.isRunning) {
+                  unawaited(transport.unsubscribeSession(previousSessionId).catchError((Object _) {}));
+                }
+              }
+              if (_mode == AppWorkspaceMode.work &&
                   _isAppInForeground &&
                   controller.session.lastCompletedSeq > controller.session.lastReadSeq) {
                 unawaited(markSessionRead(session.id));
@@ -1587,8 +1632,10 @@ class WorkAppState extends ChangeNotifier {
             })
             .catchError((Object _) {}),
       );
+    } else if (nodeChanged) {
+      unawaited(connectNode(session.nodeId).catchError((Object _) {}));
     }
-    notifyListeners();
+    if (!_disposed) notifyListeners();
     return controller;
   }
 
@@ -1732,7 +1779,12 @@ class WorkAppState extends ChangeNotifier {
     final explicitModel = modelRef?.trim() ?? '';
     final effectiveModel = explicitModel.isNotEmpty
         ? canonicalWorkModelRef(store.value, explicitModel)
-        : resolveEffectiveWorkModelRef(store.value, node: targetNode, nodeSessions: sessionsForNode(targetNode.id));
+        : resolveEffectiveWorkModelRef(
+            store.value,
+            node: targetNode,
+            nodeSessions: sessionsForNode(targetNode.id),
+            allowedProviderIds: store.value.work.syncedProvidersFor(targetNode.id).toSet(),
+          );
     if (effectiveModel.isNotEmpty) {
       _rememberNodeModel(targetNode.id, effectiveModel);
     }
@@ -1750,7 +1802,10 @@ class WorkAppState extends ChangeNotifier {
           executionTier: effectiveTier,
           engineId: effectiveEngineId,
         );
-      } catch (_) {
+      } catch (e) {
+        if (!WorkSessionController.isTransportDisconnectError(e, transportConnected: transport.isConnected)) {
+          rethrow;
+        }
         session = WorkSession(
           nodeId: targetNode.id,
           workspacePath: effectiveWorkspace,
@@ -1822,7 +1877,7 @@ class WorkAppState extends ChangeNotifier {
       final transport = _transports[existing.nodeId];
       if (transport != null && transport.isConnected) {
         unawaited(transport.unsubscribeSession(sessionId).catchError((Object _) {}));
-        unawaited(transport.archiveRemoteSession(sessionId).catchError((Object _) {}));
+        await transport.archiveRemoteSession(sessionId);
       }
     }
     await _removeLocalSession(sessionId);
@@ -1858,8 +1913,8 @@ class WorkAppState extends ChangeNotifier {
       return;
     }
     try {
-      await bulkDeleteSessions(existing.nodeId, [sessionId], hardDelete: true);
       unawaited(transport.unsubscribeSession(sessionId).catchError((Object _) {}));
+      await bulkDeleteSessions(existing.nodeId, [sessionId], hardDelete: true);
     } on ApiException catch (e) {
       if (e.status == 404 || e.status == 405) {
         await deleteSession(sessionId);
@@ -1971,6 +2026,11 @@ class WorkAppState extends ChangeNotifier {
     );
     if (result.conflicts.isNotEmpty) {
       _conflictsByNode[nodeId] = result.conflicts;
+    } else if (result.pushedEntityCount > 0 || fullSnapshot) {
+      _conflictsByNode.remove(nodeId);
+    }
+    if (!fullSnapshot && result.pushedEntityCount == 0 && result.conflicts.isEmpty) {
+      return result;
     }
     final updated = node.copyWith(syncRevision: result.revision, lastSeenAt: DateTime.now());
     await db.saveWorkNode(updated);
@@ -1988,6 +2048,11 @@ class WorkAppState extends ChangeNotifier {
       final status = await transport.fetchSyncStatus();
       if (!_disposed) {
         _syncStatusByNode[nodeId] = status;
+        if (status.conflicts.isNotEmpty) {
+          _conflictsByNode[nodeId] = status.conflicts;
+        } else {
+          _conflictsByNode.remove(nodeId);
+        }
         notifyListeners();
       }
       return status;
@@ -2017,7 +2082,11 @@ class WorkAppState extends ChangeNotifier {
     final transport = await _requireTransport(nodeId);
     await transport.resolveSyncConflict(entityId, resolution);
     final remaining = (_conflictsByNode[nodeId] ?? const []).where((c) => c.entityId != entityId).toList();
-    _conflictsByNode[nodeId] = remaining;
+    if (remaining.isEmpty) {
+      _conflictsByNode.remove(nodeId);
+    } else {
+      _conflictsByNode[nodeId] = remaining;
+    }
     notifyListeners();
     await fetchSyncStatus(nodeId);
   }
@@ -2088,6 +2157,9 @@ class WorkAppState extends ChangeNotifier {
     bool hardDelete = false,
   }) async {
     final transport = await _requireTransport(nodeId);
+    for (final sid in sessionIds) {
+      unawaited(transport.unsubscribeSession(sid).catchError((Object _) {}));
+    }
     final res = await transport.bulkDeleteSessions(sessionIds, hardDelete: hardDelete);
     for (final sid in sessionIds) {
       await _removeLocalSession(sid);
@@ -3026,8 +3098,96 @@ class WorkAppState extends ChangeNotifier {
 
   // ---------------------------------------------------------------- internals
 
+  String _computeSyncSettingsSignature() {
+    final s = store.value;
+    final w = s.work;
+    return jsonEncode({
+      'providers': s.providers
+          .map(
+            (p) => {
+              'id': p.id,
+              'kind': p.kind.name,
+              'name': p.name,
+              'base': p.trimmedBaseUrl,
+              'key': p.apiKey,
+              'chatPath': p.chatPath,
+              'responsesPath': p.responsesPath,
+              'useResponsesApi': p.useResponsesApi,
+              'includeHistoryReasoning': p.includeHistoryReasoning,
+              'promptCaching': p.promptCaching,
+              'vertex': p.vertex,
+              'proxyId': p.proxyId,
+              'headers': p.headers.map((h) => [h.key, h.value]).toList(),
+              'models': p.models
+                  .map(
+                    (m) => {
+                      'id': m.id,
+                      'modelId': m.modelId,
+                      'displayName': m.displayName,
+                      'contextLength': m.contextLength,
+                      'headers': m.headers.map((h) => [h.key, h.value]).toList(),
+                      'bodies': m.bodies.map((b) => [b.key, b.value]).toList(),
+                    },
+                  )
+                  .toList(),
+            },
+          )
+          .toList(),
+      'mcps': s.mcpServers
+          .map(
+            (m) => {
+              'id': m.id,
+              'name': m.name,
+              'url': m.url,
+              'transport': m.transport.name,
+              'enabled': m.enabled,
+              'disabledTools': m.disabledTools.toList()..sort(),
+              'headers': m.headers,
+            },
+          )
+          .toList(),
+      'search': s.currentSearch == null
+          ? null
+          : {
+              'id': s.currentSearch!.id,
+              'type': s.currentSearch!.type.name,
+              'url': s.currentSearch!.url,
+              'apiKey': s.currentSearch!.apiKey,
+              'maxResults': s.currentSearch!.maxResults,
+            },
+      'prompts': s.customPromptTemplates.map((t) => [t.id, t.title, t.content]).toList(),
+      'assistants': s.assistants
+          .map(
+            (a) => {
+              'id': a.id,
+              'name': a.name,
+              'systemPrompt': a.systemPrompt,
+              'toolApproval': a.toolApproval,
+              'headers': a.headers.map((h) => [h.key, h.value]).toList(),
+            },
+          )
+          .toList(),
+      'currentAssistantId': s.currentAssistantId,
+      'proxies': s.proxies.map((p) => [p.id, p.url]).toList(),
+      'proxy': s.proxy,
+      'network': s.network.toJson(),
+      'syncedProvidersByNode': w.syncedProvidersByNode,
+      'syncedMcpByNode': w.syncedMcpByNode,
+      'syncSearchByNode': w.syncSearchByNode,
+      'syncPromptsByNode': w.syncPromptsByNode,
+      'syncGithubTokenToNodes': w.syncGithubTokenToNodes,
+      'githubUsername': w.githubUsername,
+      'githubTokenHash': store.githubToken.isEmpty ? '' : sha256HexSync(utf8.encode(store.githubToken)),
+    });
+  }
+
   void _onSettingsStoreChanged() {
     if (_disposed) return;
+    final sig = _computeSyncSettingsSignature();
+    if (_lastSyncSettingsSignature != null && _lastSyncSettingsSignature == sig) {
+      return;
+    }
+    _lastSyncSettingsSignature = sig;
     _syncDebounceTimer?.cancel();
     _syncDebounceTimer = Timer(syncDebounce, () {
       unawaited(_syncAllAuthorizedOnlineNodes());
@@ -3046,7 +3206,9 @@ class WorkAppState extends ChangeNotifier {
           workPrefs.syncSearchFor(node.id) ||
           workPrefs.syncPromptsFor(node.id) ||
           (workPrefs.syncGithubTokenToNodes && store.githubToken.isNotEmpty) ||
-          syncService.lastSyncedHashes(node.id).isNotEmpty;
+          syncService.lastSyncedHashes(node.id).isNotEmpty ||
+          syncService.hasSyncedState(node.id) ||
+          node.syncRevision > 0;
       if (!hasAuthorized) continue;
       try {
         await syncNodeNow(node.id);
@@ -3162,6 +3324,7 @@ class WorkAppState extends ChangeNotifier {
 
     // Remove local sessions deleted/archived on another device unless they have queued offline commands.
     final localNodeSessions = _sessions.where((s) => s.nodeId == nodeId).toList();
+    String? switchedActiveSessionId;
     for (final local in localNodeSessions) {
       if (remoteIds.contains(local.id)) continue;
       final pending = await db.listWorkOutbox(sessionId: local.id);
@@ -3172,11 +3335,24 @@ class WorkAppState extends ChangeNotifier {
       if (_activeSessionId == local.id) {
         final nodeRemaining = sessionsForNode(nodeId);
         _activeSessionId = nodeRemaining.isEmpty ? null : nodeRemaining.first.id;
+        switchedActiveSessionId = _activeSessionId;
       }
     }
 
     if (_disposed) return;
     notifyListeners();
+
+    if (switchedActiveSessionId != null) {
+      final switched = _findSession(switchedActiveSessionId);
+      if (switched != null) {
+        final ctrl = await _ensureController(switched);
+        if (hydrateHistory && transport.isConnected) {
+          try {
+            await ctrl.hydrateFromRemote();
+          } catch (_) {}
+        }
+      }
+    }
 
     if (hydrateHistory && transport.isConnected) {
       final candidates = mergedList.where((s) => (remoteSeqById[s.id] ?? 0) > (localMaxSeqById[s.id] ?? 0)).toList()
@@ -3239,7 +3415,8 @@ class WorkAppState extends ChangeNotifier {
       nodeId: nodeId,
       workspacePath: effectiveWorkspacePath,
       workspaceName: effectiveWorkspaceName,
-      gitBranch: remote.gitBranch.isNotEmpty ? remote.gitBranch : (local?.gitBranch ?? ''),
+      gitBranch: remote.gitBranch,
+      worktreePath: remote.worktreePath,
       title: remote.title,
       state: remote.state,
       approvalPolicy: remote.approvalPolicy,
@@ -3370,13 +3547,17 @@ class WorkAppState extends ChangeNotifier {
     for (final item in remaining) {
       if (_disposed || !transport.isConnected) return;
       if (handledSessionIds.contains(item.sessionId)) continue;
+      if (item.status == 'failed') continue;
       await db.updateWorkOutboxStatus(item.id, status: 'sending');
       try {
         await transport.sendRpc(item.kind, item.payload, clientMsgId: item.clientMsgId);
         await db.deleteWorkOutboxItem(item.id);
       } catch (e) {
-        await db.incrementWorkOutboxRetry(item.id, lastError: e.toString(), status: 'pending');
-        break;
+        if (WorkSessionController.isTransportDisconnectError(e, transportConnected: transport.isConnected)) {
+          await db.incrementWorkOutboxRetry(item.id, lastError: e.toString(), status: 'pending');
+          break;
+        }
+        await db.incrementWorkOutboxRetry(item.id, lastError: e.toString(), status: 'failed');
       }
     }
   }
@@ -3439,18 +3620,20 @@ class WorkAppState extends ChangeNotifier {
         }
         final transport = _transports[nodeId];
         if (transport != null && transport.isConnected && (merged.id == _activeSessionId || merged.state.isActive)) {
+          final currentSubSeq = transport.subscribedSeq(merged.id);
           if (remoteSeq > localMaxSeq) {
             unawaited(
               _ensureController(merged)
                   .then(
                     (c) => c.hydrateFromRemote().then((_) async {
                       if (_disposed || !transport.isConnected) return;
+                      if (merged.id != _activeSessionId && !c.session.state.isActive) return;
                       await transport.subscribeSession(merged.id, lastSeq: c.lastSeq);
                     }),
                   )
                   .catchError((Object _) {}),
             );
-          } else {
+          } else if (currentSubSeq == null) {
             unawaited(transport.subscribeSession(merged.id, lastSeq: localMaxSeq).catchError((Object _) {}));
           }
         }
@@ -3584,7 +3767,8 @@ class WorkAppState extends ChangeNotifier {
     await db.deleteWorkSession(sessionId);
     _sessions = _sessions.where((s) => s.id != sessionId).toList();
     if (_activeSessionId == sessionId) {
-      _activeSessionId = _sessions.isEmpty ? null : _sessions.first.id;
+      final nodeSessions = _activeNodeId == null ? const <WorkSession>[] : sessionsForNode(_activeNodeId!);
+      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
     }
     if (!_disposed) notifyListeners();
   }

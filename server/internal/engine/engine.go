@@ -140,6 +140,11 @@ type CompactableWorker interface {
 	CompactThread(ctx context.Context) error
 }
 
+// AsyncCompactableWorker is optionally implemented by workers whose native compaction runs asynchronously as a turn.
+type AsyncCompactableWorker interface {
+	StartCompact(ctx context.Context) (turnID string, async bool, err error)
+}
+
 // ReviewableWorker is optionally implemented by workers supporting native code review execution.
 type ReviewableWorker interface {
 	StartReview(ctx context.Context, instructions, baseBranch string) (string, error)
@@ -158,6 +163,19 @@ type RevertibleWorker interface {
 // ShellWorker is optionally implemented by workers supporting native thread shell command execution.
 type ShellWorker interface {
 	RunShellCommand(ctx context.Context, command string, timeoutMs int64) error
+}
+
+// ShellCommandResult captures structured output and exit code from a native shell command.
+type ShellCommandResult struct {
+	ExitCode int
+	Stdout   string
+	Stderr   string
+	Output   string
+}
+
+// DetailedShellWorker is optionally implemented by workers that return captured stdout/stderr/exit code.
+type DetailedShellWorker interface {
+	RunShellCommandDetailed(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error)
 }
 
 // MCPInspectableWorker is optionally implemented by workers exposing live MCP server status and reload.
@@ -487,24 +505,9 @@ func ResolveCanonicalBinary(bin string) string {
 // when present on disk, and injects CODEX_HOME + MEWHUB_SESSION_TOKEN.
 func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	var env []string
-	// Strip upstream API keys and conflicting proxy/CLI overrides from inherited env.
-	skipPrefixes := []string{
-		"OPENAI_API_KEY=", "ANTHROPIC_API_KEY=", "GEMINI_API_KEY=", "GOOGLE_API_KEY=",
-		"CODEX_HOME=", "CODEX_CLI_PATH=", "MEWHUB_SESSION_TOKEN=", "NO_PROXY=", "no_proxy=",
-	}
 	var pathKey, pathVal string
 	var sawPath bool
-	for _, kv := range os.Environ() {
-		skip := false
-		for _, p := range skipPrefixes {
-			if strings.HasPrefix(kv, p) {
-				skip = true
-				break
-			}
-		}
-		if skip {
-			continue
-		}
+	for _, kv := range ScrubSubprocessEnv(os.Environ()) {
 		if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(kv[:eq], "PATH") {
 			if !sawPath {
 				pathKey = kv[:eq]
@@ -542,6 +545,9 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 		env = append(env, pathKey+"="+pathVal)
 	}
 
+	if len(cfg.ExtraEnv) > 0 {
+		env = append(env, ScrubSubprocessEnv(cfg.ExtraEnv)...)
+	}
 	env = append(env,
 		"CODEX_HOME="+cfg.CodexHome,
 		"MEWHUB_SESSION_TOKEN="+cfg.SessionToken,
@@ -551,7 +557,6 @@ func BuildSubprocessEnv(cfg LaunchConfig) []string {
 	if !sandbox.IsFullBypassPolicy(cfg.ApprovalPolicy) && !cfg.SandboxNetwork {
 		env = append(env, "CODEX_SANDBOX_NETWORK_DISABLED=1")
 	}
-	env = append(env, cfg.ExtraEnv...)
 	return env
 }
 
@@ -730,6 +735,8 @@ var scrubbedEnvKeys = map[string]struct{}{
 	"OPENAI_API_KEY":                 {},
 	"OPENAI_AUTH_TOKEN":              {},
 	"OPENAI_BASE_URL":                {},
+	"OPENAI_ORGANIZATION":            {},
+	"CODEX_API_KEY":                  {},
 	"ANTHROPIC_API_KEY":              {},
 	"ANTHROPIC_AUTH_TOKEN":           {},
 	"ANTHROPIC_BASE_URL":             {},
@@ -750,9 +757,11 @@ var scrubbedEnvKeys = map[string]struct{}{
 	"IS_SANDBOX":                     {},
 	"GEMINI_API_KEY":                 {},
 	"GOOGLE_API_KEY":                 {},
+	"GOOGLE_GEMINI_BASE_URL":         {},
 	"GOOGLE_GENERATIVE_AI_API_KEY":   {},
 	"GOOGLE_APPLICATION_CREDENTIALS": {},
 	"AZURE_OPENAI_API_KEY":           {},
+	"AZURE_OPENAI_ENDPOINT":          {},
 	"OPENROUTER_API_KEY":             {},
 	"DEEPSEEK_API_KEY":               {},
 	"XAI_API_KEY":                    {},

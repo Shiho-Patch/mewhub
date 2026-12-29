@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -113,7 +116,7 @@ func (a *ClaudeCodeAdapter) StartWorker(_ context.Context, cfg LaunchConfig, cb 
 		mcpPath:             mcpPath,
 		ownedTempDir:        ownedTempDir,
 		pendingApprovals:    make(map[string]*claudePendingApproval),
-		sessionAllowedTools: make(map[string]bool),
+		sessionAllowedTools: make(map[string]sandbox.RiskLevel),
 	}, nil
 }
 
@@ -139,7 +142,7 @@ type claudeCodeWorker struct {
 
 	apprMu              sync.Mutex
 	pendingApprovals    map[string]*claudePendingApproval
-	sessionAllowedTools map[string]bool
+	sessionAllowedTools map[string]sandbox.RiskLevel
 }
 
 func (w *claudeCodeWorker) SetApprovalPolicy(policy string) {
@@ -255,6 +258,8 @@ type claudeToolMeta struct {
 	name       string
 	kind       string
 	isSubagent bool
+	isPlanTool bool
+	diffEntry  map[string]any
 	startedAt  time.Time
 	agentName  string
 	agentRole  string
@@ -264,16 +269,17 @@ type claudeToolMeta struct {
 }
 
 type claudeStreamState struct {
-	msgSeq              int
-	blockKinds          map[int]string
-	blockItemIDs        map[int]string
-	streamedTextIDs     []string
-	streamedThinkIDs    []string
-	streamedTextThisMsg bool
-	streamedThinkMsg    bool
-	sawAnyAssistantText bool
-	sawCompactBoundary  bool
-	activeTools         map[string]claudeToolMeta
+	msgSeq                int
+	blockKinds            map[int]string
+	blockItemIDs          map[int]string
+	streamedTextIDs       []string
+	streamedThinkIDs      []string
+	streamedTextThisMsg   bool
+	streamedThinkMsg      bool
+	sawAnyAssistantText   bool
+	sawCompactBoundary    bool
+	suppressCompactNotice bool
+	activeTools           map[string]claudeToolMeta
 }
 
 func newClaudeStreamState() *claudeStreamState {
@@ -317,13 +323,14 @@ func (w *claudeCodeWorker) ResumeThread(_ context.Context, threadID string) erro
 	tid := strings.TrimSpace(threadID)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.pendingForkFrom = ""
 	if isClaudePlaceholderID(tid) {
-		if tid != "" {
+		if tid != "" && tid != w.threadPlaceholder {
 			w.threadPlaceholder = tid
+			w.pendingForkFrom = ""
 		}
 		return nil
 	}
+	w.pendingForkFrom = ""
 	w.claudeSessionID = tid
 	w.threadPlaceholder = tid
 	return nil
@@ -348,15 +355,30 @@ func (w *claudeCodeWorker) ForkThread(_ context.Context, threadID string) (strin
 	return forkPlaceholder, nil
 }
 
+type claudeTurnOptions struct {
+	ephemeralPolicy       bool
+	suppressCompactNotice bool
+}
+
+func (w *claudeCodeWorker) restoreEphemeralPolicyFiles() {
+	w.mu.Lock()
+	curPolicy := NormalizeApprovalPolicy(w.cfg.ApprovalPolicy)
+	w.mu.Unlock()
+	w.fileMu.Lock()
+	_ = writeClaudeSettingsJSON(w.configDir, curPolicy)
+	_ = writeDefaultClaudeMD(w.configDir, curPolicy)
+	w.fileMu.Unlock()
+}
+
 func (w *claudeCodeWorker) StartTurn(ctx context.Context, req TurnRequest) (string, error) {
-	turn, err := w.startTurnInternal(ctx, req)
+	turn, err := w.startTurnInternal(ctx, req, claudeTurnOptions{})
 	if err != nil {
 		return "", err
 	}
 	return turn.turnID, nil
 }
 
-func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest) (*claudeActiveTurn, error) {
+func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest, opts claudeTurnOptions) (*claudeActiveTurn, error) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -389,9 +411,11 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 	curCfgPolicy := w.cfg.ApprovalPolicy
 	w.mu.Unlock()
 	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(req.ApprovalPolicy, curCfgPolicy))
-	w.mu.Lock()
-	w.cfg.ApprovalPolicy = effectivePolicy
-	w.mu.Unlock()
+	if !opts.ephemeralPolicy {
+		w.mu.Lock()
+		w.cfg.ApprovalPolicy = effectivePolicy
+		w.mu.Unlock()
+	}
 
 	effectiveModel := strings.TrimSpace(req.ModelID)
 	if effectiveModel == "" {
@@ -402,25 +426,37 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 		effectiveEffort = w.cfg.ReasoningEffort
 	}
 
+	restoreIfEphemeral := func() {
+		if opts.ephemeralPolicy {
+			w.restoreEphemeralPolicyFiles()
+		}
+	}
+
 	w.fileMu.Lock()
 	if err := writeClaudeSettingsJSON(w.configDir, effectivePolicy); err != nil {
 		w.fileMu.Unlock()
+		restoreIfEphemeral()
 		return nil, err
 	}
 	if err := writeDefaultClaudeMD(w.configDir, effectivePolicy); err != nil {
 		w.fileMu.Unlock()
+		restoreIfEphemeral()
 		return nil, err
 	}
 	w.fileMu.Unlock()
 
 	permMode := NormalizeClaudePermissionMode(effectivePolicy)
-	useInteractiveAsk := permMode == "default" || permMode == "acceptEdits"
+	useInteractiveAsk := permMode == "default" || permMode == "acceptEdits" || (permMode == "plan" && !opts.ephemeralPolicy)
 	useStdinJSON := useInteractiveAsk || len(req.Images) > 0
+	cliPermMode := permMode
+	if permMode == "plan" && useInteractiveAsk {
+		cliPermMode = "default"
+	}
 
 	args := buildClaudeTurnArgs(claudeTurnArgOptions{
 		mcpPath:           w.mcpPath,
 		modelID:           effectiveModel,
-		permMode:          permMode,
+		permMode:          cliPermMode,
 		resumeID:          resumeID,
 		forkFrom:          forkFrom,
 		useInteractiveAsk: useInteractiveAsk,
@@ -442,6 +478,7 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 	cmd, stdinPipe, stdoutPipe, stderrPipe, err := spawnClaudeCmd(runCtx, claudeBin, w.cfg.WorkspacePath, args, env, useStdinJSON)
 	if err != nil {
 		cancel()
+		restoreIfEphemeral()
 		return nil, fmt.Errorf("start claude: %w", err)
 	}
 	turn.cmd = cmd
@@ -456,6 +493,7 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 			_ = sandbox.KillProcessGroup(cmd.Process.Pid, 500*time.Millisecond)
 		}
 		_ = cmd.Wait()
+		restoreIfEphemeral()
 		return nil, errors.New("claude-code worker is closed")
 	}
 	w.activeTurn = turn
@@ -477,6 +515,7 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 				_ = sandbox.KillProcessGroup(cmd.Process.Pid, 500*time.Millisecond)
 			}
 			_ = cmd.Wait()
+			restoreIfEphemeral()
 			return nil, fmt.Errorf("write claude user message: %w", err)
 		}
 		if !useInteractiveAsk {
@@ -489,11 +528,11 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest)
 		startedPayload["client_msg_id"] = req.ClientMsgID
 	}
 	if len(req.Images) > 0 {
-		startedPayload["images"] = req.Images
+		startedPayload["attachments"] = req.Images
 	}
 	w.emit(protocol.EventTurnStarted, turnID, "", startedPayload)
 
-	go w.runTurnLoop(runCtx, turn, req, claudeBin, env, effectiveModel, permMode, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
+	go w.runTurnLoop(runCtx, turn, req, opts, claudeBin, env, effectiveModel, cliPermMode, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
 	return turn, nil
 }
 
@@ -641,6 +680,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 	runCtx context.Context,
 	turn *claudeActiveTurn,
 	req TurnRequest,
+	opts claudeTurnOptions,
 	claudeBin string,
 	env []string,
 	effectiveModel string,
@@ -656,7 +696,16 @@ func (w *claudeCodeWorker) runTurnLoop(
 	defer turn.cancel()
 	defer turn.closeStdin()
 
+	var restoreOnce sync.Once
+	restoreEphemeral := func() {
+		if opts.ephemeralPolicy {
+			restoreOnce.Do(w.restoreEphemeralPolicyFiles)
+		}
+	}
+	defer restoreEphemeral()
+
 	state := newClaudeStreamState()
+	state.suppressCompactNotice = opts.suppressCompactNotice
 	attemptInteractive := useInteractiveAsk
 	attemptPermMode := initialPermMode
 	curStdout := stdout
@@ -751,6 +800,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 						attemptInteractive = true
 						attemptPermMode = "acceptEdits"
 						state = newClaudeStreamState()
+						state.suppressCompactNotice = opts.suppressCompactNotice
 						curStdout = fbStdout
 						curStderr = fbStderr
 						continue
@@ -799,6 +849,7 @@ func (w *claudeCodeWorker) runTurnLoop(
 					attemptInteractive = false
 					attemptPermMode = "acceptEdits"
 					state = newClaudeStreamState()
+					state.suppressCompactNotice = opts.suppressCompactNotice
 					curStdout = fbStdout
 					curStderr = fbStderr
 					continue
@@ -823,6 +874,8 @@ func (w *claudeCodeWorker) runTurnLoop(
 			w.activeTurn = nil
 		}
 		w.mu.Unlock()
+
+		restoreEphemeral()
 
 		if interrupted {
 			if !alreadyEmittedInterrupt {
@@ -983,11 +1036,13 @@ func (w *claudeCodeWorker) handleSystemEvent(turnID string, state *claudeStreamS
 		return true
 	case "compact_boundary":
 		state.sawCompactBoundary = true
-		w.emit(protocol.EventSystemNotice, turnID, "", map[string]any{
-			"severity": "info",
-			"code":     "context_compacted",
-			"message":  "Context compacted.",
-		})
+		if !state.suppressCompactNotice {
+			w.emit(protocol.EventSystemNotice, turnID, "", map[string]any{
+				"severity": "info",
+				"code":     "context_compacted",
+				"message":  "Context compacted.",
+			})
+		}
 	}
 	return false
 }
@@ -1200,10 +1255,31 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 		return
 	}
 
+	if toolName == "TodoWrite" {
+		if rawTodos, hasTodos := input["todos"].([]any); hasTodos {
+			steps := normalizeClaudeTodoSteps(rawTodos)
+			state.activeTools[callID] = claudeToolMeta{
+				name:       toolName,
+				kind:       "plan",
+				isPlanTool: true,
+				startedAt:  time.Now(),
+			}
+			w.emit(protocol.EventPlanUpdated, turnID, callID, map[string]any{
+				"steps": steps,
+			})
+			return
+		}
+	}
+
 	kind, title, argsPreview, riskLevel := classifyClaudeToolUse(toolName, input)
+	var diffEntry map[string]any
+	if kind == "file_edit" {
+		diffEntry = buildClaudeDiffFileEntry(toolName, input, w.cfg.WorkspacePath)
+	}
 	state.activeTools[callID] = claudeToolMeta{
 		name:      toolName,
 		kind:      kind,
+		diffEntry: diffEntry,
 		startedAt: time.Now(),
 	}
 
@@ -1219,14 +1295,10 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 		startedPayload["args"] = input
 	}
 	w.emit(protocol.EventToolStarted, turnID, callID, startedPayload)
+}
 
-	if kind == "file_edit" {
-		if diffEntry := buildClaudeDiffFileEntry(toolName, input); diffEntry != nil {
-			w.emit(protocol.EventFileDiffUpdated, turnID, callID, map[string]any{
-				"files": []map[string]any{diffEntry},
-			})
-		}
-	}
+func isMewHubWebMCPTool(toolName string) bool {
+	return strings.HasPrefix(toolName, "mcp__mewhub_web__")
 }
 
 func classifyClaudeToolUse(toolName string, input map[string]any) (kind, title, argsPreview, riskLevel string) {
@@ -1276,9 +1348,15 @@ func classifyClaudeToolUse(toolName string, input map[string]any) (kind, title, 
 	case "WebFetch":
 		u := firstString(input, "url")
 		return "web_fetch", "WebFetch " + u, u, string(sandbox.RiskL0)
+	case "TodoWrite":
+		return "plan", "TodoWrite", compactJSONPreview(input, 240), string(sandbox.RiskL0)
 	default:
 		if strings.HasPrefix(toolName, "mcp__") {
-			return "mcp", toolName, compactJSONPreview(input, 240), string(sandbox.RiskL1)
+			risk := string(sandbox.RiskL1)
+			if isMewHubWebMCPTool(toolName) {
+				risk = string(sandbox.RiskL0)
+			}
+			return "mcp", toolName, compactJSONPreview(input, 240), risk
 		}
 		return "tool", toolName, compactJSONPreview(input, 240), string(sandbox.RiskL1)
 	}
@@ -1300,7 +1378,7 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 		}
 		callID := firstString(block, "tool_use_id", "id")
 		isErr, _ := block["is_error"].(bool)
-		output, truncated := truncateRunes(extractClaudeToolResultText(block["content"]), claudeMaxToolOutRunes)
+		rawOutput := extractClaudeToolResultText(block["content"])
 
 		meta, hasMeta := state.activeTools[callID]
 		if hasMeta {
@@ -1311,7 +1389,12 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 			durationMs = time.Since(meta.startedAt).Milliseconds()
 		}
 
+		if hasMeta && meta.isPlanTool {
+			continue
+		}
+
 		if hasMeta && meta.isSubagent {
+			output, _ := truncateRunes(cleanClaudeAgentOutputPreview(rawOutput), claudeMaxToolOutRunes)
 			now := time.Now().UnixMilli()
 			status := "completed"
 			evType := protocol.EventAgentCompleted
@@ -1342,6 +1425,13 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 			continue
 		}
 
+		output, truncated := truncateRunes(rawOutput, claudeMaxToolOutRunes)
+		if !isErr && hasMeta && meta.diffEntry != nil {
+			w.emit(protocol.EventFileDiffUpdated, turnID, callID, map[string]any{
+				"files": []map[string]any{meta.diffEntry},
+			})
+		}
+
 		streamName := "stdout"
 		status := "completed"
 		if isErr {
@@ -1357,19 +1447,45 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 			})
 		}
 		kind := "tool"
-		if hasMeta && meta.kind != "" {
-			kind = meta.kind
+		toolName := ""
+		if hasMeta {
+			if meta.kind != "" {
+				kind = meta.kind
+			}
+			toolName = meta.name
 		}
-		w.emit(protocol.EventToolCompleted, turnID, callID, map[string]any{
+		completedPayload := map[string]any{
 			"call_id":     callID,
 			"kind":        kind,
 			"status":      status,
 			"is_error":    isErr,
-			"output":      output,
 			"duration_ms": durationMs,
 			"truncated":   truncated,
-		})
+		}
+		if toolName != "" {
+			completedPayload["name"] = toolName
+		}
+		// On error, output was already emitted via tool.output_delta(stream="stderr").
+		// Omit duplicating identical text in tool.completed.output.
+		if !isErr {
+			completedPayload["output"] = output
+		}
+		w.emit(protocol.EventToolCompleted, turnID, callID, completedPayload)
 	}
+}
+
+func isClaudeFatalResultError(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, "api error") ||
+		strings.Contains(lower, "401") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "invalid api key") ||
+		strings.Contains(lower, "session token") ||
+		strings.Contains(lower, "credit balance") ||
+		strings.Contains(lower, "authentication")
 }
 
 func (w *claudeCodeWorker) handleResultEvent(turn *claudeActiveTurn, state *claudeStreamState, effectiveModel string, raw map[string]any) {
@@ -1410,6 +1526,25 @@ func (w *claudeCodeWorker) handleResultEvent(turn *claudeActiveTurn, state *clau
 
 	subtype := firstString(raw, "subtype")
 	isErr, _ := raw["is_error"].(bool)
+	resText := strings.TrimSpace(firstString(raw, "result"))
+	if strings.EqualFold(subtype, "success") && isErr && (state.sawAnyAssistantText || (resText != "" && !isClaudeFatalResultError(resText))) {
+		w.emit(protocol.EventSystemNotice, turn.turnID, "", map[string]any{
+			"severity": "warning",
+			"code":     "tool_policy_denied",
+			"message":  "One or more tool calls were blocked by the active permission policy during this turn.",
+		})
+		w.mu.Lock()
+		if !state.sawAnyAssistantText && resText != "" {
+			turn.pendingFallbackText = resText
+		}
+		turn.pendingTerminalType = protocol.EventTurnCompleted
+		turn.pendingTerminalPayload = map[string]any{
+			"status":  "completed",
+			"subtype": subtype,
+		}
+		w.mu.Unlock()
+		return
+	}
 	if isErr || strings.HasPrefix(strings.ToLower(subtype), "error") {
 		errMsg := strings.TrimSpace(firstString(raw, "result", "error"))
 		if errMsg == "" {
@@ -1445,10 +1580,8 @@ func (w *claudeCodeWorker) handleResultEvent(turn *claudeActiveTurn, state *clau
 	}
 
 	w.mu.Lock()
-	if !state.sawAnyAssistantText {
-		if resText := strings.TrimSpace(firstString(raw, "result")); resText != "" {
-			turn.pendingFallbackText = resText
-		}
+	if !state.sawAnyAssistantText && resText != "" {
+		turn.pendingFallbackText = resText
 	}
 	turn.pendingTerminalType = protocol.EventTurnCompleted
 	turn.pendingTerminalPayload = map[string]any{
@@ -1510,6 +1643,11 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 				title = "Bash command"
 			}
 			risk = sandbox.ClassifyCommand(cmdStr, w.cfg.WorkspacePath)
+		case "Read", "Glob", "Grep", "LS", "NotebookRead", "TodoRead", "TodoWrite", "ToolSearch", "ListAgents", "ReportFindings", "Skill", "WebFetch", "WebSearch":
+			kind = "tool"
+			title = toolName
+			cmdStr = compactJSONPreview(input, 240)
+			risk = sandbox.RiskAssessment{Level: sandbox.RiskL0, Reasons: []string{"read-only tool"}}
 		case "Edit", "Write", "MultiEdit", "NotebookEdit":
 			kind = "file_change"
 			fp := firstString(input, "file_path", "path", "notebook_path")
@@ -1518,7 +1656,7 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 				title = toolName + " " + fp
 			}
 			cmdStr = fp
-			if diffEntry := buildClaudeDiffFileEntry(toolName, input); diffEntry != nil {
+			if diffEntry := buildClaudeDiffFileEntry(toolName, input, w.cfg.WorkspacePath); diffEntry != nil {
 				diffPreview = firstString(diffEntry, "raw_diff", "diff")
 			}
 			risk = sandbox.RiskAssessment{Level: sandbox.RiskL1, Reasons: []string{"workspace file edit"}}
@@ -1527,7 +1665,11 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 				kind = "mcp_tool"
 				title = toolName
 				cmdStr = compactJSONPreview(input, 240)
-				risk = sandbox.RiskAssessment{Level: sandbox.RiskL2, Reasons: []string{"external MCP tool call"}}
+				if isMewHubWebMCPTool(toolName) {
+					risk = sandbox.RiskAssessment{Level: sandbox.RiskL0, Reasons: []string{"built-in MewHub web tool"}}
+				} else {
+					risk = sandbox.RiskAssessment{Level: sandbox.RiskL2, Reasons: []string{"external MCP tool call"}}
+				}
 			} else {
 				kind = "permission_escalation"
 				title = toolName
@@ -1590,9 +1732,9 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 
 	if !isUserInput && risk.Level != sandbox.RiskL3 {
 		w.apprMu.Lock()
-		allowedForSession := w.sessionAllowedTools[toolName]
+		maxAllowed, hasSessionAllow := w.sessionAllowedTools[toolName]
 		w.apprMu.Unlock()
-		if allowedForSession {
+		if hasSessionAllow && sandboxRiskRank(risk.Level) <= sandboxRiskRank(maxAllowed) {
 			_ = turn.writeJSONLine(buildClaudeControlAllow(requestID, input, nil, false))
 			w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
 				"approval_id": "auto_" + uuid.NewString(),
@@ -1667,6 +1809,7 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 	case outcome = <-pending.ch:
 		if outcome.cancelled {
 			w.deletePendingApproval(approvalID)
+			w.notifyApprovalResolved(approvalID, turn.turnID, "deny", "cancelled")
 			return
 		}
 	case <-timer.C:
@@ -1675,25 +1818,42 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 		if !pending.deliver(timeoutOutcome) {
 			outcome = <-pending.ch
 			if outcome.cancelled {
+				w.notifyApprovalResolved(approvalID, turn.turnID, "deny", "cancelled")
 				return
 			}
 			break
 		}
 		outcome = <-pending.ch
 		resolvedBy = "timeout"
-		if w.cb.OnApprovalResolved != nil {
-			w.cb.OnApprovalResolved(approvalID, "deny", resolvedBy)
-		}
-		w.emit(protocol.EventApprovalResolved, turn.turnID, "", map[string]any{
-			"approval_id": approvalID,
-			"decision":    "deny",
-			"resolved_by": resolvedBy,
-		})
+		w.notifyApprovalResolved(approvalID, turn.turnID, "deny", resolvedBy)
 	case <-attemptDone:
 		w.deletePendingApproval(approvalID)
+		if !pending.deliver(claudeApprovalOutcome{cancelled: true}) {
+			outcome = <-pending.ch
+			if outcome.cancelled {
+				w.notifyApprovalResolved(approvalID, turn.turnID, "deny", "cancelled")
+			}
+			return
+		}
+		w.notifyApprovalResolved(approvalID, turn.turnID, "deny", "turn_ended")
 		return
 	case <-turn.done:
 		w.deletePendingApproval(approvalID)
+		if !pending.deliver(claudeApprovalOutcome{cancelled: true}) {
+			outcome = <-pending.ch
+			if outcome.cancelled {
+				w.notifyApprovalResolved(approvalID, turn.turnID, "deny", "cancelled")
+			}
+			return
+		}
+		w.mu.Lock()
+		interrupted := turn.interrupted
+		w.mu.Unlock()
+		reason := "turn_ended"
+		if interrupted {
+			reason = "turn_interrupted"
+		}
+		w.notifyApprovalResolved(approvalID, turn.turnID, "deny", reason)
 		return
 	}
 	w.deletePendingApproval(approvalID)
@@ -1701,7 +1861,13 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 	if isClaudeAllowDecision(outcome.decision) {
 		if !isUserInput && risk.Level != sandbox.RiskL3 && isClaudeSessionAllowDecision(outcome.decision) && toolName != "" {
 			w.apprMu.Lock()
-			w.sessionAllowedTools[toolName] = true
+			if w.sessionAllowedTools == nil {
+				w.sessionAllowedTools = make(map[string]sandbox.RiskLevel)
+			}
+			prev, exists := w.sessionAllowedTools[toolName]
+			if !exists || sandboxRiskRank(risk.Level) > sandboxRiskRank(prev) {
+				w.sessionAllowedTools[toolName] = risk.Level
+			}
 			w.apprMu.Unlock()
 		}
 		_ = turn.writeJSONLine(buildClaudeControlAllow(requestID, input, outcome.answers, isUserInput))
@@ -1717,6 +1883,32 @@ func (w *claudeCodeWorker) handleControlRequest(turn *claudeActiveTurn, attemptD
 		}
 	}
 	_ = turn.writeJSONLine(buildClaudeControlDeny(requestID, denyMsg))
+}
+
+func sandboxRiskRank(level sandbox.RiskLevel) int {
+	switch level {
+	case sandbox.RiskL0:
+		return 0
+	case sandbox.RiskL1:
+		return 1
+	case sandbox.RiskL2:
+		return 2
+	case sandbox.RiskL3:
+		return 3
+	default:
+		return 2
+	}
+}
+
+func (w *claudeCodeWorker) notifyApprovalResolved(approvalID, turnID, decision, resolvedBy string) {
+	if w.cb.OnApprovalResolved != nil {
+		w.cb.OnApprovalResolved(approvalID, decision, resolvedBy)
+	}
+	w.emit(protocol.EventApprovalResolved, turnID, "", map[string]any{
+		"approval_id": approvalID,
+		"decision":    decision,
+		"resolved_by": resolvedBy,
+	})
 }
 
 func (w *claudeCodeWorker) deletePendingApproval(approvalID string) {
@@ -1833,14 +2025,7 @@ func (w *claudeCodeWorker) ResolveApprovalWithAnswers(_ context.Context, approva
 	if !delivered {
 		return fmt.Errorf("approval %s already resolved", approvalID)
 	}
-	if w.cb.OnApprovalResolved != nil {
-		w.cb.OnApprovalResolved(approvalID, decision, "user")
-	}
-	w.emit(protocol.EventApprovalResolved, pending.turnID, "", map[string]any{
-		"approval_id": approvalID,
-		"decision":    decision,
-		"resolved_by": "user",
-	})
+	w.notifyApprovalResolved(approvalID, pending.turnID, decision, "user")
 	return nil
 }
 
@@ -1854,6 +2039,9 @@ func (w *claudeCodeWorker) CompactThread(ctx context.Context) error {
 	turn, err := w.startTurnInternal(ctx, TurnRequest{
 		Prompt:         "/compact",
 		ApprovalPolicy: "plan",
+	}, claudeTurnOptions{
+		ephemeralPolicy:       true,
+		suppressCompactNotice: true,
 	})
 	if err != nil {
 		return err
@@ -1896,16 +2084,37 @@ func (w *claudeCodeWorker) StartReviewWithTarget(ctx context.Context, instructio
 	if instructions != "" {
 		fmt.Fprintf(&prompt, "\n\nAdditional focus instructions:\n%s", instructions)
 	}
-	return w.StartTurn(ctx, TurnRequest{
+	turn, err := w.startTurnInternal(ctx, TurnRequest{
 		Prompt:         prompt.String(),
 		ApprovalPolicy: "plan",
+	}, claudeTurnOptions{
+		ephemeralPolicy: true,
 	})
+	if err != nil {
+		return "", err
+	}
+	return turn.turnID, nil
 }
 
 func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, timeoutMs int64) error {
+	_, err := w.runShellCommandExec(ctx, command, timeoutMs)
+	return err
+}
+
+func (w *claudeCodeWorker) RunShellCommandDetailed(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error) {
+	res, err := w.runShellCommandExec(ctx, command, timeoutMs)
+	if err != nil {
+		if _, isExit := err.(*exec.ExitError); isExit {
+			return res, nil
+		}
+	}
+	return res, err
+}
+
+func (w *claudeCodeWorker) runShellCommandExec(ctx context.Context, command string, timeoutMs int64) (ShellCommandResult, error) {
 	command = strings.TrimSpace(command)
 	if command == "" {
-		return errors.New("command is required")
+		return ShellCommandResult{}, errors.New("command is required")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -1943,12 +2152,12 @@ func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, 
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return ShellCommandResult{}, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
-		return err
+		return ShellCommandResult{}, err
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
@@ -1959,13 +2168,15 @@ func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, 
 			"status":  "failed",
 			"output":  err.Error(),
 		})
-		return err
+		return ShellCommandResult{}, err
 	}
 
 	var (
-		outMu  sync.Mutex
-		outBuf strings.Builder
-		wg     sync.WaitGroup
+		outMu     sync.Mutex
+		outBuf    strings.Builder
+		stdoutBuf strings.Builder
+		stderrBuf strings.Builder
+		wg        sync.WaitGroup
 	)
 	stream := func(r io.Reader, name string) {
 		defer wg.Done()
@@ -1975,6 +2186,11 @@ func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, 
 			line := sc.Text() + "\n"
 			outMu.Lock()
 			outBuf.WriteString(line)
+			if name == "stderr" {
+				stderrBuf.WriteString(line)
+			} else {
+				stdoutBuf.WriteString(line)
+			}
 			outMu.Unlock()
 			w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
 				"call_id": itemID,
@@ -2000,6 +2216,8 @@ func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, 
 		}
 	}
 	output, truncated := truncateRunes(outBuf.String(), claudeMaxToolOutRunes)
+	stdoutStr, _ := truncateRunes(stdoutBuf.String(), claudeMaxToolOutRunes)
+	stderrStr, _ := truncateRunes(stderrBuf.String(), claudeMaxToolOutRunes)
 	w.emit(protocol.EventToolCompleted, turnID, itemID, map[string]any{
 		"call_id":   itemID,
 		"kind":      "shell",
@@ -2009,25 +2227,43 @@ func (w *claudeCodeWorker) RunShellCommand(ctx context.Context, command string, 
 		"output":    output,
 		"truncated": truncated,
 	})
-	return waitErr
+	return ShellCommandResult{
+		ExitCode: exitCode,
+		Stdout:   stdoutStr,
+		Stderr:   stderrStr,
+		Output:   output,
+	}, waitErr
 }
 
 func (w *claudeCodeWorker) ListMCPStatus(_ context.Context) ([]map[string]any, error) {
+	servers := buildClaudeMCPServersMap(w.cfg)
 	w.mu.Lock()
 	live := w.mcpStatuses
 	w.mu.Unlock()
 	if len(live) > 0 {
 		out := make([]map[string]any, 0, len(live))
 		for _, m := range live {
-			cp := make(map[string]any, len(m))
+			cp := make(map[string]any, len(m)+1)
 			for k, v := range m {
 				cp[k] = v
+			}
+			if firstString(cp, "url") == "" {
+				if name := firstString(cp, "name"); name != "" {
+					cfgEntry, ok := servers[name]
+					if !ok {
+						cfgEntry, ok = servers[sanitizeTOMLKey(name)]
+					}
+					if ok {
+						if u := firstString(cfgEntry, "url"); u != "" {
+							cp["url"] = u
+						}
+					}
+				}
 			}
 			out = append(out, cp)
 		}
 		return out, nil
 	}
-	servers := buildClaudeMCPServersMap(w.cfg)
 	keys := make([]string, 0, len(servers))
 	for k := range servers {
 		keys = append(keys, k)
@@ -2035,10 +2271,14 @@ func (w *claudeCodeWorker) ListMCPStatus(_ context.Context) ([]map[string]any, e
 	sort.Strings(keys)
 	out := make([]map[string]any, 0, len(keys))
 	for _, name := range keys {
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":   name,
 			"status": "configured",
-		})
+		}
+		if u := firstString(servers[name], "url"); u != "" {
+			entry["url"] = u
+		}
+		out = append(out, entry)
 	}
 	return out, nil
 }
@@ -2184,7 +2424,13 @@ func writeClaudeSettingsJSON(configDir, policy string) error {
 		}
 	case "plan":
 		perms["defaultMode"] = "plan"
-		perms["allow"] = []string{"Read", "Glob", "Grep", "LS", "TodoRead"}
+		perms["allow"] = []string{
+			"Read", "Glob", "Grep", "LS", "TodoRead",
+			"Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
+			"Bash(git show:*)", "Bash(git ls-files:*)", "Bash(git rev-parse:*)",
+			"Bash(git --no-optional-locks status:*)", "Bash(git --no-optional-locks diff:*)",
+			"mcp__mewhub_web__*",
+		}
 		perms["deny"] = []string{"Write", "Edit", "MultiEdit", "NotebookEdit"}
 	case "sandbox_auto":
 		perms["defaultMode"] = "acceptEdits"
@@ -2193,9 +2439,10 @@ func writeClaudeSettingsJSON(configDir, policy string) error {
 			"TodoRead", "TodoWrite", "NotebookEdit",
 			"Bash(git status:*)", "Bash(git diff:*)", "Bash(git log:*)",
 			"Bash(ls:*)", "Bash(cat:*)", "Bash(rg:*)",
+			"mcp__mewhub_web__*",
 		}
 	default:
-		perms["allow"] = []string{"Read", "Glob", "Grep", "LS", "TodoRead"}
+		perms["allow"] = []string{"Read", "Glob", "Grep", "LS", "TodoRead", "mcp__mewhub_web__*"}
 	}
 	doc := map[string]any{
 		"permissions": perms,
@@ -2211,11 +2458,64 @@ func writeClaudeSettingsJSON(configDir, policy string) error {
 	return nil
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func urlEffectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func isLoopbackMCPURL(rawURL, proxyAddr string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if !isLoopbackHost(u.Hostname()) {
+		return false
+	}
+	addr := strings.TrimSpace(proxyAddr)
+	if addr == "" {
+		return true
+	}
+	if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
+		addr = "http://" + addr
+	}
+	pu, err := url.Parse(addr)
+	if err != nil || !isLoopbackHost(pu.Hostname()) {
+		return false
+	}
+	if pu.Port() != "" {
+		return urlEffectivePort(u) == urlEffectivePort(pu)
+	}
+	return true
+}
+
 func buildClaudeMCPServersMap(cfg LaunchConfig) map[string]map[string]any {
 	servers := make(map[string]map[string]any)
-	headers := map[string]string{
-		"Authorization": "Bearer " + cfg.SessionToken,
-	}
+	token := strings.TrimSpace(cfg.SessionToken)
 	for _, mcp := range cfg.MCPServers {
 		name := sanitizeTOMLKey(strings.TrimSpace(mcp.ID))
 		if name == "" {
@@ -2225,22 +2525,33 @@ func buildClaudeMCPServersMap(cfg LaunchConfig) map[string]map[string]any {
 		if name == "" || u == "" {
 			continue
 		}
-		servers[name] = map[string]any{
-			"type":    "http",
-			"url":     u,
-			"headers": headers,
+		entry := map[string]any{
+			"type": "http",
+			"url":  u,
 		}
+		if token != "" && isLoopbackMCPURL(u, cfg.ProxyAddr) {
+			entry["headers"] = map[string]string{
+				"Authorization": "Bearer " + token,
+			}
+		}
+		servers[name] = entry
 	}
 	if addr := strings.TrimRight(strings.TrimSpace(cfg.ProxyAddr), "/"); addr != "" {
 		if _, exists := servers["mewhub_web"]; !exists {
 			if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
 				addr = "http://" + addr
 			}
-			servers["mewhub_web"] = map[string]any{
-				"type":    "http",
-				"url":     addr + "/mcp/mewhub_web",
-				"headers": headers,
+			webURL := addr + "/mcp/mewhub_web"
+			entry := map[string]any{
+				"type": "http",
+				"url":  webURL,
 			}
+			if token != "" && isLoopbackMCPURL(webURL, cfg.ProxyAddr) {
+				entry["headers"] = map[string]string{
+					"Authorization": "Bearer " + token,
+				}
+			}
+			servers["mewhub_web"] = entry
 		}
 	}
 	return servers
@@ -2444,11 +2755,16 @@ func buildClaudeImageBlock(raw string) map[string]any {
 	}
 }
 
-func buildClaudeDiffFileEntry(toolName string, input map[string]any) map[string]any {
+func diffHeaderPath(fp string) string {
+	return strings.TrimLeft(filepath.ToSlash(fp), "/")
+}
+
+func buildClaudeDiffFileEntry(toolName string, input map[string]any, workspacePath string) map[string]any {
 	fp := firstString(input, "file_path", "path", "notebook_path")
 	if fp == "" {
 		return nil
 	}
+	hdrPath := diffHeaderPath(fp)
 	var (
 		diff      strings.Builder
 		additions int
@@ -2463,14 +2779,14 @@ func buildClaudeDiffFileEntry(toolName string, input map[string]any) map[string]
 		if hunk == "" {
 			return nil
 		}
-		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n%s", fp, fp, hunk)
+		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n%s", hdrPath, hdrPath, hunk)
 		additions, deletions = add, del
 	case "MultiEdit":
 		edits, _ := input["edits"].([]any)
 		if len(edits) == 0 {
 			return nil
 		}
-		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n", fp, fp)
+		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n", hdrPath, hdrPath)
 		for _, e := range edits {
 			em, ok := e.(map[string]any)
 			if !ok {
@@ -2489,14 +2805,18 @@ func buildClaudeDiffFileEntry(toolName string, input map[string]any) map[string]
 	case "Write":
 		content, _ := input["content"].(string)
 		status = "A"
-		if _, err := os.Stat(fp); err == nil {
+		statPath := fp
+		if !filepath.IsAbs(statPath) && strings.TrimSpace(workspacePath) != "" {
+			statPath = filepath.Join(workspacePath, statPath)
+		}
+		if _, err := os.Stat(statPath); err == nil {
 			status = "M"
 		}
 		hunk, add, _ := formatSimpleHunk("", content)
 		if hunk == "" {
 			return nil
 		}
-		fmt.Fprintf(&diff, "--- /dev/null\n+++ b/%s\n%s", fp, hunk)
+		fmt.Fprintf(&diff, "--- /dev/null\n+++ b/%s\n%s", hdrPath, hunk)
 		additions = add
 	case "NotebookEdit":
 		newSrc, _ := input["new_source"].(string)
@@ -2504,7 +2824,7 @@ func buildClaudeDiffFileEntry(toolName string, input map[string]any) map[string]
 		if hunk == "" {
 			return nil
 		}
-		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n%s", fp, fp, hunk)
+		fmt.Fprintf(&diff, "--- a/%s\n+++ b/%s\n%s", hdrPath, hdrPath, hunk)
 		additions = add
 	default:
 		return nil
@@ -2555,6 +2875,74 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+func normalizeClaudeTodoSteps(rawTodos []any) []map[string]any {
+	steps := make([]map[string]any, 0, len(rawTodos))
+	for i, el := range rawTodos {
+		m, ok := el.(map[string]any)
+		if !ok {
+			continue
+		}
+		title := strings.TrimSpace(firstString(m, "title", "content", "step", "activeForm"))
+		if title == "" {
+			continue
+		}
+		id := strings.TrimSpace(firstString(m, "id"))
+		if id == "" {
+			id = strconv.Itoa(i + 1)
+		}
+		status := strings.ToLower(strings.TrimSpace(firstString(m, "status")))
+		switch status {
+		case "completed", "done":
+			status = "completed"
+		case "in_progress", "inprogress", "running", "active":
+			status = "in_progress"
+		case "failed", "error":
+			status = "failed"
+		default:
+			status = "pending"
+		}
+		step := map[string]any{
+			"id":     id,
+			"title":  title,
+			"status": status,
+		}
+		if detail := strings.TrimSpace(firstString(m, "detail", "activeForm")); detail != "" && detail != title {
+			step["detail"] = detail
+		}
+		steps = append(steps, step)
+	}
+	return steps
+}
+
+var (
+	reClaudeToolsBeforeSummary = regexp.MustCompile(`(?s)<tools-used-before-summary>.*?</tools-used-before-summary>`)
+	reClaudeUsageBlock         = regexp.MustCompile(`(?s)<usage>.*?</usage>`)
+	reClaudeAgentIDLine        = regexp.MustCompile(`(?m)^agentId:\s*\S+.*$`)
+)
+
+func cleanClaudeAgentOutputPreview(raw string) string {
+	s := strings.ReplaceAll(raw, "\r\n", "\n")
+	s = reClaudeToolsBeforeSummary.ReplaceAllString(s, "")
+	s = reClaudeUsageBlock.ReplaceAllString(s, "")
+	s = reClaudeAgentIDLine.ReplaceAllString(s, "")
+	strippedFrame := false
+	if strings.Contains(s, "[Subagent hand-back]") {
+		if idx := strings.Index(s, "The report follows:"); idx >= 0 {
+			s = s[idx+len("The report follows:"):]
+			s = strings.TrimPrefix(s, "\n")
+			strippedFrame = true
+		}
+	}
+	if strippedFrame {
+		lines := strings.Split(s, "\n")
+		for i, line := range lines {
+			lines[i] = strings.TrimPrefix(line, "  ")
+		}
+		s = strings.Join(lines, "\n")
+	}
+	return strings.TrimSpace(s)
+}
+
 func normalizeClaudeQuestions(v any) []map[string]any {
 	list, ok := v.([]any)
 	if !ok || len(list) == 0 {
@@ -2566,7 +2954,7 @@ func normalizeClaudeQuestions(v any) []map[string]any {
 		if !ok {
 			continue
 		}
-		cp := make(map[string]any, len(m)+1)
+		cp := make(map[string]any, len(m)+4)
 		for k, val := range m {
 			cp[k] = val
 		}
@@ -2576,6 +2964,20 @@ func normalizeClaudeQuestions(v any) []map[string]any {
 			} else {
 				cp["id"] = fmt.Sprintf("q_%d", i+1)
 			}
+		}
+		if _, exists := cp["isOther"]; !exists {
+			if iso, hasSnake := cp["is_other"]; hasSnake {
+				cp["isOther"] = iso
+			} else {
+				cp["isOther"] = true
+			}
+		}
+		if ms, ok := cp["multiSelect"]; ok {
+			if _, hasSnake := cp["multi_select"]; !hasSnake {
+				cp["multi_select"] = ms
+			}
+		} else if ms, ok := cp["multi_select"]; ok {
+			cp["multiSelect"] = ms
 		}
 		out = append(out, cp)
 	}

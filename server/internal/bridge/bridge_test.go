@@ -446,7 +446,11 @@ func TestCompactFallbackAndMCPPolicyProxy(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	store := seedVault(t, nil, []vault.MCPEntry{{
+	store := seedVault(t, []vault.ProviderEntry{{
+		ID:      "any",
+		Kind:    "openai_responses",
+		BaseURL: "http://127.0.0.1:1",
+	}}, []vault.MCPEntry{{
 		ID:            "gh",
 		Name:          "GitHub",
 		URL:           mcpUpstream.URL,
@@ -1253,16 +1257,19 @@ func TestDefaultUpstreamProxyAndProxyProtocols(t *testing.T) {
 	proxy := NewProxy(nil, nil, "", nil)
 
 	// No proxy configured -> baseClient.
-	if c := proxy.clientForProvider(vault.ProviderEntry{}); c != proxy.baseClient {
-		t.Fatal("expected baseClient when no proxy configured")
+	if c, err := proxy.clientForProvider(vault.ProviderEntry{}); err != nil || c != proxy.baseClient {
+		t.Fatalf("expected baseClient when no proxy configured, got c=%v err=%v", c, err)
 	}
 
 	// Default proxy fallback + client cache reuse.
 	proxy.SetDefaultUpstreamProxy("http://127.0.0.1:8080")
-	c1 := proxy.clientForProvider(vault.ProviderEntry{})
-	c2 := proxy.clientForProvider(vault.ProviderEntry{})
-	if c1 == proxy.baseClient || c1 != c2 {
-		t.Fatal("expected default proxy client to be created and cached")
+	c1, err := proxy.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		t.Fatalf("unexpected error for default proxy: %v", err)
+	}
+	c2, err := proxy.clientForProvider(vault.ProviderEntry{})
+	if err != nil || c1 == proxy.baseClient || c1 != c2 {
+		t.Fatalf("expected default proxy client to be created and cached, err=%v", err)
 	}
 
 	// Per-provider overrides default across all supported schemes (with auth).
@@ -1273,10 +1280,13 @@ func TestDefaultUpstreamProxyAndProxyProtocols(t *testing.T) {
 		"socks5h://user:pass@127.0.0.1:1080",
 		"socks5h://127.0.0.1",
 	} {
-		pc1 := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: raw})
-		pc2 := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: raw})
-		if pc1 == proxy.baseClient || pc1 == c1 || pc1 != pc2 {
-			t.Fatalf("expected distinct cached client for %s", raw)
+		pc1, err := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: raw})
+		if err != nil {
+			t.Fatalf("unexpected error for %s: %v", raw, err)
+		}
+		pc2, err := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: raw})
+		if err != nil || pc1 == proxy.baseClient || pc1 == c1 || pc1 != pc2 {
+			t.Fatalf("expected distinct cached client for %s, err=%v", raw, err)
 		}
 		tr, ok := pc1.Transport.(*http.Transport)
 		if !ok {
@@ -1291,12 +1301,12 @@ func TestDefaultUpstreamProxyAndProxyProtocols(t *testing.T) {
 		}
 	}
 
-	// Unsupported scheme falls back to baseClient.
+	// Unsupported scheme must fail explicitly instead of silently bypassing the proxy.
 	if _, err := buildProxyClient("ftp://127.0.0.1:21"); err == nil {
 		t.Fatal("expected error for unsupported ftp scheme")
 	}
-	if fc := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: "ftp://127.0.0.1:21"}); fc != proxy.baseClient {
-		t.Fatal("expected fallback to baseClient on invalid proxy URL")
+	if fc, err := proxy.clientForProvider(vault.ProviderEntry{UpstreamProxy: "ftp://127.0.0.1:21"}); err == nil || fc != nil {
+		t.Fatalf("expected error on invalid proxy URL (no direct bypass), got client=%v err=%v", fc, err)
 	}
 
 	// End-to-end SOCKS5h mock handshake with RFC 1929 user:pass auth.
@@ -1399,7 +1409,10 @@ func TestDefaultUpstreamProxyAndProxyProtocols(t *testing.T) {
 	}()
 
 	proxy.SetDefaultUpstreamProxy("socks5h://mewuser:mewpass@" + ln.Addr().String())
-	socksClient := proxy.clientForProvider(vault.ProviderEntry{})
+	socksClient, err := proxy.clientForProvider(vault.ProviderEntry{})
+	if err != nil {
+		t.Fatalf("clientForProvider socks5h: %v", err)
+	}
 	resp, err := socksClient.Get(targetSrv.URL)
 	if err != nil {
 		t.Fatalf("socks5h GET failed: %v", err)
@@ -1424,7 +1437,7 @@ func TestDefaultUpstreamProxyAndProxyProtocols(t *testing.T) {
 			if idx%2 == 0 {
 				proxy.SetDefaultUpstreamProxy(fmt.Sprintf("http://127.0.0.1:%d", 8080+idx))
 			} else {
-				_ = proxy.clientForProvider(vault.ProviderEntry{})
+				_, _ = proxy.clientForProvider(vault.ProviderEntry{})
 			}
 		}(i)
 	}

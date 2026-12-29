@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -18,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -359,41 +362,38 @@ func (s *Store) ApplySnapshotWithReport(entities []SyncEntity, writerDevice stri
 		}
 	}
 
-	preProviders := cloneProviderMap(s.providers)
-	preAliases := maps.Clone(s.providerAliases)
+	next := s.cloneStateLocked()
 
 	// Clear old hashes recorded only for this device's prior snapshot entries.
-	if prevDev, ok := s.deviceContribs[deviceID]; ok {
+	if prevDev, ok := next.deviceContribs[deviceID]; ok {
 		for _, prevEnt := range prevDev {
 			if _, stillPresent := newHashes[prevEnt.EntityID]; !stillPresent {
-				s.deleteDeviceHashLocked(prevEnt.EntityID, deviceID)
+				next.deleteDeviceHashLocked(prevEnt.EntityID, deviceID)
 			}
 		}
 	}
 	if len(nextDevContrib) == 0 {
-		delete(s.deviceContribs, deviceID)
+		delete(next.deviceContribs, deviceID)
 	} else {
-		s.deviceContribs[deviceID] = nextDevContrib
+		next.deviceContribs[deviceID] = nextDevContrib
 	}
 	for entityID, hash := range newHashes {
-		s.setDeviceHashLocked(entityID, deviceID, hash)
+		next.setDeviceHashLocked(entityID, deviceID, hash)
 	}
 
-	canonByContrib := s.rebuildFromContribsLocked()
+	canonByContrib := next.rebuildFromContribsLocked()
 
 	// Clear conflicts superseded by this device's fresh snapshot.
-	for id, pc := range s.conflicts {
+	for id, pc := range next.conflicts {
 		if pc.Conflict.IncomingDevice == deviceID {
-			delete(s.conflicts, id)
+			delete(next.conflicts, id)
 		}
 	}
 
-	report := s.buildMergeReportLocked(preProviders, preAliases, incomingProviders, canonByContrib)
+	report := next.buildMergeReportLocked(s.providers, s.providerAliases, incomingProviders, canonByContrib)
 
-	s.revision++
-	s.updatedAt = time.Now().UnixMilli()
-	if err := s.persistLocked(); err != nil {
-		return s.revision, report, err
+	if err := s.commitNextLocked(next, time.Now().UnixMilli()); err != nil {
+		return s.revision, MergeReport{}, err
 	}
 	return s.revision, report, nil
 }
@@ -430,23 +430,28 @@ func (s *Store) ApplySnapshotReplace(entities []SyncEntity) (int64, error) {
 		nextHashes[normEnt.EntityID][devID] = normEnt.ContentHash
 	}
 
-	s.providers = make(map[string]ProviderEntry)
-	s.providerAliases = make(map[string]string)
-	s.providerSources = make(map[string][]string)
-	s.mcps = make(map[string]MCPEntry)
-	s.searches = make(map[string]SearchEntry)
-	s.skills = make(map[string]SkillEntry)
-	s.githubAuth = nil
-	s.meta = make(map[string]storedEntityMeta)
-	s.conflicts = make(map[string]pendingConflict)
-	s.deviceContribs = nextContribs
-	s.deviceHashes = nextHashes
+	next := &Store{
+		vaultDir:        s.vaultDir,
+		mode:            s.mode,
+		locked:          s.locked,
+		vmk:             s.vmk,
+		revision:        s.revision,
+		updatedAt:       s.updatedAt,
+		providers:       make(map[string]ProviderEntry),
+		providerAliases: make(map[string]string),
+		providerSources: make(map[string][]string),
+		mcps:            make(map[string]MCPEntry),
+		searches:        make(map[string]SearchEntry),
+		skills:          make(map[string]SkillEntry),
+		meta:            make(map[string]storedEntityMeta),
+		conflicts:       make(map[string]pendingConflict),
+		deviceContribs:  nextContribs,
+		deviceHashes:    nextHashes,
+	}
 
-	s.rebuildFromContribsLocked()
+	next.rebuildFromContribsLocked()
 
-	s.revision++
-	s.updatedAt = time.Now().UnixMilli()
-	if err := s.persistLocked(); err != nil {
+	if err := s.commitNextLocked(next, time.Now().UnixMilli()); err != nil {
 		return s.revision, err
 	}
 	return s.revision, nil
@@ -517,8 +522,7 @@ func (s *Store) ApplyDeltaWithReport(entities []SyncEntity, writerDevice string)
 		})
 	}
 
-	preProviders := cloneProviderMap(s.providers)
-	preAliases := maps.Clone(s.providerAliases)
+	next := s.cloneStateLocked()
 
 	var detected []SyncConflict
 	var incomingProviders []incomingProviderRecord
@@ -526,26 +530,26 @@ func (s *Store) ApplyDeltaWithReport(entities []SyncEntity, writerDevice string)
 
 	for _, item := range prepared {
 		e := item.entity
-		if existingMeta, exists := s.meta[e.EntityID]; exists {
+		if existingMeta, exists := next.meta[e.EntityID]; exists {
 			diffContent := e.ContentHash != existingMeta.ContentHash
 			diffDevice := item.effWriter != "" && existingMeta.WriterDevice != "" && item.effWriter != existingMeta.WriterDevice
-			ownLastHash := s.getDeviceHashLocked(e.EntityID, item.storageDev)
+			ownLastHash := next.getDeviceHashLocked(e.EntityID, item.storageDev)
 			matchesOwnHash := e.BaseHash != "" && ownLastHash != "" && e.BaseHash == ownLastHash
 			baseMismatch := e.BaseHash != "" && existingMeta.ContentHash != "" && e.BaseHash != existingMeta.ContentHash && !matchesOwnHash
-			staleHLC := e.BaseHash == "" && e.HLC != "" && existingMeta.HLC != "" && e.HLC < existingMeta.HLC
+			staleHLC := e.BaseHash == "" && e.HLC != "" && existingMeta.HLC != "" && compareHLC(e.HLC, existingMeta.HLC) < 0
 
 			if diffContent && diffDevice && (baseMismatch || staleHLC) {
 				conflict := SyncConflict{
 					EntityID:       e.EntityID,
 					Kind:           e.Kind,
-					ExistingMask:   s.maskExistingLocked(e.EntityID, existingMeta.Kind),
+					ExistingMask:   next.maskExistingLocked(e.EntityID, existingMeta.Kind),
 					IncomingMask:   maskIncomingEntity(e),
 					ExistingDevice: existingMeta.WriterDevice,
 					IncomingDevice: item.effWriter,
 					DetectedAt:     nowMs,
 				}
 				if e.Kind == "provider" {
-					if exP, ok := s.lookupProviderByEntityIDLocked(e.EntityID); ok {
+					if exP, ok := next.lookupProviderByEntityIDLocked(e.EntityID); ok {
 						if e.Deleted {
 							exUnique, _ := deduplicateKeys(exP.Keys)
 							conflict.ExistingKeyCount = len(exUnique)
@@ -561,7 +565,7 @@ func (s *Store) ApplyDeltaWithReport(entities []SyncEntity, writerDevice string)
 						}
 					}
 				}
-				s.conflicts[e.EntityID] = pendingConflict{
+				next.conflicts[e.EntityID] = pendingConflict{
 					Conflict: conflict,
 					Incoming: cloneSyncEntity(e),
 				}
@@ -571,28 +575,26 @@ func (s *Store) ApplyDeltaWithReport(entities []SyncEntity, writerDevice string)
 		}
 
 		if e.Deleted || item.skip {
-			s.deleteContribKeyLocked(item.storageDev, item.scopedKey)
-			s.deleteDeviceHashLocked(e.EntityID, item.storageDev)
+			next.deleteContribKeyLocked(item.storageDev, item.scopedKey)
+			next.deleteDeviceHashLocked(e.EntityID, item.storageDev)
 		} else {
-			if s.deviceContribs[item.storageDev] == nil {
-				s.deviceContribs[item.storageDev] = make(map[string]SyncEntity)
+			if next.deviceContribs[item.storageDev] == nil {
+				next.deviceContribs[item.storageDev] = make(map[string]SyncEntity)
 			}
-			s.deviceContribs[item.storageDev][item.scopedKey] = cloneSyncEntity(e)
-			s.setDeviceHashLocked(e.EntityID, item.storageDev, e.ContentHash)
+			next.deviceContribs[item.storageDev][item.scopedKey] = cloneSyncEntity(e)
+			next.setDeviceHashLocked(e.EntityID, item.storageDev, e.ContentHash)
 			if item.provRec != nil {
 				incomingProviders = append(incomingProviders, *item.provRec)
 			}
 		}
-		delete(s.conflicts, e.EntityID)
+		delete(next.conflicts, e.EntityID)
 	}
 
-	canonByContrib := s.rebuildFromContribsLocked()
-	report := s.buildMergeReportLocked(preProviders, preAliases, incomingProviders, canonByContrib)
+	canonByContrib := next.rebuildFromContribsLocked()
+	report := next.buildMergeReportLocked(s.providers, s.providerAliases, incomingProviders, canonByContrib)
 
-	s.revision++
-	s.updatedAt = nowMs
-	if err := s.persistLocked(); err != nil {
-		return s.revision, detected, report, err
+	if err := s.commitNextLocked(next, nowMs); err != nil {
+		return s.revision, nil, MergeReport{}, err
 	}
 	return s.revision, detected, report, nil
 }
@@ -603,18 +605,17 @@ func (s *Store) RevokeEntities(entityIDs []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	next := s.cloneStateLocked()
 	for _, id := range entityIDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
-		s.deleteGloballyLocked(id)
+		next.deleteGloballyLocked(id)
 	}
 
-	s.rebuildFromContribsLocked()
-	s.revision++
-	s.updatedAt = time.Now().UnixMilli()
-	return s.persistLocked()
+	next.rebuildFromContribsLocked()
+	return s.commitNextLocked(next, time.Now().UnixMilli())
 }
 
 // Wipe destroys all in-memory and on-disk vault data and returns a signed receipt.
@@ -641,11 +642,18 @@ func (s *Store) Wipe(nodeSigner ed25519.PrivateKey) (WipeReceipt, error) {
 	wipedAt := time.Now().UnixMilli()
 	s.updatedAt = wipedAt
 
+	var wipeErr error
 	if s.mode == ModeMachineSealed && s.vaultDir != "" {
-		_ = secureRemoveFile(filepath.Join(s.vaultDir, vaultFileName))
-		_ = secureRemoveFile(filepath.Join(s.vaultDir, vmkFileName))
+		var removeErrs []error
+		if err := secureRemoveFile(filepath.Join(s.vaultDir, vaultFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, fmt.Errorf("vault: remove %s: %w", vaultFileName, err))
+		}
+		if err := secureRemoveFile(filepath.Join(s.vaultDir, vmkFileName)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErrs = append(removeErrs, fmt.Errorf("vault: remove %s: %w", vmkFileName, err))
+		}
 		zeroBytes(s.vmk)
 		s.vmk = nil
+		wipeErr = errors.Join(removeErrs...)
 	}
 
 	receipt := WipeReceipt{
@@ -658,7 +666,7 @@ func (s *Store) Wipe(nodeSigner ed25519.PrivateKey) (WipeReceipt, error) {
 		sig := ed25519.Sign(nodeSigner, []byte(msg))
 		receipt.Sig = base64.RawURLEncoding.EncodeToString(sig)
 	}
-	return receipt, nil
+	return receipt, wipeErr
 }
 
 // GetProvider returns a deep copy of the provider matching id (or its canonical
@@ -709,7 +717,8 @@ func (s *Store) ListMCPs() []MCPEntry {
 	return out
 }
 
-// GetSearch returns the active search configuration (deterministically first by ID).
+// GetSearch returns the active search configuration, selecting the entry with
+// the most recent HLC (via compareHLCLatestFirst) and breaking ties by ID ascending.
 func (s *Store) GetSearch() (SearchEntry, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -720,8 +729,25 @@ func (s *Store) GetSearch() (SearchEntry, bool) {
 	for k := range s.searches {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(i, j int) bool {
+		if c := compareHLCLatestFirst(s.searchHLCLocked(keys[i]), s.searchHLCLocked(keys[j])); c != 0 {
+			return c < 0
+		}
+		return keys[i] < keys[j]
+	})
 	return s.searches[keys[0]], true
+}
+
+func (s *Store) searchHLCLocked(id string) string {
+	best := ""
+	for _, candidate := range []string{"search:" + id, id} {
+		if m, ok := s.meta[candidate]; ok && normalizeEntityKind(m.Kind) == "search" {
+			if compareHLCLatestFirst(m.HLC, best) < 0 {
+				best = m.HLC
+			}
+		}
+	}
+	return best
 }
 
 // ListSkills returns all active skills sorted by ID.
@@ -770,9 +796,11 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 		return fmt.Errorf("vault: conflict %q not found", entityID)
 	}
 
+	next := s.cloneStateLocked()
+
 	switch strings.ToLower(strings.TrimSpace(resolution)) {
 	case "keep_existing", "existing", "local":
-		delete(s.conflicts, entityID)
+		delete(next.conflicts, entityID)
 
 	case "keep_incoming", "incoming", "remote":
 		incoming := cloneSyncEntity(pc.Incoming)
@@ -783,25 +811,25 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 		incoming.ContentHash = ensureContentHash(incoming)
 
 		if incoming.Deleted {
-			s.deleteGloballyLocked(entityID)
+			next.deleteGloballyLocked(entityID)
 		} else {
 			normEnt, _, skip, err := normalizeIncomingEntity(incoming, incoming.WriterDevice)
 			if err != nil {
 				return err
 			}
-			s.deleteGloballyLocked(entityID)
+			next.deleteGloballyLocked(entityID)
 			if !skip {
 				devID := normalizeDeviceID(normEnt.WriterDevice)
 				sKey := scopedEntityKey(normEnt.Kind, normEnt.EntityID)
-				if s.deviceContribs[devID] == nil {
-					s.deviceContribs[devID] = make(map[string]SyncEntity)
+				if next.deviceContribs[devID] == nil {
+					next.deviceContribs[devID] = make(map[string]SyncEntity)
 				}
-				s.deviceContribs[devID][sKey] = normEnt
-				s.setDeviceHashLocked(normEnt.EntityID, devID, normEnt.ContentHash)
+				next.deviceContribs[devID][sKey] = normEnt
+				next.setDeviceHashLocked(normEnt.EntityID, devID, normEnt.ContentHash)
 			}
 		}
-		delete(s.conflicts, entityID)
-		s.rebuildFromContribsLocked()
+		delete(next.conflicts, entityID)
+		next.rebuildFromContribsLocked()
 
 	case "merge", "merge_dedup", "combine":
 		incoming := cloneSyncEntity(pc.Incoming)
@@ -811,7 +839,7 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 		}
 		incoming.ContentHash = ensureContentHash(incoming)
 		if incoming.Deleted {
-			delete(s.conflicts, entityID)
+			delete(next.conflicts, entityID)
 			break
 		}
 		switch incoming.Kind {
@@ -824,7 +852,7 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 			if inP.ID == "" {
 				inP.ID = rawID
 			}
-			exP, hasExisting := s.lookupProviderByEntityIDLocked(entityID)
+			exP, hasExisting := next.lookupProviderByEntityIDLocked(entityID)
 			var merged ProviderEntry
 			if hasExisting {
 				merged = cloneProvider(exP)
@@ -836,11 +864,11 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 			inDev := normalizeDeviceID(incoming.WriterDevice)
 			exDev := normalizeDeviceID(pc.Conflict.ExistingDevice)
 			sKey := scopedEntityKey("provider", merged.ID)
-			if s.deviceContribs[inDev] == nil {
-				s.deviceContribs[inDev] = make(map[string]SyncEntity)
+			if next.deviceContribs[inDev] == nil {
+				next.deviceContribs[inDev] = make(map[string]SyncEntity)
 			}
 			// Preserve any keys/headers/models already contributed by inDev so conflict merge never drops them.
-			if prevInEnt, exists := s.deviceContribs[inDev][sKey]; exists && !prevInEnt.Deleted {
+			if prevInEnt, exists := next.deviceContribs[inDev][sKey]; exists && !prevInEnt.Deleted {
 				var prevInP ProviderEntry
 				if json.Unmarshal(prevInEnt.Payload, &prevInP) == nil {
 					mergedIn := cloneProvider(prevInP)
@@ -864,12 +892,12 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 				if inDev == exDev {
 					inP = cloneProvider(merged)
 				} else {
-					if s.deviceContribs[exDev] == nil {
-						s.deviceContribs[exDev] = make(map[string]SyncEntity)
+					if next.deviceContribs[exDev] == nil {
+						next.deviceContribs[exDev] = make(map[string]SyncEntity)
 					}
-					if _, exists := s.deviceContribs[exDev][sKey]; !exists {
+					if _, exists := next.deviceContribs[exDev][sKey]; !exists {
 						if raw, err := json.Marshal(exP); err == nil {
-							s.deviceContribs[exDev][sKey] = SyncEntity{
+							next.deviceContribs[exDev][sKey] = SyncEntity{
 								EntityID:     entityID,
 								Kind:         "provider",
 								WriterDevice: pc.Conflict.ExistingDevice,
@@ -883,10 +911,10 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 			if raw, err := json.Marshal(inP); err == nil {
 				inEnt.Payload = raw
 			}
-			s.deviceContribs[inDev][sKey] = inEnt
-			s.setDeviceHashLocked(incoming.EntityID, inDev, incoming.ContentHash)
-			s.rebuildFromContribsLocked()
-			delete(s.conflicts, entityID)
+			next.deviceContribs[inDev][sKey] = inEnt
+			next.setDeviceHashLocked(incoming.EntityID, inDev, incoming.ContentHash)
+			next.rebuildFromContribsLocked()
+			delete(next.conflicts, entityID)
 
 		case "mcp":
 			var inM MCPEntry
@@ -901,11 +929,11 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 			if err != nil {
 				return err
 			}
-			exM, hasEx := s.mcps[inM.ID]
+			exM, hasEx := next.mcps[inM.ID]
 			inDev := normalizeDeviceID(normEnt.WriterDevice)
 			sKey := scopedEntityKey("mcp", inM.ID)
-			if s.deviceContribs[inDev] == nil {
-				s.deviceContribs[inDev] = make(map[string]SyncEntity)
+			if next.deviceContribs[inDev] == nil {
+				next.deviceContribs[inDev] = make(map[string]SyncEntity)
 			}
 			if hasEx {
 				merged := cloneMCP(exM)
@@ -914,27 +942,25 @@ func (s *Store) ResolveConflict(entityID, resolution string) error {
 					normEnt.Payload = raw
 				}
 			}
-			s.deviceContribs[inDev][sKey] = normEnt
-			s.setDeviceHashLocked(normEnt.EntityID, inDev, normEnt.ContentHash)
-			s.rebuildFromContribsLocked()
-			delete(s.conflicts, entityID)
+			next.deviceContribs[inDev][sKey] = normEnt
+			next.setDeviceHashLocked(normEnt.EntityID, inDev, normEnt.ContentHash)
+			next.rebuildFromContribsLocked()
+			delete(next.conflicts, entityID)
 
 		default:
 			return fmt.Errorf("vault: merge resolution not supported for entity kind %q", pc.Conflict.Kind)
 		}
 
 	case "delete", "revoke":
-		s.deleteGloballyLocked(entityID)
-		delete(s.conflicts, entityID)
-		s.rebuildFromContribsLocked()
+		next.deleteGloballyLocked(entityID)
+		delete(next.conflicts, entityID)
+		next.rebuildFromContribsLocked()
 
 	default:
 		return fmt.Errorf("vault: unknown conflict resolution %q", resolution)
 	}
 
-	s.revision++
-	s.updatedAt = time.Now().UnixMilli()
-	return s.persistLocked()
+	return s.commitNextLocked(next, time.Now().UnixMilli())
 }
 
 // AllActiveSecrets returns a deduplicated list of all secret material currently
@@ -972,6 +998,13 @@ func (s *Store) AllActiveSecrets() []string {
 		for k, v := range p.Headers {
 			if isSensitiveHeaderName(k) {
 				add(v)
+			}
+		}
+		if rawProxy := strings.TrimSpace(p.UpstreamProxy); rawProxy != "" {
+			if u, err := url.Parse(rawProxy); err == nil && u.User != nil {
+				if pw, ok := u.User.Password(); ok {
+					add(pw)
+				}
 			}
 		}
 		for _, m := range p.Models {
@@ -2425,6 +2458,60 @@ func keySetDiffers(a, b []string) bool {
 	return false
 }
 
+func parseDecimalUint(s string) (uint64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseNumericHLC(s string) (ts uint64, counter uint64, device string, ok bool) {
+	parts := strings.SplitN(s, ":", 3)
+	if len(parts) < 2 {
+		return 0, 0, "", false
+	}
+	ts, ok = parseDecimalUint(parts[0])
+	if !ok {
+		return 0, 0, "", false
+	}
+	counter, ok = parseDecimalUint(parts[1])
+	if !ok {
+		return 0, 0, "", false
+	}
+	if len(parts) == 3 {
+		device = parts[2]
+	}
+	return ts, counter, device, true
+}
+
+func compareHLC(a, b string) int {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == b {
+		return 0
+	}
+	if aTs, aCtr, aDev, aOK := parseNumericHLC(a); aOK {
+		if bTs, bCtr, bDev, bOK := parseNumericHLC(b); bOK {
+			if c := cmp.Compare(aTs, bTs); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(aCtr, bCtr); c != 0 {
+				return c
+			}
+			return cmp.Compare(aDev, bDev)
+		}
+	}
+	return cmp.Compare(a, b)
+}
+
 func compareHLCEarliestFirst(a, b string) int {
 	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
 	if a == b {
@@ -2436,10 +2523,7 @@ func compareHLCEarliestFirst(a, b string) int {
 	if a == "" && b != "" {
 		return 1
 	}
-	if a < b {
-		return -1
-	}
-	return 1
+	return compareHLC(a, b)
 }
 
 func compareHLCLatestFirst(a, b string) int {
@@ -2453,10 +2537,7 @@ func compareHLCLatestFirst(a, b string) int {
 	if a == "" && b != "" {
 		return 1
 	}
-	if a > b {
-		return -1
-	}
-	return 1
+	return -compareHLC(a, b)
 }
 
 func normalizeEntityKind(kind string) string {
@@ -2484,6 +2565,30 @@ func stripKindPrefix(entityID, kind string) string {
 	return entityID
 }
 
+func canonicalizeJSON(raw json.RawMessage) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return raw
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return raw
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return raw
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
 func ensureContentHash(e SyncEntity) string {
 	if strings.TrimSpace(e.ContentHash) != "" {
 		return strings.TrimSpace(e.ContentHash)
@@ -2494,19 +2599,153 @@ func ensureContentHash(e SyncEntity) string {
 	if e.Deleted {
 		_, _ = io.WriteString(h, "deleted")
 	} else {
-		_, _ = h.Write(e.Payload)
+		_, _ = h.Write(canonicalizeJSON(e.Payload))
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 
 func isSensitiveHeaderName(name string) bool {
 	l := strings.ToLower(strings.TrimSpace(name))
-	for _, needle := range []string{"authorization", "api-key", "apikey", "token", "secret", "cookie", "passwd", "password", "auth"} {
+	for _, needle := range []string{
+		"authorization",
+		"api-key",
+		"apikey",
+		"token",
+		"secret",
+		"cookie",
+		"passwd",
+		"password",
+		"auth",
+		"subscription-key",
+		"x-key",
+		"access-key",
+		"credential",
+		"signature",
+	} {
 		if strings.Contains(l, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *Store) cloneStateLocked() *Store {
+	return &Store{
+		vaultDir:        s.vaultDir,
+		mode:            s.mode,
+		locked:          s.locked,
+		vmk:             s.vmk,
+		revision:        s.revision,
+		updatedAt:       s.updatedAt,
+		providers:       cloneProviderMap(s.providers),
+		providerAliases: cloneMap(s.providerAliases),
+		providerSources: cloneStringSliceMap(s.providerSources),
+		mcps:            cloneMCPMap(s.mcps),
+		searches:        cloneMap(s.searches),
+		skills:          cloneMap(s.skills),
+		githubAuth:      cloneGitHubAuth(s.githubAuth),
+		meta:            cloneMap(s.meta),
+		conflicts:       cloneConflictMap(s.conflicts),
+		deviceContribs:  cloneDeviceContribs(s.deviceContribs),
+		deviceHashes:    cloneNestedStringMap(s.deviceHashes),
+	}
+}
+
+func (s *Store) commitNextLocked(next *Store, nowMs int64) error {
+	next.revision++
+	next.updatedAt = nowMs
+	if err := next.persistLocked(); err != nil {
+		// If persistLocked lazily created a new VMK file before failing, keep s.vmk aligned with disk.
+		if len(s.vmk) != aes256KeyLen && len(next.vmk) == aes256KeyLen {
+			s.vmk = next.vmk
+		}
+		return err
+	}
+	s.vmk = next.vmk
+	s.revision = next.revision
+	s.updatedAt = next.updatedAt
+	s.providers = next.providers
+	s.providerAliases = next.providerAliases
+	s.providerSources = next.providerSources
+	s.mcps = next.mcps
+	s.searches = next.searches
+	s.skills = next.skills
+	s.githubAuth = next.githubAuth
+	s.meta = next.meta
+	s.conflicts = next.conflicts
+	s.deviceContribs = next.deviceContribs
+	s.deviceHashes = next.deviceHashes
+	return nil
+}
+
+func cloneMap[K comparable, V any](src map[K]V) map[K]V {
+	out := make(map[K]V, len(src))
+	maps.Copy(out, src)
+	return out
+}
+
+func cloneStringSliceMap(src map[string][]string) map[string][]string {
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		if v != nil {
+			out[k] = append([]string(nil), v...)
+		} else {
+			out[k] = nil
+		}
+	}
+	return out
+}
+
+func cloneNestedStringMap(src map[string]map[string]string) map[string]map[string]string {
+	out := make(map[string]map[string]string, len(src))
+	for k, inner := range src {
+		if inner != nil {
+			out[k] = cloneMap(inner)
+		}
+	}
+	return out
+}
+
+func cloneMCPMap(src map[string]MCPEntry) map[string]MCPEntry {
+	out := make(map[string]MCPEntry, len(src))
+	for k, v := range src {
+		out[k] = cloneMCP(v)
+	}
+	return out
+}
+
+func cloneConflictMap(src map[string]pendingConflict) map[string]pendingConflict {
+	out := make(map[string]pendingConflict, len(src))
+	for k, v := range src {
+		out[k] = pendingConflict{
+			Conflict: v.Conflict,
+			Incoming: cloneSyncEntity(v.Incoming),
+		}
+	}
+	return out
+}
+
+func cloneDeviceContribs(src map[string]map[string]SyncEntity) map[string]map[string]SyncEntity {
+	out := make(map[string]map[string]SyncEntity, len(src))
+	for devID, entries := range src {
+		if entries == nil {
+			continue
+		}
+		clonedEntries := make(map[string]SyncEntity, len(entries))
+		for sKey, ent := range entries {
+			clonedEntries[sKey] = cloneSyncEntity(ent)
+		}
+		out[devID] = clonedEntries
+	}
+	return out
+}
+
+func cloneGitHubAuth(src *GitHubAuthEntry) *GitHubAuthEntry {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
 }
 
 func cloneSyncEntity(e SyncEntity) SyncEntity {

@@ -127,7 +127,30 @@ func canonicalAbsPaths(raw string) []string {
 	return out
 }
 
-func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
+const storageOverviewCacheTTL = 5 * time.Second
+
+func (s *Server) invalidateStorageOverviewCache() {
+	s.storageCacheMu.Lock()
+	s.storageOverviewCache = nil
+	s.storageOverviewCacheAt = time.Time{}
+	s.storageCacheMu.Unlock()
+}
+
+func (s *Server) handleStorageOverview(w http.ResponseWriter, r *http.Request, _ *auth.Device) {
+	forceRefresh := r != nil && (r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true"))
+	if !forceRefresh {
+		s.storageCacheMu.Lock()
+		if len(s.storageOverviewCache) > 0 && time.Since(s.storageOverviewCacheAt) < storageOverviewCacheTTL {
+			cached := append([]byte(nil), s.storageOverviewCache...)
+			s.storageCacheMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(cached)
+			return
+		}
+		s.storageCacheMu.Unlock()
+	}
+
 	dataDirBytes, _, _ := dirStatsBounded(s.paths.DataDir, maxStorageWalkEntries, maxStorageWalkDuration)
 	runtimesBytes, _, _ := dirStatsBounded(s.paths.RuntimesDir, maxStorageWalkEntries, maxStorageWalkDuration)
 	releasesBytes, _, _ := dirStatsBounded(s.paths.ReleasesDir, maxStorageWalkEntries, maxStorageWalkDuration)
@@ -420,7 +443,7 @@ func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _
 	}
 
 	diskSnap := s.metrics.Snapshot(0, 0).Disk
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"data_dir_bytes":         dataDirBytes,
 		"db_bytes":               dbBytes,
 		"blobs_bytes":            blobsBytes,
@@ -437,7 +460,18 @@ func (s *Server) handleStorageOverview(w http.ResponseWriter, _ *http.Request, _
 		"workspaces":             wsItems,
 		"scratch_files":          scratchFiles,
 		"sessions":               sessionItems,
-	})
+	}
+	if encoded, err := json.Marshal(payload); err == nil {
+		s.storageCacheMu.Lock()
+		s.storageOverviewCache = encoded
+		s.storageOverviewCacheAt = time.Now()
+		s.storageCacheMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(encoded)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleListScratch(w http.ResponseWriter, _ *http.Request, _ *auth.Device) {
@@ -518,6 +552,7 @@ func (s *Server) handleDeleteScratch(w http.ResponseWriter, r *http.Request, _ *
 		freed, removed := clearDirContents(scratchDir)
 		if s.metrics != nil {
 			s.metrics.InvalidateDirSizeCache()
+			s.invalidateStorageOverviewCache()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":            true,
@@ -568,6 +603,7 @@ func (s *Server) handleDeleteScratch(w http.ResponseWriter, r *http.Request, _ *
 	}
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,
@@ -732,6 +768,7 @@ func (s *Server) handleStoragePrune(w http.ResponseWriter, r *http.Request, _ *a
 
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"freed_bytes":     freedBytes,
@@ -807,6 +844,7 @@ func (s *Server) handleBulkDeleteSessions(w http.ResponseWriter, r *http.Request
 
 	if s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted_count": deletedCount,
@@ -1003,6 +1041,7 @@ func (s *Server) handlePurgeOrphanWorkspace(w http.ResponseWriter, r *http.Reque
 
 	if (filesDeleted || deletedSessions > 0) && s.metrics != nil {
 		s.metrics.InvalidateDirSizeCache()
+		s.invalidateStorageOverviewCache()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
