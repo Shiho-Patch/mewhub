@@ -29,6 +29,18 @@ class _FakeDav {
   /// When set, the next PUT answers with this status instead of storing.
   int? failPut;
 
+  /// Optional scripted statuses consumed on successive PUT requests.
+  final putFailureQueue = <int>[];
+
+  /// Number of initial PUT requests whose socket is forcibly destroyed mid-read.
+  int dropPutSocketCount = 0;
+
+  /// Number of initial MOVE requests that commit the rename and still answer 503.
+  int move503AfterCommitCount = 0;
+
+  /// Number of initial MOVE requests that answer 503 without committing.
+  int move503BeforeCommitCount = 0;
+
   /// When set, PROPFIND returns this status (e.g. 401 for auth testing).
   int? failPropfind;
 
@@ -57,9 +69,17 @@ class _FakeDav {
 
   Future<void> _handle(HttpRequest req) async {
     final body = <int>[];
+    final path = Uri.decodeComponent(req.uri.path);
     if (req.method == 'PUT') {
       lastPutContentLength = req.headers.value(HttpHeaders.contentLengthHeader);
       lastPutTransferEncoding = req.headers.value(HttpHeaders.transferEncodingHeader);
+      if (dropPutSocketCount > 0) {
+        dropPutSocketCount--;
+        calls.add('PUT_DROP $path');
+        final socket = await req.response.detachSocket(writeHeaders: false);
+        socket.destroy();
+        return;
+      }
     }
     try {
       await for (final chunk in req) {
@@ -72,7 +92,6 @@ class _FakeDav {
       // Aborted client requests may close the socket mid-stream.
       return;
     }
-    final path = Uri.decodeComponent(req.uri.path);
     calls.add('${req.method} $path');
     final res = req.response;
 
@@ -126,6 +145,11 @@ class _FakeDav {
       return;
     }
     if (req.method == 'PUT') {
+      if (putFailureQueue.isNotEmpty) {
+        res.statusCode = putFailureQueue.removeAt(0);
+        await res.close();
+        return;
+      }
       if (failPut != null) {
         res.statusCode = failPut!;
         await res.close();
@@ -140,6 +164,12 @@ class _FakeDav {
       final destination = req.headers.value('destination')!;
       moveDestinations.add(destination);
       final uri = Uri.parse(destination);
+      if (move503BeforeCommitCount > 0) {
+        move503BeforeCommitCount--;
+        res.statusCode = HttpStatus.serviceUnavailable;
+        await res.close();
+        return;
+      }
       final rejection = uri.hasAuthority ? rejectAbsoluteMoveWith : rejectPathMoveWith;
       if (rejection != null) {
         res.statusCode = rejection;
@@ -152,6 +182,12 @@ class _FakeDav {
         res.statusCode = 404;
       } else {
         files[Uri.decodeComponent(dest)] = moved;
+        if (move503AfterCommitCount > 0) {
+          move503AfterCommitCount--;
+          res.statusCode = HttpStatus.serviceUnavailable;
+          await res.close();
+          return;
+        }
         res.statusCode = 201;
       }
       await res.close();
@@ -564,6 +600,109 @@ void main() {
       expect(formatTransferSpeed(double.infinity), '');
       expect(formatTransferSpeed(512), '512 B/s');
       expect(formatTransferSpeed(3355443), '3.2 MB/s');
+    });
+
+    test('records failedPhase as the last active non-terminal phase', () {
+      final emitted = <BackupTransferProgress>[];
+      final tracker = BackupTransferTracker(onProgress: emitted.add, minInterval: Duration.zero);
+      tracker.emit(phase: BackupTransferPhase.uploading, transferredBytes: 100, totalBytes: 500);
+      tracker.emit(phase: BackupTransferPhase.failed, transferredBytes: 100, totalBytes: 500, detail: 'abort');
+      expect(emitted.last.phase, BackupTransferPhase.failed);
+      expect(emitted.last.failedPhase, BackupTransferPhase.uploading);
+
+      tracker.resetPhase();
+      tracker.emit(phase: BackupTransferPhase.finalizing, transferredBytes: 500, totalBytes: 500, indeterminate: true);
+      tracker.emit(phase: BackupTransferPhase.failed, transferredBytes: 500, totalBytes: 500, detail: '507');
+      expect(emitted.last.failedPhase, BackupTransferPhase.finalizing);
+    });
+  });
+
+  group('Upload resilience and retry', () {
+    test('retries a dropped PUT socket and completes with intact bytes', () async {
+      fake.dropPutSocketCount = 1;
+      final bytes = Uint8List.fromList(List<int>.generate(160000, (i) => i % 253));
+      final events = <BackupTransferProgress>[];
+      await _real(() async {
+        await fake.client.upload(
+          'retry_drop.zip',
+          bytes,
+          progressInterval: Duration.zero,
+          onTransferProgress: events.add,
+        );
+      });
+
+      expect(fake.calls.where((c) => c == 'PUT_DROP /dav/mewhub_backups/retry_drop.zip.part'), hasLength(1));
+      expect(fake.calls.where((c) => c == 'PUT /dav/mewhub_backups/retry_drop.zip.part'), hasLength(1));
+      expect(fake.files['/dav/mewhub_backups/retry_drop.zip'], bytes);
+      expect(fake.lastPutContentLength, '${bytes.length}');
+      expect(fake.lastPutTransferEncoding, isNull);
+      expect(events.last.phase, BackupTransferPhase.completed);
+    });
+
+    test('retries transient 503 PUT responses up to 3 attempts', () async {
+      fake.putFailureQueue.addAll([HttpStatus.serviceUnavailable, HttpStatus.gatewayTimeout]);
+      final bytes = Uint8List.fromList([9, 8, 7, 6]);
+      await _real(() => fake.client.upload('retry_503.zip', bytes));
+
+      expect(fake.calls.where((c) => c == 'PUT /dav/mewhub_backups/retry_503.zip.part'), hasLength(3));
+      expect(fake.files['/dav/mewhub_backups/retry_503.zip'], bytes);
+    });
+
+    test('does not retry non-transient 401/403/507 PUT errors and preserves failedPhase', () async {
+      fake.failPut = HttpStatus.forbidden;
+      final events = <BackupTransferProgress>[];
+      await _real(() async {
+        await expectLater(
+          fake.client.upload('forbidden.zip', Uint8List.fromList([1, 2, 3]), onTransferProgress: events.add),
+          throwsA(isA<ApiException>().having((e) => e.status, 'status', HttpStatus.forbidden)),
+        );
+      });
+      expect(fake.calls.where((c) => c == 'PUT /dav/mewhub_backups/forbidden.zip.part'), hasLength(1));
+      expect(events.last.phase, BackupTransferPhase.failed);
+      expect(events.last.failedPhase, BackupTransferPhase.finalizing);
+    });
+
+    test('MOVE returning 503 after committing verifies target via PROPFIND without retrying MOVE or PUT', () async {
+      fake.move503AfterCommitCount = 1;
+      final bytes = Uint8List.fromList(List<int>.generate(4096, (i) => i % 200));
+      await _real(() => fake.client.upload('moved_ok.zip', bytes));
+
+      expect(fake.calls.where((c) => c == 'PUT /dav/mewhub_backups/moved_ok.zip.part'), hasLength(1));
+      expect(fake.calls.where((c) => c == 'MOVE /dav/mewhub_backups/moved_ok.zip.part'), hasLength(1));
+      expect(fake.calls.where((c) => c == 'PROPFIND /dav/mewhub_backups/moved_ok.zip'), hasLength(1));
+      expect(fake.files['/dav/mewhub_backups/moved_ok.zip'], bytes);
+    });
+
+    test('MOVE returning 503 before committing retries MOVE once after PROPFIND miss', () async {
+      fake.move503BeforeCommitCount = 1;
+      final bytes = Uint8List.fromList(List<int>.generate(2048, (i) => i % 199));
+      await _real(() => fake.client.upload('move_retry.zip', bytes));
+
+      expect(fake.calls.where((c) => c == 'PUT /dav/mewhub_backups/move_retry.zip.part'), hasLength(1));
+      expect(fake.calls.where((c) => c == 'MOVE /dav/mewhub_backups/move_retry.zip.part'), hasLength(2));
+      expect(fake.calls.where((c) => c == 'PROPFIND /dav/mewhub_backups/move_retry.zip'), hasLength(1));
+      expect(fake.files['/dav/mewhub_backups/move_retry.zip'], bytes);
+    });
+
+    test('empty payload upload emits preparing -> uploading -> finalizing -> completed', () async {
+      final events = <BackupTransferProgress>[];
+      await _real(() async {
+        await fake.client.upload(
+          'empty.zip',
+          Uint8List(0),
+          progressInterval: Duration.zero,
+          onTransferProgress: events.add,
+        );
+      });
+      expect(events.map((e) => e.phase).toList(), [
+        BackupTransferPhase.preparing,
+        BackupTransferPhase.uploading,
+        BackupTransferPhase.finalizing,
+        BackupTransferPhase.completed,
+      ]);
+      expect(fake.files['/dav/mewhub_backups/empty.zip'], isEmpty);
+      expect(fake.lastPutContentLength, '0');
+      expect(fake.lastPutTransferEncoding, isNull);
     });
   });
 }

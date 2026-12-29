@@ -8,12 +8,22 @@ import 'package:provider/provider.dart';
 import '../../core/i18n.dart';
 import '../../core/net.dart';
 import '../../data/backup.dart';
+import '../../data/storage_manager.dart';
 import '../../state/app_state.dart';
 import '../../state/settings_store.dart';
 import '../export.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/motion.dart';
+import '../work/workspace_shell.dart';
+
+Future<WorkSecretsSnapshot?> _gatherWorkSecrets(SettingsStore store, BackupScopeOptions scope) async {
+  if (!scope.includeWorkMode || !scope.includeSecrets) return null;
+  final nodeSecrets = await store.allWorkNodeSecrets();
+  final githubToken = await store.getGithubToken();
+  final webhookToken = await store.getWorkWebhookToken();
+  return WorkSecretsSnapshot(nodeSecrets: nodeSecrets, githubToken: githubToken, webhookToken: webhookToken);
+}
 
 /// Confirms, then restores [bytes] into the running app with live phase
 /// progress. Returns whether the backup was applied. Shared by the local file
@@ -21,10 +31,14 @@ import '../widgets/motion.dart';
 Future<bool> restoreBackupBytes(BuildContext context, Uint8List bytes, {String? fileName}) async {
   final app = context.read<AppState>();
   final store = context.read<SettingsStore>();
+  final workState = maybeReadWorkState(context);
   final ok = await confirm(
     context,
     t('从备份恢复？', 'Restore from backup?'),
-    message: t('设置会被替换，对话会按 ID 合并。', 'Settings are replaced; chats are merged by id.'),
+    message: t(
+      '备份包中包含的设置会被替换，对话与云电脑记录会按 ID 合并。',
+      'Settings present in the archive are replaced; chats and Work records merge by id.',
+    ),
     ok: t('恢复', 'Restore'),
   );
   if (!ok || !context.mounted) return false;
@@ -43,16 +57,32 @@ Future<bool> restoreBackupBytes(BuildContext context, Uint8List bytes, {String? 
     progress: progress,
     fileName: fileName,
     task: () async {
+      String? pendingWebhookToken;
       final restored = await BackupService(app.db).restore(
         bytes,
         store.value,
+        onRestoreWorkSecrets: (secrets) async {
+          for (final entry in secrets.nodeSecrets.entries) {
+            await store.saveWorkNodeSecrets(entry.key, entry.value);
+          }
+          if (secrets.githubToken.isNotEmpty) {
+            await store.saveGithubToken(secrets.githubToken);
+          }
+          if (secrets.webhookToken.isNotEmpty) {
+            pendingWebhookToken = secrets.webhookToken;
+          }
+        },
         onProgress: (p) => progress.value = fileName == null || p.detail != null ? p : p.copyWith(detail: fileName),
       );
       store.replace(restored);
       await store.flush();
+      if (pendingWebhookToken != null && pendingWebhookToken!.isNotEmpty) {
+        await store.saveWorkWebhookToken(pendingWebhookToken!);
+      }
       app.favoriteIds = await app.db.favoriteMessageIds();
       await app.refreshList();
       app.newChat();
+      await workState?.reloadFromStorage();
     },
     successMessage: (_) => t('恢复完成', 'Restored'),
   );
@@ -61,12 +91,17 @@ Future<bool> restoreBackupBytes(BuildContext context, Uint8List bytes, {String? 
 /// Packages a backup archive and uploads it to the configured WebDAV server
 /// with real-time chunked transfer progress, atomic finalization, and cancel
 /// support. Returns whether the upload succeeded.
-Future<bool> runWebDavBackupUpload(BuildContext context, {required bool includeSecrets}) async {
+Future<bool> runWebDavBackupUpload(
+  BuildContext context, {
+  required bool includeSecrets,
+  BackupScopeOptions? scope,
+}) async {
   final store = context.read<SettingsStore>();
   final app = context.read<AppState>();
   final dav = store.value.webDav;
   if (!dav.configured) return false;
 
+  final effectiveScope = scope ?? BackupScopeOptions(includeSecrets: includeSecrets);
   final name = BackupService.fileName();
   final cancel = CancelToken();
   final progress = ValueNotifier<BackupTransferProgress>(
@@ -80,9 +115,13 @@ Future<bool> runWebDavBackupUpload(BuildContext context, {required bool includeS
     fileName: name,
     cancel: cancel,
     task: () async {
+      final workSecrets = await _gatherWorkSecrets(store, effectiveScope);
       final bytes = await BackupService(app.db).build(
         store.value,
-        includeSecrets: includeSecrets,
+        includeSecrets: effectiveScope.includeSecrets,
+        includeFiles: effectiveScope.includeFiles,
+        scope: effectiveScope,
+        workSecrets: workSecrets,
         onProgress: (p) => progress.value = p.copyWith(detail: name),
       );
       if (cancel.isCancelled) throw http.RequestAbortedException();
@@ -106,9 +145,14 @@ Future<bool> runWebDavBackupUpload(BuildContext context, {required bool includeS
 
 /// Packages a local backup archive with live progress and hands it to the
 /// platform save dialog. Returns whether a file was saved.
-Future<bool> runLocalBackupExport(BuildContext context, {required bool includeSecrets}) async {
+Future<bool> runLocalBackupExport(
+  BuildContext context, {
+  required bool includeSecrets,
+  BackupScopeOptions? scope,
+}) async {
   final store = context.read<SettingsStore>();
   final app = context.read<AppState>();
+  final effectiveScope = scope ?? BackupScopeOptions(includeSecrets: includeSecrets);
   final name = BackupService.fileName();
   final progress = ValueNotifier<BackupTransferProgress>(
     BackupTransferProgress(phase: BackupTransferPhase.preparing, indeterminate: true, detail: name),
@@ -121,9 +165,13 @@ Future<bool> runLocalBackupExport(BuildContext context, {required bool includeSe
     progress: progress,
     fileName: name,
     task: () async {
+      final workSecrets = await _gatherWorkSecrets(store, effectiveScope);
       final bytes = await BackupService(app.db).build(
         store.value,
-        includeSecrets: includeSecrets,
+        includeSecrets: effectiveScope.includeSecrets,
+        includeFiles: effectiveScope.includeFiles,
+        scope: effectiveScope,
+        workSecrets: workSecrets,
         onProgress: (p) => progress.value = p.copyWith(detail: name),
       );
       progress.value = BackupTransferProgress(
@@ -225,6 +273,7 @@ Future<bool> _runTransferWithDialog<T>({
     if (dialogOpen) {
       progress.value = progress.value.copyWith(
         phase: BackupTransferPhase.failed,
+        failedPhase: progress.value.isTerminal ? progress.value.failedPhase : progress.value.phase,
         detail: '$e',
         clearSpeed: true,
         indeterminate: false,
@@ -419,8 +468,11 @@ class BackupTransferProgressCard extends StatelessWidget {
 
   int _activeStepIndex(List<({String label, Set<BackupTransferPhase> phases})> steps) {
     if (progress.phase == BackupTransferPhase.completed) return steps.length;
+    final targetPhase = progress.phase == BackupTransferPhase.failed && progress.failedPhase != null
+        ? progress.failedPhase!
+        : progress.phase;
     for (var i = 0; i < steps.length; i++) {
-      if (steps[i].phases.contains(progress.phase)) return i;
+      if (steps[i].phases.contains(targetPhase)) return i;
     }
     return 0;
   }
@@ -822,6 +874,470 @@ class _StepPill extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Presents a sleek selective backup modal allowing the user to pick which data
+/// categories (and credentials) to include before uploading or exporting a ZIP.
+Future<BackupScopeOptions?> showBackupScopeDialog(
+  BuildContext context, {
+  required BackupTransferKind kind,
+  required bool initialIncludeSecrets,
+}) => showMewDialog<BackupScopeOptions>(
+  context: context,
+  builder: (dialogContext) => _BackupScopeDialog(kind: kind, initialIncludeSecrets: initialIncludeSecrets),
+);
+
+class _BackupScopeDialog extends StatefulWidget {
+  const _BackupScopeDialog({required this.kind, required this.initialIncludeSecrets});
+
+  final BackupTransferKind kind;
+  final bool initialIncludeSecrets;
+
+  @override
+  State<_BackupScopeDialog> createState() => _BackupScopeDialogState();
+}
+
+class _BackupScopeDialogState extends State<_BackupScopeDialog> {
+  late BackupScopeOptions _options = BackupScopeOptions(includeSecrets: widget.initialIncludeSecrets);
+  LocalStorageBreakdown? _breakdown;
+  int? _memoryCount;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadStats());
+  }
+
+  Future<void> _loadStats() async {
+    AppState? app;
+    try {
+      app = Provider.of<AppState>(context, listen: false);
+    } on ProviderNotFoundException {
+      return;
+    }
+    try {
+      final results = await Future.wait<Object>([LocalStorageManager.inspect(app.db), app.db.allMemories()]);
+      if (!mounted) return;
+      final breakdown = results[0] as LocalStorageBreakdown;
+      final memories = results[1] as List<Object?>;
+      setState(() {
+        _breakdown = breakdown;
+        _memoryCount = memories.length;
+      });
+    } catch (_) {
+      // Keep the dialog interactive even if live stats cannot be read.
+    }
+  }
+
+  bool get _isFullPreset =>
+      _options.includeSettings &&
+      _options.includeChats &&
+      _options.includeWorkMode &&
+      _options.includeFiles &&
+      _options.includeUsage;
+
+  bool get _isLitePreset =>
+      _options.includeSettings &&
+      _options.includeChats &&
+      _options.includeWorkMode &&
+      !_options.includeFiles &&
+      _options.includeUsage;
+
+  void _applyFull() => setState(
+    () => _options = _options.copyWith(
+      includeSettings: true,
+      includeChats: true,
+      includeWorkMode: true,
+      includeFiles: true,
+      includeUsage: true,
+    ),
+  );
+
+  void _applyLite() => setState(
+    () => _options = _options.copyWith(
+      includeSettings: true,
+      includeChats: true,
+      includeWorkMode: true,
+      includeFiles: false,
+      includeUsage: true,
+    ),
+  );
+
+  String _chatsSubtitle() {
+    final base = t('聊天分支树、文件夹、收藏与长期记忆', 'Chat branches, folders, bookmarks & memories');
+    final b = _breakdown;
+    if (b == null) return base;
+    final mem = _memoryCount ?? 0;
+    return '$base · ${t('${b.conversationCount} 对话 / $mem 记忆', '${b.conversationCount} chats / $mem memories')}';
+  }
+
+  String _workSubtitle() {
+    final base = t(
+      'Codex / Claude / OpenCode 节点、会话缓存与 GitHub 协同',
+      'Codex / Claude / OpenCode nodes, sessions & GitHub',
+    );
+    final b = _breakdown;
+    if (b == null) return base;
+    return '$base · ${t('${b.workNodesCount} 节点 / ${b.workSessionsCount} 会话', '${b.workNodesCount} nodes / ${b.workSessionsCount} sessions')}';
+  }
+
+  String _filesSubtitle() {
+    final base = t('聊天图片、PDF 文档、头像与背景', 'Chat images, PDFs, avatars & backgrounds');
+    final b = _breakdown;
+    if (b == null) return base;
+    final mediaBytes = b.filesBytes + b.avatarsBytes + b.backgroundsBytes;
+    return '$base · ${formatStorageBytes(mediaBytes)}';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final text = theme.textTheme;
+    final isUpload = widget.kind == BackupTransferKind.upload;
+    final divider = Divider(height: 1, thickness: 0.7, indent: 56, color: mew.cardBorder.withValues(alpha: 0.78));
+
+    return Dialog(
+      backgroundColor: mew.elevatedSurface,
+      surfaceTintColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 18),
+      shape: RoundedRectangleBorder(
+        borderRadius: MewRadius.rXl,
+        side: BorderSide(color: mew.cardBorder),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(18, 18, 18, 14),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  IconBadge(
+                    isUpload ? Icons.cloud_upload_rounded : Icons.archive_outlined,
+                    size: 36,
+                    iconSize: 19,
+                    radius: MewRadius.md,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          t('选择备份内容', 'Choose Backup Content'),
+                          style: text.titleMedium?.copyWith(fontWeight: FontWeight.w700),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          isUpload
+                              ? t('勾选需要上传到 WebDAV 的模块', 'Select modules to upload to WebDAV')
+                              : t('勾选需要导出到 ZIP 的模块', 'Select modules to export into ZIP'),
+                          style: text.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: t('取消', 'Cancel'),
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Flexible(
+                child: SingleChildScrollView(
+                  physics: const ClampingScrollPhysics(),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          _ScopePresetPill(
+                            key: const ValueKey('backup-preset-full'),
+                            label: t('全量备份', 'Full Backup'),
+                            icon: Icons.layers_rounded,
+                            selected: _isFullPreset,
+                            onTap: _applyFull,
+                          ),
+                          _ScopePresetPill(
+                            key: const ValueKey('backup-preset-lite'),
+                            label: t('轻量备份（不含附件）', 'Lite (No Media)'),
+                            icon: Icons.bolt_rounded,
+                            selected: _isLitePreset,
+                            onTap: _applyLite,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      MewCard(
+                        padding: EdgeInsets.zero,
+                        borderRadius: MewRadius.rLg,
+                        color: mew.cardSurface,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _BackupScopeRow(
+                              key: const ValueKey('backup-scope-settings'),
+                              icon: Icons.tune_rounded,
+                              title: t('核心设置与助手生态', 'Core settings & assistants'),
+                              subtitle: t(
+                                '供应商、模型、助手、MCP、世界书、快捷指令与网络',
+                                'Providers, models, assistants, MCP, lorebooks, prompts & network',
+                              ),
+                              selected: _options.includeSettings,
+                              onTap: () => setState(
+                                () => _options = _options.copyWith(includeSettings: !_options.includeSettings),
+                              ),
+                            ),
+                            divider,
+                            _BackupScopeRow(
+                              key: const ValueKey('backup-scope-chats'),
+                              icon: Icons.forum_outlined,
+                              title: t('对话记录、收藏与记忆', 'Chats, bookmarks & memories'),
+                              subtitle: _chatsSubtitle(),
+                              selected: _options.includeChats,
+                              onTap: () =>
+                                  setState(() => _options = _options.copyWith(includeChats: !_options.includeChats)),
+                            ),
+                            divider,
+                            _BackupScopeRow(
+                              key: const ValueKey('backup-scope-work'),
+                              icon: Icons.terminal_rounded,
+                              title: t('云电脑节点与远端工作', 'Cloud nodes & Work Mode'),
+                              subtitle: _workSubtitle(),
+                              selected: _options.includeWorkMode,
+                              onTap: () => setState(
+                                () => _options = _options.copyWith(includeWorkMode: !_options.includeWorkMode),
+                              ),
+                            ),
+                            divider,
+                            _BackupScopeRow(
+                              key: const ValueKey('backup-scope-files'),
+                              icon: Icons.perm_media_outlined,
+                              title: t('图片与文件附件', 'Images & attachments'),
+                              subtitle: _filesSubtitle(),
+                              selected: _options.includeFiles,
+                              onTap: () =>
+                                  setState(() => _options = _options.copyWith(includeFiles: !_options.includeFiles)),
+                            ),
+                            divider,
+                            _BackupScopeRow(
+                              key: const ValueKey('backup-scope-usage'),
+                              icon: Icons.insights_rounded,
+                              title: t('用量统计与活跃热力图', 'Usage stats & activity'),
+                              subtitle: t('Token 消耗明细与每日启动统计', 'Token usage details & daily activity'),
+                              selected: _options.includeUsage,
+                              onTap: () =>
+                                  setState(() => _options = _options.copyWith(includeUsage: !_options.includeUsage)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                        decoration: BoxDecoration(
+                          color: mew.cardSurface.withValues(alpha: theme.brightness == Brightness.dark ? 0.65 : 0.8),
+                          borderRadius: MewRadius.rMd,
+                          border: Border.all(color: mew.cardBorder.withValues(alpha: 0.85)),
+                        ),
+                        child: Row(
+                          children: [
+                            Icon(Icons.key_rounded, size: 17, color: scheme.onSurfaceVariant),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                t('包含 API Key 与访问密钥', 'Include API keys & secrets'),
+                                style: text.bodySmall?.copyWith(fontWeight: FontWeight.w600, color: scheme.onSurface),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            Switch(
+                              key: const ValueKey('backup-scope-secrets'),
+                              value: _options.includeSecrets,
+                              onChanged: (v) => setState(() => _options = _options.copyWith(includeSecrets: v)),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(t('取消', 'Cancel'))),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const ValueKey('backup-scope-confirm-btn'),
+                    onPressed: _options.hasAnyContent ? () => Navigator.of(context).pop(_options) : null,
+                    child: Text(isUpload ? t('开始上传', 'Start Upload') : t('开始导出', 'Start Export')),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ScopePresetPill extends StatelessWidget {
+  const _ScopePresetPill({
+    super.key,
+    required this.label,
+    required this.icon,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final fg = selected ? scheme.primary : scheme.onSurfaceVariant;
+    final bg = selected
+        ? scheme.primary.withValues(alpha: theme.brightness == Brightness.dark ? 0.2 : 0.12)
+        : mew.cardSurface;
+    final border = selected ? scheme.primary.withValues(alpha: 0.45) : mew.cardBorder;
+
+    return Material(
+      color: bg,
+      shape: RoundedRectangleBorder(
+        borderRadius: MewRadius.rPill,
+        side: BorderSide(color: border),
+      ),
+      child: InkWell(
+        borderRadius: MewRadius.rPill,
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: fg),
+              const SizedBox(width: 5),
+              Text(
+                label,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: fg,
+                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BackupScopeRow extends StatelessWidget {
+  const _BackupScopeRow({
+    super.key,
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final text = theme.textTheme;
+    final anim = MewMotion.duration(context, MewMotion.fast);
+
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Row(
+          children: [
+            IconBadge(
+              icon,
+              size: 32,
+              iconSize: 16,
+              radius: MewRadius.sm,
+              color: selected ? scheme.primary : scheme.onSurfaceVariant,
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: selected ? scheme.onSurface : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    subtitle,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.labelSmall?.copyWith(
+                      color: scheme.onSurfaceVariant.withValues(alpha: selected ? 0.92 : 0.72),
+                      height: 1.25,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 10),
+            AnimatedContainer(
+              duration: anim,
+              curve: MewMotion.decelerate,
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                color: selected ? scheme.primary : Colors.transparent,
+                borderRadius: MewRadius.rPill,
+                border: Border.all(color: selected ? scheme.primary : scheme.outlineVariant, width: 1.5),
+              ),
+              child: selected ? Icon(Icons.check_rounded, size: 14, color: scheme.onPrimary) : null,
+            ),
+          ],
+        ),
       ),
     );
   }

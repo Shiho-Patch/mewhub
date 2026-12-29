@@ -338,7 +338,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.7.1",
+			"version": "2.8.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,

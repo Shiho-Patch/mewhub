@@ -89,7 +89,7 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, bool> _sessionPinOverrides = {};
   final Map<String, int> _pendingRemoteReadSeqs = <String, int>{};
 
-  String _clientAppVersion = '2.7.1';
+  String _clientAppVersion = '2.8.0';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -342,6 +342,40 @@ class WorkAppState extends ChangeNotifier {
     }
     if (_activeSessionId != null) {
       unawaited(openSession(_activeSessionId!));
+    }
+  }
+
+  /// Reloads persisted Work nodes, sessions, and local access-secret markers
+  /// from storage (e.g. after restoring a backup) and reconciles active IDs.
+  Future<void> reloadFromStorage() async {
+    if (_disposed) return;
+    _nodes = await db.listWorkNodes();
+    _sessions = await db.listWorkSessions();
+    try {
+      final allSecrets = await store.allWorkNodeSecrets();
+      _nodesWithAccessSecret
+        ..clear()
+        ..addAll([
+          for (final entry in allSecrets.entries)
+            if (entry.value.accessSecret.trim().isNotEmpty) entry.key,
+        ]);
+    } catch (_) {}
+    if (_nodes.isEmpty) {
+      _activeNodeId = null;
+    } else if (_activeNodeId == null || !_nodes.any((n) => n.id == _activeNodeId)) {
+      final savedActive = store.value.work.activeNodeId.trim();
+      final hasSaved = savedActive.isNotEmpty && _nodes.any((n) => n.id == savedActive);
+      _activeNodeId = hasSaved ? savedActive : _nodes.first.id;
+    }
+    if (_activeNodeId == null) {
+      _activeSessionId = null;
+    } else if (_activeSessionId == null ||
+        !_sessions.any((s) => s.id == _activeSessionId && s.nodeId == _activeNodeId)) {
+      final nodeSessions = sessionsForNode(_activeNodeId!);
+      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+    }
+    if (!_disposed) {
+      notifyListeners();
     }
   }
 

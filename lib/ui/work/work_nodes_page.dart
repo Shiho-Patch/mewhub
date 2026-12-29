@@ -854,9 +854,10 @@ class _NodeCardActionChip extends StatelessWidget {
 }
 
 /// Pure, distraction-free page for connecting an existing remote MewHub Work
-/// node via QR scan / pairing URI or manual endpoint + access secret entry.
-/// Complete with quick port chips (`:8443` / `:8445` / `:8447`), collapsible TLS & proxy
-/// options, TOFU certificate verification, and initial E2EE sync allowlist.
+/// node via QR scan / pairing URI or manual endpoint + custom port + access
+/// secret entry. Uses a calm 4-tier hairline layout with flush borderless
+/// inputs, preset/custom port chips, collapsible TLS & proxy options, TOFU
+/// certificate verification, and initial E2EE sync allowlist.
 class WorkNodeConnectPage extends StatefulWidget {
   const WorkNodeConnectPage({super.key});
 
@@ -865,10 +866,19 @@ class WorkNodeConnectPage extends StatefulWidget {
 }
 
 class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
+  static const Set<int> _presetPorts = {8443, 8445, 8447};
+  static final RegExp _urlExplicitPortRe = RegExp(r'^https?://(?:\[[^\]]+\]|[^/:?#]+):(\d+)(?:[/?#]|$)');
+
   final TextEditingController _nameCtrl = TextEditingController();
   final TextEditingController _addressCtrl = TextEditingController();
+  final TextEditingController _portCtrl = TextEditingController(text: '${WorkDeployAgent.codex.defaultPort}');
   final TextEditingController _secretCtrl = TextEditingController();
   final TextEditingController _proxyCtrl = TextEditingController();
+
+  final FocusNode _addressFocus = FocusNode();
+  final FocusNode _portFocus = FocusNode();
+  final FocusNode _secretFocus = FocusNode();
+  final FocusNode _nameFocus = FocusNode();
 
   bool _obscureSecret = true;
   bool _useTls = true;
@@ -884,21 +894,143 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
   void dispose() {
     _nameCtrl.dispose();
     _addressCtrl.dispose();
+    _portCtrl.dispose();
     _secretCtrl.dispose();
     _proxyCtrl.dispose();
+    _addressFocus.dispose();
+    _portFocus.dispose();
+    _secretFocus.dispose();
+    _nameFocus.dispose();
     super.dispose();
   }
 
+  bool _addressHasExplicitPort(String raw) {
+    final trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      final match = _urlExplicitPortRe.firstMatch(trimmed);
+      if (match == null) return false;
+      final port = int.tryParse(match.group(1)!);
+      return port != null && port >= 1 && port <= 65535;
+    }
+
+    final slashIdx = trimmed.indexOf('/');
+    final authority = slashIdx >= 0 ? trimmed.substring(0, slashIdx) : trimmed;
+    if (authority.startsWith('[')) {
+      final closeIdx = authority.indexOf(']');
+      if (closeIdx > 1) {
+        final rest = authority.substring(closeIdx + 1);
+        if (rest.startsWith(':')) {
+          final parsedPort = int.tryParse(rest.substring(1));
+          return parsedPort != null && parsedPort >= 1 && parsedPort <= 65535;
+        }
+      }
+      return false;
+    }
+
+    final firstColon = authority.indexOf(':');
+    final lastColon = authority.lastIndexOf(':');
+    if (firstColon > 0 && firstColon == lastColon) {
+      final host = authority.substring(0, firstColon).trim();
+      final parsedPort = int.tryParse(authority.substring(firstColon + 1).trim());
+      return host.isNotEmpty && parsedPort != null && parsedPort >= 1 && parsedPort <= 65535;
+    }
+    return false;
+  }
+
+  int? _explicitUrlPort(String raw) {
+    final match = _urlExplicitPortRe.firstMatch(raw.trim());
+    if (match == null) return null;
+    final port = int.tryParse(match.group(1)!);
+    return (port != null && port >= 1 && port <= 65535) ? port : null;
+  }
+
+  void _syncPortText(int port) {
+    final next = '$port';
+    if (_portCtrl.text != next) {
+      _portCtrl.value = TextEditingValue(
+        text: next,
+        selection: TextSelection.collapsed(offset: next.length),
+      );
+    }
+  }
+
+  bool _clearStalePairIfPortMismatch(int nextPort) {
+    final pair = _parsedPair;
+    if (pair == null || pair.resolvedPort == nextPort) return false;
+    var clearedPairFields = false;
+    if (pair.accessSecret.isNotEmpty && _secretCtrl.text == pair.accessSecret) {
+      _secretCtrl.clear();
+      clearedPairFields = true;
+    }
+    if (pair.nodeName.isNotEmpty && _nameCtrl.text == pair.nodeName) {
+      _nameCtrl.clear();
+      clearedPairFields = true;
+    }
+    if (_pinnedSpkiPin != null || _pinnedShortFingerprint != null) {
+      clearedPairFields = true;
+    }
+    _parsedPair = null;
+    _pinnedSpkiPin = null;
+    _pinnedShortFingerprint = null;
+    return clearedPairFields;
+  }
+
   void _onAddressChanged() {
+    final raw = _addressCtrl.text.trim();
     setState(() {
+      _errorText = null;
       _parsedPair = null;
       _pinnedSpkiPin = null;
       _pinnedShortFingerprint = null;
-      final raw = _addressCtrl.text.trim();
-      if (raw.isNotEmpty) {
-        _selectedQuickPort = parseWorkNodeEndpoint(raw, defaultTls: _useTls, defaultPort: _selectedQuickPort).port;
+      if (raw.isEmpty) return;
+
+      if (raw.startsWith('http://') || raw.startsWith('https://')) {
+        final uri = Uri.tryParse(raw.replaceAll(RegExp(r'/+$'), ''));
+        if (uri != null && uri.host.isNotEmpty) {
+          _useTls = uri.scheme == 'https';
+          final explicitPort = _explicitUrlPort(raw);
+          final nextPort = explicitPort ?? (_useTls ? 443 : 80);
+          _selectedQuickPort = nextPort;
+          _syncPortText(nextPort);
+        }
+        return;
+      }
+
+      if (_addressHasExplicitPort(raw)) {
+        final nextPort = parseWorkNodeEndpoint(raw, defaultTls: _useTls, defaultPort: _selectedQuickPort).port;
+        _selectedQuickPort = nextPort;
+        _syncPortText(nextPort);
       }
     });
+  }
+
+  void _onPortChanged(String value) {
+    final parsed = int.tryParse(value.trim());
+    var clearedPairFields = false;
+    setState(() {
+      _errorText = null;
+      if (parsed != null && parsed >= 1 && parsed <= 65535) {
+        _selectedQuickPort = parsed;
+        final currentAddress = _addressCtrl.text;
+        if (currentAddress.trim().isNotEmpty && _addressHasExplicitPort(currentAddress)) {
+          final updated = applyWorkNodePort(currentAddress, parsed);
+          if (updated.isNotEmpty && updated != currentAddress) {
+            _addressCtrl.value = TextEditingValue(
+              text: updated,
+              selection: TextSelection.collapsed(offset: updated.length),
+            );
+          }
+        }
+        clearedPairFields = _clearStalePairIfPortMismatch(parsed);
+      }
+    });
+    if (clearedPairFields && mounted) {
+      toast(
+        context,
+        t('已切换端口，已清除原配对链接的密钥、名称与 TLS 指纹', 'Switched port; cleared secret, name & TLS pin from previous pair URI'),
+      );
+    }
   }
 
   Future<void> _scanPairingQr() async {
@@ -931,6 +1063,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
         final port = payload.resolvedPort;
         _useTls = payload.resolvedUseTls;
         _selectedQuickPort = port;
+        _syncPortText(port);
         if (host.isNotEmpty) {
           final formattedHost = host.contains(':') && !host.startsWith('[') ? '[$host]' : host;
           final isDefaultPort = (_useTls && port == 443) || (!_useTls && port == 80);
@@ -953,34 +1086,20 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
     unawaited(HapticFeedback.selectionClick());
     final current = _addressCtrl.text;
     final updated = applyWorkNodePort(current, port);
-    final switchingOffPair = _parsedPair != null && _parsedPair!.resolvedPort != port;
     var clearedPairFields = false;
     setState(() {
       _selectedQuickPort = port;
+      _syncPortText(port);
       _errorText = null;
       if (updated.isNotEmpty) {
-        _addressCtrl.text = updated;
-        _addressCtrl.selection = TextSelection.collapsed(offset: updated.length);
+        _addressCtrl.value = TextEditingValue(
+          text: updated,
+          selection: TextSelection.collapsed(offset: updated.length),
+        );
       }
-      if (switchingOffPair) {
-        final pair = _parsedPair!;
-        if (pair.accessSecret.isNotEmpty && _secretCtrl.text == pair.accessSecret) {
-          _secretCtrl.clear();
-          clearedPairFields = true;
-        }
-        if (pair.nodeName.isNotEmpty && _nameCtrl.text == pair.nodeName) {
-          _nameCtrl.clear();
-          clearedPairFields = true;
-        }
-        if (_pinnedSpkiPin != null || _pinnedShortFingerprint != null) {
-          clearedPairFields = true;
-        }
-        _parsedPair = null;
-        _pinnedSpkiPin = null;
-        _pinnedShortFingerprint = null;
-      }
+      clearedPairFields = _clearStalePairIfPortMismatch(port);
     });
-    if (switchingOffPair && clearedPairFields && mounted) {
+    if (clearedPairFields && mounted) {
       toast(
         context,
         t('已切换端口，已清除原配对链接的密钥、名称与 TLS 指纹', 'Switched port; cleared secret, name & TLS pin from previous pair URI'),
@@ -1045,6 +1164,19 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
     return (proxy: customProxy, direct: false, clientProxyId: customProxy.id, isNewCustom: true, error: null);
   }
 
+  String _proxySummary(AppSettings settings) {
+    if (_selectedProxyMode == 'direct') return t('直连', 'Direct');
+    if (_selectedProxyMode == 'custom' || (_selectedProxyMode.isEmpty && _proxyCtrl.text.trim().isNotEmpty)) {
+      return t('自定义代理', 'Custom proxy');
+    }
+    if (_selectedProxyMode.isNotEmpty) {
+      for (final p in settings.proxies) {
+        if (p.id == _selectedProxyMode) return p.displayName;
+      }
+    }
+    return t('自动代理', 'Auto proxy');
+  }
+
   Future<void> _testAndConnect() async {
     if (_connecting) return;
     final work = maybeReadWorkState(context);
@@ -1054,11 +1186,16 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
     }
 
     final rawAddress = _addressCtrl.text.trim();
+    final customPort = int.tryParse(_portCtrl.text.trim());
     final secret = _secretCtrl.text.trim();
     final name = _nameCtrl.text.trim();
 
     if (rawAddress.isEmpty) {
-      setState(() => _errorText = t('请填写服务器地址（IP:端口 或 域名）', 'Enter server address (IP:port or domain)'));
+      setState(() => _errorText = t('请填写服务器地址（IP 或 域名）', 'Enter server host or URL'));
+      return;
+    }
+    if (customPort == null || customPort < 1 || customPort > 65535) {
+      setState(() => _errorText = t('请输入有效的端口号（1–65535）', 'Enter a valid port (1–65535)'));
       return;
     }
     if (secret.isEmpty) {
@@ -1066,7 +1203,9 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
       return;
     }
 
-    final parsed = parseWorkNodeEndpoint(rawAddress, defaultTls: _useTls, defaultPort: _selectedQuickPort);
+    final hasExplicitPort = _addressHasExplicitPort(rawAddress);
+    final parsed = parseWorkNodeEndpoint(rawAddress, defaultTls: _useTls, defaultPort: customPort);
+    final resolvedPort = hasExplicitPort ? (_explicitUrlPort(rawAddress) ?? parsed.port) : customPort;
     if (parsed.address.isEmpty) {
       setState(() => _errorText = t('服务器地址格式无效', 'Invalid server address'));
       return;
@@ -1090,7 +1229,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
       var result = await work.probeAndAddNode(
         address: parsed.address,
         accessSecret: secret,
-        port: parsed.port,
+        port: resolvedPort,
         useTls: parsed.useTls,
         expectedSpkiPin: _pinnedSpkiPin,
         name: name.isEmpty ? null : name,
@@ -1106,7 +1245,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
           shortFingerprint: result.shortFingerprint,
           fullSpkiPin: result.observedSpkiPin,
           latencyMs: result.latencyMs,
-          endpoint: '${parsed.address}:${parsed.port}',
+          endpoint: '${parsed.address}:$resolvedPort',
         );
         if (!accepted || !mounted) {
           setState(() => _connecting = false);
@@ -1115,7 +1254,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
         result = await work.probeAndAddNode(
           address: parsed.address,
           accessSecret: secret,
-          port: parsed.port,
+          port: resolvedPort,
           useTls: parsed.useTls,
           expectedSpkiPin: result.observedSpkiPin,
           name: name.isEmpty ? null : name,
@@ -1447,6 +1586,169 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
     }
   }
 
+  InputDecoration _flushInputDecoration(BuildContext context, {required String hintText}) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return InputDecoration(
+      hintText: hintText,
+      hintStyle: theme.textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant.withValues(alpha: 0.48)),
+      isDense: true,
+      filled: false,
+      contentPadding: const EdgeInsets.only(top: 3, bottom: 1),
+      border: InputBorder.none,
+      enabledBorder: InputBorder.none,
+      focusedBorder: InputBorder.none,
+      errorBorder: InputBorder.none,
+      focusedErrorBorder: InputBorder.none,
+      disabledBorder: InputBorder.none,
+    );
+  }
+
+  Widget _buildQuickPairBar(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final parsedPair = _parsedPair;
+
+    final scanStyle = FilledButton.styleFrom(
+      minimumSize: const Size(0, 34),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: VisualDensity.compact,
+      textStyle: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w700),
+    );
+    final pasteStyle = _supportsQrScanner
+        ? OutlinedButton.styleFrom(
+            minimumSize: const Size(0, 34),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 0),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            visualDensity: VisualDensity.compact,
+            side: BorderSide(color: scheme.primary.withValues(alpha: dark ? 0.36 : 0.28), width: 0.85),
+            textStyle: theme.textTheme.labelSmall?.copyWith(fontWeight: FontWeight.w600),
+          )
+        : scanStyle;
+
+    final header = Row(
+      children: [
+        IconBadge(Icons.qr_code_2_rounded, color: scheme.primary, size: 36, iconSize: 19),
+        const SizedBox(width: 11),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                t('快速配对', 'Quick Pair'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 1),
+              Text(
+                t('扫码或粘贴终端配对链接', 'Scan QR or paste pairing URI'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: scheme.onSurfaceVariant,
+                  fontSize: 11.5,
+                  height: 1.25,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+
+    final scanBtn = FilledButton.icon(
+      key: const ValueKey('work-connect-scan-qr-btn'),
+      style: scanStyle,
+      onPressed: _connecting ? null : _scanPairingQr,
+      icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
+      label: Text(t('扫码', 'Scan'), maxLines: 1, overflow: TextOverflow.ellipsis),
+    );
+    final pasteBtn = _supportsQrScanner
+        ? OutlinedButton.icon(
+            key: const ValueKey('work-connect-paste-uri-btn'),
+            style: pasteStyle,
+            onPressed: _connecting ? null : _pastePairingUri,
+            icon: const Icon(Icons.content_paste_go_rounded, size: 15),
+            label: Text(t('粘贴配对链接', 'Paste URI'), maxLines: 1, overflow: TextOverflow.ellipsis),
+          )
+        : FilledButton.icon(
+            key: const ValueKey('work-connect-paste-uri-btn'),
+            style: pasteStyle,
+            onPressed: _connecting ? null : _pastePairingUri,
+            icon: const Icon(Icons.content_paste_go_rounded, size: 15),
+            label: Text(t('粘贴配对链接', 'Paste URI'), maxLines: 1, overflow: TextOverflow.ellipsis),
+          );
+
+    return MewCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      borderRadius: MewRadius.rLg,
+      color: Color.alphaBlend(scheme.primary.withValues(alpha: dark ? 0.11 : 0.05), mew.cardSurface),
+      borderColor: scheme.primary.withValues(alpha: dark ? 0.24 : 0.16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          LayoutBuilder(
+            builder: (context, constraints) {
+              final inlineSingleBtn = !_supportsQrScanner && constraints.maxWidth >= 290;
+              final inlineDualBtn = _supportsQrScanner && constraints.maxWidth >= 420;
+              if (inlineSingleBtn) {
+                return Row(
+                  children: [
+                    Expanded(child: header),
+                    const SizedBox(width: 10),
+                    pasteBtn,
+                  ],
+                );
+              }
+              if (inlineDualBtn) {
+                return Row(
+                  children: [
+                    Expanded(child: header),
+                    const SizedBox(width: 10),
+                    scanBtn,
+                    const SizedBox(width: 8),
+                    pasteBtn,
+                  ],
+                );
+              }
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  header,
+                  const SizedBox(height: 11),
+                  if (!_supportsQrScanner)
+                    SizedBox(width: double.infinity, child: pasteBtn)
+                  else if (constraints.maxWidth >= 230)
+                    Row(
+                      children: [
+                        Expanded(child: scanBtn),
+                        const SizedBox(width: 8),
+                        Expanded(child: pasteBtn),
+                      ],
+                    )
+                  else
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [scanBtn, const SizedBox(height: 8), pasteBtn],
+                    ),
+                ],
+              );
+            },
+          ),
+          if (parsedPair != null) ...[
+            const SizedBox(height: 10),
+            _ParsedPairPreviewCard(payload: parsedPair, shortFingerprint: _pinnedShortFingerprint),
+          ],
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final settings = context.watch<SettingsStore>().value;
@@ -1454,10 +1756,24 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final currentPort = _addressCtrl.text.trim().isEmpty
-        ? _selectedQuickPort
-        : parseWorkNodeEndpoint(_addressCtrl.text, defaultTls: _useTls, defaultPort: _selectedQuickPort).port;
-    final parsedPair = _parsedPair;
+
+    final rawPortText = _portCtrl.text.trim();
+    final parsedFieldPort = int.tryParse(rawPortText);
+    final currentPort = (parsedFieldPort != null && parsedFieldPort >= 1 && parsedFieldPort <= 65535)
+        ? parsedFieldPort
+        : null;
+    final portInvalid = rawPortText.isNotEmpty && currentPort == null;
+    final showCustomPortBadge = currentPort != null && !_presetPorts.contains(currentPort);
+    final presetStripBg = Color.alphaBlend(
+      (dark ? scheme.surfaceContainerHigh : scheme.surfaceContainer).withValues(alpha: dark ? 0.36 : 0.55),
+      mew.cardSurface,
+    );
+    final proxyBoxBg = Color.alphaBlend(
+      (dark ? scheme.surfaceContainerHigh : scheme.surfaceContainer).withValues(alpha: dark ? 0.34 : 0.52),
+      mew.cardSurface,
+    );
+    final advancedSummary =
+        '${_useTls ? t('TLS 已开启', 'TLS on') : t('TLS 已关闭', 'TLS off')} · ${_proxySummary(settings)}';
 
     return Scaffold(
       appBar: AppBar(
@@ -1472,235 +1788,251 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
         ],
       ),
       body: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 10, 16, 44),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 44),
         children: [
-          // Card 1: Quick pairing (recommended)
+          // Tier 1: Slim Quick-Pair Bar
+          EntranceFx(index: 0, child: _buildQuickPairBar(context)),
+          const SizedBox(height: 20),
+
+          // Tier 2: Main Connection Form Card (calm single border + hairline rows)
           EntranceFx(
-            index: 0,
-            child: Container(
-              padding: const EdgeInsets.all(16),
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    scheme.primaryContainer.withValues(alpha: dark ? 0.42 : 0.62),
-                    mew.cardSurface,
-                  ],
+            index: 1,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                  child: Text(
+                    t('服务器连接信息', 'Node Endpoint & Credentials'),
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: scheme.onSurfaceVariant,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: 0.2,
+                    ),
+                  ),
                 ),
-                borderRadius: MewRadius.rLg,
-                border: Border.all(color: scheme.primary.withValues(alpha: dark ? 0.30 : 0.22)),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
+                MewCard(
+                  padding: EdgeInsets.zero,
+                  borderRadius: MewRadius.rLg,
+                  borderColor: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      IconBadge(Icons.qr_code_scanner_rounded, color: scheme.primary),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                      // Row 1: Split Host + Custom Port
+                      IntrinsicHeight(
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            Text(
-                              t('快速配对（推荐）', 'Quick Pairing (Recommended)'),
-                              style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              t(
-                                '自动填入地址、访问密钥、Agent 类型与 TLS 指纹',
-                                'Auto-fills endpoint, secret, agent type & TLS fingerprint',
+                            Expanded(
+                              flex: 7,
+                              child: _FlushFieldCell(
+                                focusNode: _addressFocus,
+                                label: t('服务器地址', 'Host or URL'),
+                                child: TextField(
+                                  key: const ValueKey('work-connect-address-field'),
+                                  controller: _addressCtrl,
+                                  focusNode: _addressFocus,
+                                  autocorrect: false,
+                                  keyboardType: TextInputType.url,
+                                  textInputAction: TextInputAction.next,
+                                  style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+                                  decoration: _flushInputDecoration(context, hintText: 'work.example.com'),
+                                  onChanged: (_) => _onAddressChanged(),
+                                ),
                               ),
-                              style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
+                            ),
+                            Center(child: Container(width: 0.75, height: 38, color: mew.subtleBorder)),
+                            SizedBox(
+                              width: 108,
+                              child: _FlushFieldCell(
+                                focusNode: _portFocus,
+                                label: t('端口', 'Port'),
+                                isError: portInvalid,
+                                padding: const EdgeInsets.fromLTRB(12, 12, 14, 11),
+                                child: TextField(
+                                  key: const ValueKey('work-connect-port-field'),
+                                  controller: _portCtrl,
+                                  focusNode: _portFocus,
+                                  autocorrect: false,
+                                  keyboardType: TextInputType.number,
+                                  textInputAction: TextInputAction.next,
+                                  inputFormatters: [
+                                    FilteringTextInputFormatter.digitsOnly,
+                                    LengthLimitingTextInputFormatter(5),
+                                  ],
+                                  style: theme.textTheme.bodyMedium?.copyWith(
+                                    fontFamily: 'monospace',
+                                    fontFamilyFallback: const ['Menlo', 'Courier'],
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                    fontWeight: FontWeight.w600,
+                                    color: portInvalid ? scheme.error : scheme.onSurface,
+                                  ),
+                                  decoration: _flushInputDecoration(context, hintText: '1-65535'),
+                                  onChanged: _onPortChanged,
+                                ),
+                              ),
                             ),
                           ],
                         ),
                       ),
+
+                      // Row 1b: Subtle preset & custom port strip
+                      Container(
+                        width: double.infinity,
+                        color: presetStripBg,
+                        padding: const EdgeInsets.fromLTRB(14, 8, 14, 9),
+                        child: Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              t('快捷端口', 'Presets'),
+                              style: theme.textTheme.labelSmall?.copyWith(
+                                color: scheme.onSurfaceVariant.withValues(alpha: 0.76),
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                            _QuickPortChip(
+                              key: const ValueKey('work-connect-port-8443'),
+                              agent: WorkDeployAgent.codex,
+                              selected: currentPort == WorkDeployAgent.codex.defaultPort,
+                              onTap: () => _selectQuickPort(WorkDeployAgent.codex.defaultPort),
+                            ),
+                            _QuickPortChip(
+                              key: const ValueKey('work-connect-port-8445'),
+                              agent: WorkDeployAgent.claude,
+                              selected: currentPort == WorkDeployAgent.claude.defaultPort,
+                              onTap: () => _selectQuickPort(WorkDeployAgent.claude.defaultPort),
+                            ),
+                            _QuickPortChip(
+                              key: const ValueKey('work-connect-port-8447'),
+                              agent: WorkDeployAgent.opencode,
+                              selected: currentPort == WorkDeployAgent.opencode.defaultPort,
+                              onTap: () => _selectQuickPort(WorkDeployAgent.opencode.defaultPort),
+                            ),
+                            if (showCustomPortBadge)
+                              _CustomPortBadge(
+                                key: const ValueKey('work-connect-port-custom-badge'),
+                                port: currentPort,
+                              ),
+                          ],
+                        ),
+                      ),
+
+                      Divider(height: 0.75, thickness: 0.75, color: mew.subtleBorder),
+
+                      // Row 2: Access Secret
+                      _FlushFieldCell(
+                        focusNode: _secretFocus,
+                        label: t('访问密钥', 'Access Secret'),
+                        padding: const EdgeInsets.fromLTRB(14, 11, 6, 10),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                key: const ValueKey('work-connect-secret-field'),
+                                controller: _secretCtrl,
+                                focusNode: _secretFocus,
+                                obscureText: _obscureSecret,
+                                autocorrect: false,
+                                enableSuggestions: false,
+                                textInputAction: TextInputAction.next,
+                                style: theme.textTheme.bodyMedium?.copyWith(
+                                  fontFamily: _obscureSecret ? null : 'monospace',
+                                  fontFamilyFallback: _obscureSecret ? null : const ['Menlo', 'Courier'],
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                decoration: _flushInputDecoration(context, hintText: 'mew_live_...'),
+                                onChanged: (_) {
+                                  if (_errorText != null) setState(() => _errorText = null);
+                                },
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: t('粘贴', 'Paste'),
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                              color: scheme.onSurfaceVariant,
+                              icon: const Icon(Icons.content_paste_rounded, size: 17),
+                              onPressed: _pasteSecret,
+                            ),
+                            IconButton(
+                              tooltip: _obscureSecret ? t('显示', 'Show') : t('隐藏', 'Hide'),
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                              color: scheme.onSurfaceVariant,
+                              icon: Icon(
+                                _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+                                size: 18,
+                              ),
+                              onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      Divider(height: 0.75, thickness: 0.75, color: mew.subtleBorder),
+
+                      // Row 3: Optional Node Name
+                      _FlushFieldCell(
+                        focusNode: _nameFocus,
+                        label: t('节点名称（可选）', 'Alias (optional)'),
+                        child: TextField(
+                          key: const ValueKey('work-connect-name-field'),
+                          controller: _nameCtrl,
+                          focusNode: _nameFocus,
+                          textInputAction: TextInputAction.done,
+                          style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w500),
+                          decoration: _flushInputDecoration(
+                            context,
+                            hintText: t('如：东京主力机 / 家用工作站', 'e.g. Tokyo Rig / Home Workstation'),
+                          ),
+                          onSubmitted: (_) => unawaited(_testAndConnect()),
+                        ),
+                      ),
                     ],
                   ),
-                  const SizedBox(height: 14),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final scanBtn = FilledButton.icon(
-                        key: const ValueKey('work-connect-scan-qr-btn'),
-                        onPressed: _connecting ? null : _scanPairingQr,
-                        icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
-                        label: Text(t('扫描终端二维码', 'Scan terminal QR'), maxLines: 1, overflow: TextOverflow.ellipsis),
-                      );
-                      final pasteBtn = _supportsQrScanner
-                          ? OutlinedButton.icon(
-                              key: const ValueKey('work-connect-paste-uri-btn'),
-                              onPressed: _connecting ? null : _pastePairingUri,
-                              icon: const Icon(Icons.content_paste_go_rounded, size: 17),
-                              label: Text(t('粘贴配对链接', 'Paste pair URI'), maxLines: 1, overflow: TextOverflow.ellipsis),
-                            )
-                          : FilledButton.icon(
-                              key: const ValueKey('work-connect-paste-uri-btn'),
-                              onPressed: _connecting ? null : _pastePairingUri,
-                              icon: const Icon(Icons.content_paste_go_rounded, size: 17),
-                              label: Text(t('粘贴配对链接', 'Paste pair URI'), maxLines: 1, overflow: TextOverflow.ellipsis),
-                            );
-
-                      if (!_supportsQrScanner) {
-                        return SizedBox(width: double.infinity, child: pasteBtn);
-                      }
-                      if (constraints.maxWidth >= 320) {
-                        return Row(
-                          children: [
-                            Expanded(child: scanBtn),
-                            const SizedBox(width: 8),
-                            Expanded(child: pasteBtn),
-                          ],
-                        );
-                      }
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [scanBtn, const SizedBox(height: 8), pasteBtn],
-                      );
-                    },
-                  ),
-                  if (parsedPair != null) ...[
-                    const SizedBox(height: 12),
-                    _ParsedPairPreviewCard(payload: parsedPair, shortFingerprint: _pinnedShortFingerprint),
-                  ],
-                ],
-              ),
+                ),
+              ],
             ),
           ),
-          const SizedBox(height: 14),
 
-          // Card 2: Manual connection form
-          SettingsGroup(
-            index: 1,
-            padding: EdgeInsets.zero,
-            title: t('手动填写连接信息', 'Manual connection'),
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
-                child: TextField(
-                  key: const ValueKey('work-connect-address-field'),
-                  controller: _addressCtrl,
-                  autocorrect: false,
-                  keyboardType: TextInputType.url,
-                  textInputAction: TextInputAction.next,
-                  decoration: InputDecoration(
-                    labelText: t('服务器地址', 'Server address'),
-                    hintText: 'work.example.com:$_selectedQuickPort',
-                    helperText: t('支持 IP:端口、域名或完整 URL', 'Supports IP:port, domain, or full URL'),
-                    prefixIcon: const Icon(Icons.public_rounded, size: 20),
-                    prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 40),
-                  ),
-                  onChanged: (_) => _onAddressChanged(),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-                child: Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    _QuickPortChip(
-                      key: const ValueKey('work-connect-port-8443'),
-                      agent: WorkDeployAgent.codex,
-                      selected: currentPort == WorkDeployAgent.codex.defaultPort,
-                      onTap: () => _selectQuickPort(WorkDeployAgent.codex.defaultPort),
-                    ),
-                    _QuickPortChip(
-                      key: const ValueKey('work-connect-port-8445'),
-                      agent: WorkDeployAgent.claude,
-                      selected: currentPort == WorkDeployAgent.claude.defaultPort,
-                      onTap: () => _selectQuickPort(WorkDeployAgent.claude.defaultPort),
-                    ),
-                    _QuickPortChip(
-                      key: const ValueKey('work-connect-port-8447'),
-                      agent: WorkDeployAgent.opencode,
-                      selected: currentPort == WorkDeployAgent.opencode.defaultPort,
-                      onTap: () => _selectQuickPort(WorkDeployAgent.opencode.defaultPort),
-                    ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 2, 14, 8),
-                child: TextField(
-                  key: const ValueKey('work-connect-secret-field'),
-                  controller: _secretCtrl,
-                  obscureText: _obscureSecret,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  textInputAction: TextInputAction.next,
-                  decoration: InputDecoration(
-                    labelText: t('访问密钥 (Access Secret)', 'Access secret'),
-                    hintText: 'mew_live_...',
-                    prefixIcon: const Icon(Icons.key_rounded, size: 20),
-                    prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 40),
-                    suffixIconConstraints: const BoxConstraints(minWidth: 0, minHeight: 0),
-                    suffixIcon: Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: t('粘贴', 'Paste'),
-                            visualDensity: VisualDensity.compact,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                            icon: const Icon(Icons.content_paste_rounded, size: 18),
-                            onPressed: _pasteSecret,
-                          ),
-                          IconButton(
-                            tooltip: _obscureSecret ? t('显示', 'Show') : t('隐藏', 'Hide'),
-                            visualDensity: VisualDensity.compact,
-                            padding: EdgeInsets.zero,
-                            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                            icon: Icon(
-                              _obscureSecret ? Icons.visibility_outlined : Icons.visibility_off_outlined,
-                              size: 18,
-                            ),
-                            onPressed: () => setState(() => _obscureSecret = !_obscureSecret),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 4, 14, 8),
-                child: TextField(
-                  key: const ValueKey('work-connect-name-field'),
-                  controller: _nameCtrl,
-                  textInputAction: TextInputAction.done,
-                  decoration: InputDecoration(
-                    labelText: t('节点名称（可选）', 'Node name (optional)'),
-                    hintText: t('例如：东京 VPS / 家用工作站', 'e.g. Tokyo VPS / Home Rig'),
-                    prefixIcon: const Icon(Icons.label_outline_rounded, size: 20),
-                    prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 40),
-                  ),
-                  onSubmitted: (_) => unawaited(_testAndConnect()),
-                ),
-              ),
-              Divider(height: 1, thickness: 0.75, color: mew.subtleBorder),
-              Theme(
+          const SizedBox(height: 12),
+
+          // Tier 3: Quiet Collapsible Advanced Card
+          EntranceFx(
+            index: 2,
+            child: MewCard(
+              padding: EdgeInsets.zero,
+              borderRadius: MewRadius.rLg,
+              borderColor: mew.subtleBorder,
+              color: mew.cardSurface,
+              child: Theme(
                 data: theme.copyWith(dividerColor: Colors.transparent),
                 child: ExpansionTile(
                   key: const ValueKey('work-connect-advanced-tile'),
-                  tilePadding: const EdgeInsets.symmetric(horizontal: 14),
-                  childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                  leading: Icon(Icons.tune_rounded, size: 20, color: scheme.onSurfaceVariant),
+                  tilePadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                  childrenPadding: const EdgeInsets.fromLTRB(14, 0, 14, 14),
+                  leading: Icon(Icons.tune_rounded, size: 19, color: scheme.onSurfaceVariant),
                   title: Text(
-                    t('高级连接选项', 'Advanced connection options'),
+                    t('高级连接选项', 'Advanced options'),
                     style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
                   ),
                   subtitle: Text(
-                    t('TLS 加密与客户端代理设置', 'TLS encryption & client proxy'),
+                    advancedSummary,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant, fontSize: 11.5),
                   ),
                   children: [
+                    Divider(height: 1, thickness: 0.75, color: mew.subtleBorder),
                     SwitchListTile(
                       key: const ValueKey('work-connect-tls-switch'),
-                      contentPadding: EdgeInsets.zero,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 2),
                       dense: true,
                       title: Text(t('启用 HTTPS / TLS 加密', 'Enable HTTPS / TLS encryption')),
                       subtitle: Text(
@@ -1710,7 +2042,7 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
                       value: _useTls,
                       onChanged: (value) => setState(() => _useTls = value),
                     ),
-                    const SizedBox(height: 8),
+                    const SizedBox(height: 6),
                     if (settings.proxies.isNotEmpty) ...[
                       Align(
                         alignment: Alignment.centerLeft,
@@ -1749,41 +2081,91 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
                           ],
                         ),
                       ),
-                      const SizedBox(height: 8),
+                      const SizedBox(height: 10),
                     ],
-                    TextField(
-                      key: const ValueKey('work-connect-proxy-field'),
-                      controller: _proxyCtrl,
-                      autocorrect: false,
-                      keyboardType: TextInputType.url,
-                      decoration: InputDecoration(
-                        labelText: t('客户端连接代理 (HTTP / SOCKS5)', 'Client proxy (HTTP / SOCKS5)'),
-                        hintText: 'http://127.0.0.1:7890',
-                        prefixIcon: const Icon(Icons.vpn_lock_outlined, size: 20),
-                        prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 40),
+                    Container(
+                      padding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+                      decoration: BoxDecoration(color: proxyBoxBg, borderRadius: MewRadius.rSm),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            t('客户端连接代理（HTTP / SOCKS5）', 'Client proxy (HTTP / SOCKS5)'),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurfaceVariant,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          TextField(
+                            key: const ValueKey('work-connect-proxy-field'),
+                            controller: _proxyCtrl,
+                            autocorrect: false,
+                            keyboardType: TextInputType.url,
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              fontFamily: 'monospace',
+                              fontFamilyFallback: const ['Menlo', 'Courier'],
+                              fontSize: 13.5,
+                            ),
+                            decoration: _flushInputDecoration(context, hintText: 'http://127.0.0.1:7890'),
+                            onChanged: (value) {
+                              setState(() {
+                                _selectedProxyMode = value.trim().isEmpty ? '' : 'custom';
+                                _errorText = null;
+                              });
+                            },
+                          ),
+                        ],
                       ),
-                      onChanged: (value) {
-                        setState(() {
-                          _selectedProxyMode = value.trim().isEmpty ? '' : 'custom';
-                          _errorText = null;
-                        });
-                      },
                     ),
                   ],
                 ),
               ),
-              if (_errorText != null)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                  child: Text(_errorText!, style: theme.textTheme.bodySmall?.copyWith(color: scheme.error)),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 6, 14, 14),
-                child: SizedBox(
+            ),
+          ),
+
+          const SizedBox(height: 18),
+
+          // Tier 4: Standalone Primary Action & Quiet Footer Link
+          EntranceFx(
+            index: 3,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_errorText != null) ...[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer.withValues(alpha: dark ? 0.36 : 0.62),
+                      borderRadius: MewRadius.rMd,
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.only(top: 1),
+                          child: Icon(Icons.error_outline_rounded, size: 17, color: scheme.error),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            _errorText!,
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: dark ? scheme.onErrorContainer : scheme.error,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                ],
+                SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
                     key: const ValueKey('work-connect-submit-btn'),
-                    style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 13)),
+                    style: FilledButton.styleFrom(padding: const EdgeInsets.symmetric(vertical: 14)),
                     onPressed: _connecting ? null : _testAndConnect,
                     icon: _connecting
                         ? const SizedBox(width: 17, height: 17, child: CircularProgressIndicator(strokeWidth: 2))
@@ -1793,52 +2175,101 @@ class _WorkNodeConnectPageState extends State<WorkNodeConnectPage> {
                     ),
                   ),
                 ),
-              ),
-            ],
-          ),
-
-          const SizedBox(height: 14),
-          // Bottom helper card linking to Server Deployment Center
-          EntranceFx(
-            index: 2,
-            child: MewCard(
-              key: const ValueKey('work-connect-goto-deploy-btn'),
-              padding: const EdgeInsets.all(14),
-              borderRadius: MewRadius.rLg,
-              color: scheme.surfaceContainerLow,
-              borderColor: mew.cardBorder,
-              onTap: () => Navigator.of(context).pushNamed('/work/deploy'),
-              child: Row(
-                children: [
-                  IconBadge(Icons.rocket_launch_outlined, color: scheme.primary, size: 38, iconSize: 19),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          t('还没有在云电脑安装服务端？', "Haven't installed the server yet?"),
-                          style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          t('前往服务器部署中心（SSH 自动部署 / 手动脚本）', 'Open Server Deployment Center (SSH / Script)'),
-                          style: theme.textTheme.titleSmall?.copyWith(
-                            fontWeight: FontWeight.w700,
-                            color: scheme.primary,
-                            fontSize: 13.5,
+                const SizedBox(height: 14),
+                Center(
+                  child: InkWell(
+                    key: const ValueKey('work-connect-goto-deploy-btn'),
+                    borderRadius: MewRadius.rPill,
+                    onTap: () => Navigator.of(context).pushNamed('/work/deploy'),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                      child: Wrap(
+                        alignment: WrapAlignment.center,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 5,
+                        runSpacing: 2,
+                        children: [
+                          Icon(Icons.rocket_launch_outlined, size: 15, color: scheme.onSurfaceVariant),
+                          Text(
+                            t('还没有部署服务端？', 'Need a server first?'),
+                            style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                           ),
-                        ),
-                      ],
+                          Text(
+                            t('前往服务器部署中心', 'Open Deployment Center'),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: scheme.primary,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Icon(Icons.arrow_forward_rounded, size: 14, color: scheme.primary),
+                        ],
+                      ),
                     ),
                   ),
-                  const SizedBox(width: 6),
-                  Icon(Icons.arrow_forward_rounded, size: 18, color: scheme.primary),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _FlushFieldCell extends StatelessWidget {
+  const _FlushFieldCell({
+    required this.focusNode,
+    required this.label,
+    required this.child,
+    this.isError = false,
+    this.padding = const EdgeInsets.fromLTRB(14, 12, 14, 11),
+  });
+
+  final FocusNode focusNode;
+  final String label;
+  final Widget child;
+  final bool isError;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () {
+        if (!focusNode.hasFocus) focusNode.requestFocus();
+      },
+      child: Padding(
+        padding: padding,
+        child: ListenableBuilder(
+          listenable: focusNode,
+          builder: (context, _) {
+            final labelColor = isError
+                ? scheme.error
+                : focusNode.hasFocus
+                ? scheme.primary
+                : scheme.onSurfaceVariant;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: labelColor,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.1,
+                  ),
+                ),
+                child,
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -1855,6 +2286,7 @@ class _ParsedPairPreviewCard extends StatelessWidget {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
     final agent = WorkDeployAgent.fromEngineId(payload.resolvedEngineId);
     final host = payload.resolvedAddress;
     final port = payload.resolvedPort;
@@ -1865,37 +2297,39 @@ class _ParsedPairPreviewCard extends StatelessWidget {
     final fp = (shortFingerprint ?? '').trim();
 
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
-        color: mew.cardSurface,
+        color: Color.alphaBlend(mew.success.withValues(alpha: dark ? 0.12 : 0.06), mew.cardSurface),
         borderRadius: MewRadius.rMd,
-        border: Border.all(color: mew.success.withValues(alpha: 0.42), width: 1),
+        border: Border.all(color: mew.success.withValues(alpha: dark ? 0.30 : 0.24), width: 0.8),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
-              Icon(Icons.check_circle_rounded, size: 16, color: mew.success),
+              Icon(Icons.check_circle_rounded, size: 15, color: mew.success),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   t('已解析配对信息', 'Pairing details ready'),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.labelMedium?.copyWith(color: mew.success, fontWeight: FontWeight.w700),
+                  style: theme.textTheme.labelSmall?.copyWith(color: mew.success, fontWeight: FontWeight.w700),
+                ),
+              ),
+              Flexible(
+                child: Text(
+                  displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: theme.textTheme.labelMedium?.copyWith(fontWeight: FontWeight.w700, color: scheme.onSurface),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 8),
-          Text(
-            displayName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: theme.textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 6),
           Wrap(
             spacing: 6,
             runSpacing: 6,
@@ -1904,11 +2338,7 @@ class _ParsedPairPreviewCard extends StatelessWidget {
               _AgentPillBadge(agent: agent),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-                decoration: BoxDecoration(
-                  color: mew.codeSurface,
-                  borderRadius: MewRadius.rSm,
-                  border: Border.all(color: mew.subtleBorder, width: 0.8),
-                ),
+                decoration: BoxDecoration(color: mew.codeSurface, borderRadius: MewRadius.rSm),
                 child: Text(
                   endpoint,
                   maxLines: 1,
@@ -1916,6 +2346,7 @@ class _ParsedPairPreviewCard extends StatelessWidget {
                   style: theme.textTheme.labelSmall?.copyWith(
                     fontFamily: 'monospace',
                     fontFamilyFallback: const ['Menlo', 'Courier'],
+                    fontFeatures: const [FontFeature.tabularFigures()],
                     color: scheme.onSurfaceVariant,
                     fontWeight: FontWeight.w600,
                     height: 1.15,
@@ -1945,6 +2376,12 @@ class _QuickPortChip extends StatelessWidget {
   final bool selected;
   final VoidCallback onTap;
 
+  String get _shortAgentLabel => switch (agent) {
+    WorkDeployAgent.codex => 'Codex',
+    WorkDeployAgent.claude => 'Claude',
+    WorkDeployAgent.opencode => 'OpenCode',
+  };
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -1952,33 +2389,82 @@ class _QuickPortChip extends StatelessWidget {
     final mew = MewThemeColors.of(context);
     final dark = theme.brightness == Brightness.dark;
     final tint = workDeployAgentColor(context, agent);
+    final fg = selected ? (dark ? Color.lerp(tint, Colors.white, 0.24)! : tint) : scheme.onSurfaceVariant;
 
     return Material(
-      color: selected ? tint.withValues(alpha: dark ? 0.22 : 0.13) : scheme.surfaceContainerLow,
+      color: selected
+          ? tint.withValues(alpha: dark ? 0.20 : 0.11)
+          : mew.cardSurface.withValues(alpha: dark ? 0.45 : 0.72),
       shape: RoundedRectangleBorder(
         borderRadius: MewRadius.rPill,
-        side: BorderSide(color: selected ? tint.withValues(alpha: 0.65) : mew.cardBorder, width: selected ? 1.1 : 0.85),
+        side: BorderSide(
+          color: selected ? tint.withValues(alpha: 0.55) : mew.subtleBorder,
+          width: selected ? 0.9 : 0.75,
+        ),
       ),
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(_agentIcon(agent), size: 13.5, color: selected ? tint : scheme.onSurfaceVariant),
-              const SizedBox(width: 5),
+              Icon(_agentIcon(agent), size: 12, color: fg),
+              const SizedBox(width: 4),
               Text(
-                '${agent.displayName} (:${agent.defaultPort})',
+                '$_shortAgentLabel :${agent.defaultPort}',
                 style: theme.textTheme.labelSmall?.copyWith(
-                  color: selected ? (dark ? Color.lerp(tint, Colors.white, 0.22)! : tint) : scheme.onSurface,
+                  color: fg,
+                  fontSize: 11,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                   fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
+                  height: 1.1,
                 ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _CustomPortBadge extends StatelessWidget {
+  const _CustomPortBadge({super.key, required this.port});
+
+  final int port;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final fg = dark ? Color.lerp(scheme.primary, Colors.white, 0.22)! : scheme.primary;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8.5, vertical: 4),
+      decoration: BoxDecoration(
+        color: scheme.primary.withValues(alpha: dark ? 0.22 : 0.12),
+        borderRadius: MewRadius.rPill,
+        border: Border.all(color: scheme.primary.withValues(alpha: 0.48), width: 0.9),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.edit_outlined, size: 12, color: fg),
+          const SizedBox(width: 4),
+          Text(
+            t('自定义 :$port', 'Custom :$port'),
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: fg,
+              fontSize: 11,
+              fontFeatures: const [FontFeature.tabularFigures()],
+              fontWeight: FontWeight.w700,
+              height: 1.1,
+            ),
+          ),
+        ],
       ),
     );
   }

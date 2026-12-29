@@ -15,6 +15,7 @@ import '../../core/net.dart';
 import '../../core/paths.dart';
 import '../../core/release_update.dart';
 import '../../core/util.dart';
+import '../../data/backup.dart';
 import '../../data/database.dart';
 import '../../data/models_misc.dart';
 import '../../data/settings.dart';
@@ -57,9 +58,18 @@ class _BackupPageState extends State<BackupPage> {
     }
   }
 
-  Future<void> _exportLocal() => _run(() async {
-    await runLocalBackupExport(context, includeSecrets: _secrets);
-  });
+  Future<void> _exportLocal() async {
+    final scope = await showBackupScopeDialog(
+      context,
+      kind: BackupTransferKind.exportLocal,
+      initialIncludeSecrets: _secrets,
+    );
+    if (scope == null || !mounted) return;
+    setState(() => _secrets = scope.includeSecrets);
+    await _run(() async {
+      await runLocalBackupExport(context, includeSecrets: scope.includeSecrets, scope: scope);
+    });
+  }
 
   Future<void> _importLocal() => _run(() async {
     final files = await FilePicker.pickFiles(type: FileType.custom, allowedExtensions: ['zip']);
@@ -70,9 +80,18 @@ class _BackupPageState extends State<BackupPage> {
     await restoreBackupBytes(context, bytes, fileName: f.name);
   });
 
-  Future<void> _webdavUpload() => _run(() async {
-    await runWebDavBackupUpload(context, includeSecrets: _secrets);
-  });
+  Future<void> _webdavUpload() async {
+    final scope = await showBackupScopeDialog(
+      context,
+      kind: BackupTransferKind.upload,
+      initialIncludeSecrets: _secrets,
+    );
+    if (scope == null || !mounted) return;
+    setState(() => _secrets = scope.includeSecrets);
+    await _run(() async {
+      await runWebDavBackupUpload(context, includeSecrets: scope.includeSecrets, scope: scope);
+    });
+  }
 
   Future<void> _editWebDav(SettingsStore store, WebDavConfig dav) async {
     final next = await showWebDavDialog(context, dav);

@@ -93,6 +93,21 @@ class Net {
     return IOClient(hc);
   }
 
+  /// Creates a fresh, proxy-configured [HttpClient] that honors [HttpOverrides.current]
+  /// so streamed uploads can control `bufferOutput = false` and never reuse stale
+  /// keep-alive sockets.
+  static HttpClient createRawHttpClient({String? providerId, Duration? connectTimeout, Duration? idleTimeout}) {
+    final timeout = connectTimeout ?? NetConfig.connectTimeout;
+    final hc = HttpClient()
+      ..connectionTimeout = timeout
+      ..idleTimeout = idleTimeout ?? const Duration(seconds: 30);
+    final proxyUrl = _proxyFor(providerId).trim();
+    if (proxyUrl.isNotEmpty) {
+      _applyProxy(hc, proxyUrl, timeout: timeout);
+    }
+    return hc;
+  }
+
   static void _applyProxy(
     HttpClient hc,
     String proxyUrl, {

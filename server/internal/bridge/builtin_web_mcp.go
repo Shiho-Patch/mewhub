@@ -24,14 +24,14 @@ import (
 
 const (
 	defaultWebMCPProtocolVersion = "2025-11-25"
-	builtinWebMCPVersion         = "2.7.1"
+	builtinWebMCPVersion         = "2.8.0"
 	defaultWebSearchResults      = 5
 	maxWebSearchResults          = 10
 	defaultWebFetchMaxChars      = 12000
 	maxWebFetchMaxChars          = 40000
 	minWebFetchMaxChars          = 200
 	maxWebFetchBodyBytes         = 4 << 20
-	webMCPUserAgent              = "MewHubWebMCP/2.7.1"
+	webMCPUserAgent              = "MewHubWebMCP/2.8.0"
 
 	defaultDuckDuckGoEndpoint     = "https://html.duckduckgo.com/html/"
 	defaultDuckDuckGoLiteEndpoint = "https://lite.duckduckgo.com/lite/"

@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -10,6 +12,7 @@ import 'package:path/path.dart' as p;
 import '../core/net.dart';
 import '../core/paths.dart';
 import '../core/util.dart';
+import '../work/work_models.dart';
 import 'conversation.dart';
 import 'database.dart';
 import 'models_misc.dart';
@@ -31,6 +34,101 @@ enum BackupTransferPhase {
 /// High-level transfer operation shown by backup progress UIs.
 enum BackupTransferKind { upload, download, exportLocal, restore }
 
+/// Controls which data categories are included when building a backup archive.
+class BackupScopeOptions {
+  const BackupScopeOptions({
+    this.includeSettings = true,
+    this.includeChats = true,
+    this.includeWorkMode = true,
+    this.includeFiles = true,
+    this.includeUsage = true,
+    this.includeSecrets = true,
+  });
+
+  final bool includeSettings;
+  final bool includeChats;
+  final bool includeWorkMode;
+  final bool includeFiles;
+  final bool includeUsage;
+  final bool includeSecrets;
+
+  bool get hasAnyContent => includeSettings || includeChats || includeWorkMode || includeFiles || includeUsage;
+
+  BackupScopeOptions copyWith({
+    bool? includeSettings,
+    bool? includeChats,
+    bool? includeWorkMode,
+    bool? includeFiles,
+    bool? includeUsage,
+    bool? includeSecrets,
+  }) => BackupScopeOptions(
+    includeSettings: includeSettings ?? this.includeSettings,
+    includeChats: includeChats ?? this.includeChats,
+    includeWorkMode: includeWorkMode ?? this.includeWorkMode,
+    includeFiles: includeFiles ?? this.includeFiles,
+    includeUsage: includeUsage ?? this.includeUsage,
+    includeSecrets: includeSecrets ?? this.includeSecrets,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'includeSettings': includeSettings,
+    'includeChats': includeChats,
+    'includeWorkMode': includeWorkMode,
+    'includeFiles': includeFiles,
+    'includeUsage': includeUsage,
+    'includeSecrets': includeSecrets,
+  };
+
+  factory BackupScopeOptions.fromJson(Map<String, dynamic> j) => BackupScopeOptions(
+    includeSettings: asBool(j['includeSettings'], true),
+    includeChats: asBool(j['includeChats'], true),
+    includeWorkMode: asBool(j['includeWorkMode'], true),
+    includeFiles: asBool(j['includeFiles'], true),
+    includeUsage: asBool(j['includeUsage'], true),
+    includeSecrets: asBool(j['includeSecrets'], true),
+  );
+
+  @override
+  bool operator ==(Object other) =>
+      other is BackupScopeOptions &&
+      other.includeSettings == includeSettings &&
+      other.includeChats == includeChats &&
+      other.includeWorkMode == includeWorkMode &&
+      other.includeFiles == includeFiles &&
+      other.includeUsage == includeUsage &&
+      other.includeSecrets == includeSecrets;
+
+  @override
+  int get hashCode =>
+      Object.hash(includeSettings, includeChats, includeWorkMode, includeFiles, includeUsage, includeSecrets);
+}
+
+/// Exportable snapshot of Work Mode secrets kept in secure storage.
+class WorkSecretsSnapshot {
+  const WorkSecretsSnapshot({this.nodeSecrets = const {}, this.githubToken = '', this.webhookToken = ''});
+
+  final Map<String, WorkNodeSecrets> nodeSecrets;
+  final String githubToken;
+  final String webhookToken;
+
+  bool get isEmpty => nodeSecrets.isEmpty && githubToken.isEmpty && webhookToken.isEmpty;
+
+  Map<String, dynamic> toJson() => {
+    'nodes': {for (final entry in nodeSecrets.entries) entry.key: entry.value.toJson()},
+    'githubToken': githubToken,
+    'webhookToken': webhookToken,
+  };
+
+  factory WorkSecretsSnapshot.fromJson(Map<String, dynamic> j) {
+    final rawNodes = asMap(j['nodes']);
+    return WorkSecretsSnapshot(
+      nodeSecrets: {for (final entry in rawNodes.entries) entry.key: WorkNodeSecrets.fromJson(asMap(entry.value))},
+      githubToken: asStr(j['githubToken']),
+      webhookToken: asStr(j['webhookToken']),
+    );
+  }
+}
+
 /// Snapshot of real-time progress for backup creation, transfer, or restore.
 class BackupTransferProgress {
   const BackupTransferProgress({
@@ -43,6 +141,7 @@ class BackupTransferProgress {
     this.detail,
     this.completedItems,
     this.totalItems,
+    this.failedPhase,
   });
 
   final BackupTransferPhase phase;
@@ -67,6 +166,9 @@ class BackupTransferProgress {
   /// Optional item counters during archiving or restoring phases.
   final int? completedItems;
   final int? totalItems;
+
+  /// The last active phase before [BackupTransferPhase.failed] was entered.
+  final BackupTransferPhase? failedPhase;
 
   /// Whether byte counts are meaningful to show in the UI.
   bool get hasByteProgress => (totalBytes != null && totalBytes! > 0) || transferredBytes > 0;
@@ -103,6 +205,8 @@ class BackupTransferProgress {
     String? detail,
     int? completedItems,
     int? totalItems,
+    BackupTransferPhase? failedPhase,
+    bool clearFailedPhase = false,
   }) => BackupTransferProgress(
     phase: phase ?? this.phase,
     transferredBytes: transferredBytes ?? this.transferredBytes,
@@ -113,6 +217,7 @@ class BackupTransferProgress {
     detail: detail ?? this.detail,
     completedItems: completedItems ?? this.completedItems,
     totalItems: totalItems ?? this.totalItems,
+    failedPhase: clearFailedPhase ? null : (failedPhase ?? this.failedPhase),
   );
 
   @override
@@ -126,7 +231,8 @@ class BackupTransferProgress {
       other.indeterminate == indeterminate &&
       other.detail == detail &&
       other.completedItems == completedItems &&
-      other.totalItems == totalItems;
+      other.totalItems == totalItems &&
+      other.failedPhase == failedPhase;
 
   @override
   int get hashCode => Object.hash(
@@ -139,6 +245,7 @@ class BackupTransferProgress {
     detail,
     completedItems,
     totalItems,
+    failedPhase,
   );
 }
 
@@ -165,6 +272,7 @@ class BackupTransferTracker {
   final DateTime Function() _clock;
 
   BackupTransferPhase? _phase;
+  BackupTransferPhase? _lastActivePhase;
   DateTime? _transferStart;
   DateTime? _lastSpeedSampleAt;
   int _lastSpeedSampleBytes = 0;
@@ -177,6 +285,20 @@ class BackupTransferTracker {
 
   double? get bytesPerSecond => _smoothedSpeed;
 
+  /// Clears monotonic byte clamping and speed history before retrying a transfer.
+  void resetPhase() {
+    _phase = null;
+    _transferStart = null;
+    _lastSpeedSampleAt = null;
+    _lastSpeedSampleBytes = 0;
+    _smoothedSpeed = null;
+    _lastEmitAt = null;
+    _maxBytesInPhase = 0;
+    _lastEmittedBytes = -1;
+    _lastEmittedFraction = null;
+    _lastEmittedItems = null;
+  }
+
   void emit({
     required BackupTransferPhase phase,
     int transferredBytes = 0,
@@ -186,6 +308,7 @@ class BackupTransferTracker {
     String? detail,
     int? completedItems,
     int? totalItems,
+    BackupTransferPhase? failedPhase,
     bool measureSpeed = false,
     bool force = false,
   }) {
@@ -194,6 +317,9 @@ class BackupTransferTracker {
 
     final now = _clock();
     final phaseChanged = _phase != phase;
+    if (phase != BackupTransferPhase.failed && phase != BackupTransferPhase.completed) {
+      _lastActivePhase = phase;
+    }
     if (phaseChanged) {
       _phase = phase;
       _maxBytesInPhase = 0;
@@ -278,26 +404,32 @@ class BackupTransferTracker {
         detail: detail,
         completedItems: completedItems,
         totalItems: totalItems,
+        failedPhase: phase == BackupTransferPhase.failed ? (failedPhase ?? _lastActivePhase) : null,
       ),
     );
   }
 }
 
-/// ZIP backup: settings.json + conversations.jsonl + memories.json +
-/// favorites.json + usage.json + app_launches.json + files/ avatars/ backgrounds/.
+/// ZIP backup covering settings, chats/memories/favorites, Work Mode
+/// nodes/sessions/events/secrets, usage/app_launches, and media attachments.
 class BackupService {
   BackupService(this.db);
   final AppDatabase db;
 
   static const formatVersion = 1;
+  static const int _isolateEncodeThresholdBytes = 512 * 1024;
 
   Future<Uint8List> build(
     AppSettings settings, {
     bool includeSecrets = true,
     bool includeFiles = true,
+    BackupScopeOptions? scope,
+    WorkSecretsSnapshot? workSecrets,
     BackupProgressCallback? onProgress,
     Duration progressInterval = const Duration(milliseconds: 70),
   }) async {
+    final effectiveScope = scope ?? BackupScopeOptions(includeSecrets: includeSecrets, includeFiles: includeFiles);
+    final effectiveSecrets = effectiveScope.includeSecrets;
     final tracker = BackupTransferTracker(onProgress: onProgress, minInterval: progressInterval);
     try {
       tracker.emit(phase: BackupTransferPhase.preparing, indeterminate: true, force: true);
@@ -317,61 +449,90 @@ class BackupService {
           'app': 'MewHub',
           'format': formatVersion,
           'createdAt': DateTime.now().toIso8601String(),
-          'secrets': includeSecrets,
+          'secrets': effectiveSecrets,
+          'scopes': effectiveScope.toJson(),
         }),
       );
-      addText('settings.json', jsonEncode(settings.toJson(withSecrets: includeSecrets)));
+      if (effectiveScope.includeSettings) {
+        addText('settings.json', jsonEncode(settings.toJson(withSecrets: effectiveSecrets)));
+      }
       tracker.emit(phase: BackupTransferPhase.archiving, transferredBytes: stagedBytes, fraction: 0.08, force: true);
 
-      final conv = StringBuffer();
-      var convCount = 0;
-      await for (final c in db.allConversations()) {
-        conv.writeln(jsonEncode(c.toJson()));
-        convCount++;
-        if (convCount % 12 == 0) {
-          tracker.emit(
-            phase: BackupTransferPhase.archiving,
-            transferredBytes: stagedBytes + conv.length,
-            fraction: 0.16,
-            completedItems: convCount,
-          );
+      if (effectiveScope.includeChats) {
+        final conv = StringBuffer();
+        var convCount = 0;
+        await for (final c in db.allConversations()) {
+          conv.writeln(jsonEncode(c.toJson()));
+          convCount++;
+          if (convCount % 12 == 0) {
+            tracker.emit(
+              phase: BackupTransferPhase.archiving,
+              transferredBytes: stagedBytes + conv.length,
+              fraction: 0.16,
+              completedItems: convCount,
+            );
+          }
+        }
+        addText('conversations.jsonl', conv.toString());
+
+        final mem = await db.allMemories();
+        addText(
+          'memories.json',
+          jsonEncode([
+            for (final m in mem)
+              {
+                'id': m.id,
+                'assistantId': m.assistantId,
+                'content': m.content,
+                'createdAt': m.createdAt.millisecondsSinceEpoch,
+                'updatedAt': m.updatedAt.millisecondsSinceEpoch,
+              },
+          ]),
+        );
+        addText(
+          'favorites.json',
+          jsonEncode([
+            for (final favorite in await db.favorites())
+              {
+                'id': favorite.id,
+                'conversationId': favorite.conversationId,
+                'messageId': favorite.messageId,
+                'snapshot': favorite.snapshot,
+                'createdAt': favorite.createdAt.millisecondsSinceEpoch,
+              },
+          ]),
+        );
+      }
+
+      if (effectiveScope.includeWorkMode) {
+        final workNodes = await db.listWorkNodes();
+        addText('work_nodes.json', jsonEncode([for (final n in workNodes) n.toJson(withSecrets: effectiveSecrets)]));
+
+        final workSessions = await db.listWorkSessions(limit: 100000);
+        final sessionsBuf = StringBuffer();
+        final eventsBuf = StringBuffer();
+        for (final session in workSessions) {
+          sessionsBuf.writeln(jsonEncode(session.toJson()));
+          final events = await db.listWorkEvents(session.id);
+          for (final event in events) {
+            eventsBuf.writeln(jsonEncode(event.toJson()));
+          }
+        }
+        addText('work_sessions.jsonl', sessionsBuf.toString());
+        addText('work_events.jsonl', eventsBuf.toString());
+        if (effectiveSecrets && workSecrets != null) {
+          addText('work_secrets.json', jsonEncode(workSecrets.toJson()));
         }
       }
-      addText('conversations.jsonl', conv.toString());
 
-      final mem = await db.allMemories();
-      addText(
-        'memories.json',
-        jsonEncode([
-          for (final m in mem)
-            {
-              'id': m.id,
-              'assistantId': m.assistantId,
-              'content': m.content,
-              'createdAt': m.createdAt.millisecondsSinceEpoch,
-              'updatedAt': m.updatedAt.millisecondsSinceEpoch,
-            },
-        ]),
-      );
-      addText('usage.json', jsonEncode(await db.rawUsage()));
-      addText('app_launches.json', jsonEncode(await db.rawAppLaunches()));
-      addText(
-        'favorites.json',
-        jsonEncode([
-          for (final favorite in await db.favorites())
-            {
-              'id': favorite.id,
-              'conversationId': favorite.conversationId,
-              'messageId': favorite.messageId,
-              'snapshot': favorite.snapshot,
-              'createdAt': favorite.createdAt.millisecondsSinceEpoch,
-            },
-        ]),
-      );
+      if (effectiveScope.includeUsage) {
+        addText('usage.json', jsonEncode(await db.rawUsage()));
+        addText('app_launches.json', jsonEncode(await db.rawAppLaunches()));
+      }
 
       final fileEntries = <(File file, String rel, int size)>[];
       var totalAttachmentBytes = 0;
-      if (includeFiles) {
+      if (effectiveScope.includeFiles) {
         for (final dir in [AppPaths.files, AppPaths.avatars, AppPaths.backgrounds]) {
           if (!await dir.exists()) continue;
           await for (final e in dir.list(recursive: true)) {
@@ -425,7 +586,9 @@ class BackupService {
       );
       if (onProgress != null) await Future<void>.delayed(Duration.zero);
 
-      final encoded = ZipEncoder().encodeBytes(archive);
+      final encoded = stagedBytes > _isolateEncodeThresholdBytes
+          ? await Isolate.run(() => ZipEncoder().encodeBytes(archive))
+          : ZipEncoder().encodeBytes(archive);
       final finalRawBytes = math.max(totalRawBytes, stagedBytes);
       tracker.emit(
         phase: BackupTransferPhase.archiving,
@@ -453,11 +616,14 @@ class BackupService {
     return 'mewhub_backup_$stamp.zip';
   }
 
-  /// Restores a backup. Conversations are merged by id; settings are replaced
+  /// Restores a backup selectively according to the entries present in the ZIP.
+  /// Conversations, Work nodes/sessions/events, memories, and favorites are
+  /// merged by id; settings are replaced only when `settings.json` is present
   /// (API keys kept from the current install when the backup has none).
   Future<AppSettings> restore(
     Uint8List bytes,
     AppSettings current, {
+    Future<void> Function(WorkSecretsSnapshot secrets)? onRestoreWorkSecrets,
     BackupProgressCallback? onProgress,
     Duration progressInterval = const Duration(milliseconds: 70),
   }) async {
@@ -480,6 +646,7 @@ class BackupService {
 
       final manifest = asMap(tryJsonDecode(text('manifest.json') ?? '{}'));
       if (manifest['app'] != 'MewHub') throw const FormatException('Not a MewHub backup');
+      final hasSecrets = manifest['secrets'] == true;
 
       tracker.emit(
         phase: BackupTransferPhase.extracting,
@@ -490,20 +657,42 @@ class BackupService {
       );
 
       final settingsJson = text('settings.json');
-      final convLines = [
-        for (final line in const LineSplitter().convert(text('conversations.jsonl') ?? ''))
-          if (line.trim().isNotEmpty) line,
-      ];
-      final memories = asList(tryJsonDecode(text('memories.json') ?? '[]'));
-      final favorites = asList(tryJsonDecode(text('favorites.json') ?? '[]'));
-      final usage = asList(tryJsonDecode(text('usage.json') ?? '[]'))
-          .whereType<Map<dynamic, dynamic>>()
-          .map(asMap)
-          .toList();
-      final launches = asList(tryJsonDecode(text('app_launches.json') ?? '[]'))
-          .whereType<Map<dynamic, dynamic>>()
-          .map(asMap)
-          .toList();
+      final convJsonl = text('conversations.jsonl');
+      final convLines = convJsonl == null
+          ? const <String>[]
+          : [
+              for (final line in const LineSplitter().convert(convJsonl))
+                if (line.trim().isNotEmpty) line,
+            ];
+      final memoriesJson = text('memories.json');
+      final memories = memoriesJson == null ? const <dynamic>[] : asList(tryJsonDecode(memoriesJson));
+      final favoritesJson = text('favorites.json');
+      final favorites = favoritesJson == null ? const <dynamic>[] : asList(tryJsonDecode(favoritesJson));
+      final workNodesJson = text('work_nodes.json');
+      final workNodes = workNodesJson == null ? const <dynamic>[] : asList(tryJsonDecode(workNodesJson));
+      final workSessionsJsonl = text('work_sessions.jsonl');
+      final workSessionLines = workSessionsJsonl == null
+          ? const <String>[]
+          : [
+              for (final line in const LineSplitter().convert(workSessionsJsonl))
+                if (line.trim().isNotEmpty) line,
+            ];
+      final workEventsJsonl = text('work_events.jsonl');
+      final workEventLines = workEventsJsonl == null
+          ? const <String>[]
+          : [
+              for (final line in const LineSplitter().convert(workEventsJsonl))
+                if (line.trim().isNotEmpty) line,
+            ];
+      final workSecretsJson = hasSecrets && onRestoreWorkSecrets != null ? text('work_secrets.json') : null;
+      final usageJson = text('usage.json');
+      final usage = usageJson == null
+          ? const <Map<String, dynamic>>[]
+          : asList(tryJsonDecode(usageJson)).whereType<Map<dynamic, dynamic>>().map(asMap).toList();
+      final launchesJson = text('app_launches.json');
+      final launches = launchesJson == null
+          ? const <Map<String, dynamic>>[]
+          : asList(tryJsonDecode(launchesJson)).whereType<Map<dynamic, dynamic>>().map(asMap).toList();
       final attachmentFiles = [
         for (final f in archive.files)
           if (f.isFile && _isAllowedAssetPath(f.name.replaceAll(r'\', '/'))) f,
@@ -515,6 +704,10 @@ class BackupService {
             convLines.length +
             memories.length +
             favorites.length +
+            workNodes.length +
+            workSessionLines.length +
+            (workEventLines.isNotEmpty ? 1 : 0) +
+            (workSecretsJson != null ? 1 : 0) +
             (usage.isNotEmpty ? 1 : 0) +
             (launches.isNotEmpty ? 1 : 0) +
             attachmentFiles.length,
@@ -539,7 +732,7 @@ class BackupService {
       var settings = current;
       if (settingsJson != null) {
         settings = AppSettings.fromJson(asMap(jsonDecode(settingsJson)));
-        if (manifest['secrets'] != true) settings = preserveLocalSecrets(settings, current);
+        if (!hasSecrets) settings = preserveLocalSecrets(settings, current);
         completedSteps++;
         reportStep();
       }
@@ -573,6 +766,39 @@ class BackupService {
             createdAt: dateFromMs(data['createdAt']),
           ),
         );
+        completedSteps++;
+        reportStep();
+      }
+      if (workNodes.isNotEmpty) {
+        final existingNodes = hasSecrets
+            ? const <String, WorkNode>{}
+            : {for (final n in await db.listWorkNodes()) n.id: n};
+        for (final raw in workNodes) {
+          var node = WorkNode.fromJson(asMap(raw));
+          if (!hasSecrets) {
+            final prevToken = existingNodes[node.id]?.webhookOverride?.token ?? '';
+            if (node.webhookOverride != null && node.webhookOverride!.token.isEmpty && prevToken.isNotEmpty) {
+              node = node.copyWith(webhookOverride: node.webhookOverride!.copyWith(token: prevToken));
+            }
+          }
+          await db.saveWorkNode(node);
+          completedSteps++;
+          reportStep();
+        }
+      }
+      for (final line in workSessionLines) {
+        await db.saveWorkSession(WorkSession.fromJson(asMap(jsonDecode(line))));
+        completedSteps++;
+        reportStep();
+      }
+      if (workEventLines.isNotEmpty) {
+        final workEvents = [for (final line in workEventLines) WorkEvent.fromJson(asMap(jsonDecode(line)))];
+        await db.insertWorkEvents(workEvents);
+        completedSteps++;
+        reportStep();
+      }
+      if (workSecretsJson != null && onRestoreWorkSecrets != null) {
+        await onRestoreWorkSecrets(WorkSecretsSnapshot.fromJson(asMap(jsonDecode(workSecretsJson))));
         completedSteps++;
         reportStep();
       }
@@ -670,7 +896,8 @@ class WebDavClient {
   WebDavClient(this.cfg);
   final WebDavConfig cfg;
 
-  static const int defaultUploadChunkSize = 32 * 1024;
+  static const int defaultUploadChunkSize = 64 * 1024;
+  static const int _maxUploadAttempts = 3;
 
   Uri _uri([String name = '']) {
     final base = cfg.url.endsWith('/') ? cfg.url : '${cfg.url}/';
@@ -724,8 +951,9 @@ class WebDavClient {
     }
   }
 
-  /// Uploads [bytes] as [name] using a fixed `Content-Length` streamed PUT to
-  /// a temporary `.part` object followed by an atomic WebDAV `MOVE`.
+  /// Uploads [bytes] as [name] using a fixed `Content-Length` unbuffered PUT
+  /// flushed chunk-by-chunk directly to the socket on a fresh [HttpClient],
+  /// followed by an atomic WebDAV `MOVE`. Retries transient errors up to 3 attempts.
   ///
   /// [onProgress] receives raw `(sent, total)` byte counts as chunks flush.
   /// [onTransferProgress] receives throttled, structured progress with phase,
@@ -757,71 +985,76 @@ class WebDavClient {
     // object the browser never lists, instead of a truncated archive under a
     // real backup name.
     final temp = '$name.part';
+    final tempUri = _uri(temp);
+    final targetUri = _uri(name);
     var staged = false;
     try {
       await ensureDir(cancel: cancel);
-      onProgress?.call(0, total);
-      tracker.emit(
-        phase: BackupTransferPhase.uploading,
-        transferredBytes: 0,
-        totalBytes: total > 0 ? total : null,
-        fraction: total == 0 ? 1.0 : 0.0,
-        detail: name,
-        measureSpeed: true,
-        force: true,
-      );
+      if (cancel?.isCancelled == true) throw http.RequestAbortedException(tempUri);
 
-      staged = true;
-      final request = _UploadRequest(
-        'PUT',
-        _uri(temp),
-        bytes,
-        chunkSize: math.max(1024, chunkSize),
-        abortTrigger: cancel?.future,
-        onChunkSent: (sent) {
-          sentBytes = sent;
-          onProgress?.call(sent, total);
-          tracker.emit(
-            phase: BackupTransferPhase.uploading,
-            transferredBytes: sent,
-            totalBytes: total > 0 ? total : null,
-            detail: name,
-            measureSpeed: true,
+      for (var attempt = 0; attempt < _maxUploadAttempts; attempt++) {
+        if (attempt > 0) {
+          tracker.resetPhase();
+        }
+        sentBytes = 0;
+        onProgress?.call(0, total);
+        tracker.emit(
+          phase: BackupTransferPhase.uploading,
+          transferredBytes: 0,
+          totalBytes: total > 0 ? total : null,
+          fraction: total == 0 ? 1.0 : 0.0,
+          detail: name,
+          measureSpeed: true,
+          force: true,
+        );
+
+        try {
+          staged = true;
+          await _putStreamedWithFlush(
+            tempUri,
+            bytes,
+            chunkSize: math.max(1024, chunkSize),
+            cancel: cancel,
+            onChunkSent: (sent) {
+              sentBytes = sent;
+              onProgress?.call(sent, total);
+              tracker.emit(
+                phase: BackupTransferPhase.uploading,
+                transferredBytes: sent,
+                totalBytes: total > 0 ? total : null,
+                detail: name,
+                measureSpeed: true,
+              );
+            },
+            onAllFlushed: () {
+              sentBytes = total;
+              tracker.emit(
+                phase: BackupTransferPhase.finalizing,
+                transferredBytes: total,
+                totalBytes: total > 0 ? total : null,
+                indeterminate: true,
+                detail: name,
+                force: true,
+              );
+            },
           );
-        },
-        onBodyFlushed: () {
+          await _finishUpload(tempUri, targetUri, expectedSize: total, cancel: cancel);
           tracker.emit(
-            phase: BackupTransferPhase.finalizing,
+            phase: BackupTransferPhase.completed,
             transferredBytes: total,
             totalBytes: total > 0 ? total : null,
-            indeterminate: true,
+            fraction: 1.0,
             detail: name,
             force: true,
           );
-        },
-      )..headers.addAll({..._auth, 'Content-Type': 'application/zip'});
-
-      // The server only answers once it has read the whole body, so the
-      // default two-minute timeout is too short for a large archive on a slow
-      // uplink. Interrupted uploads are safe now that they use a temp name.
-      final res = await Net.sendRequest(request, timeout: const Duration(minutes: 20));
-      await res.stream.drain<void>();
-      tracker.emit(
-        phase: BackupTransferPhase.finalizing,
-        transferredBytes: total,
-        totalBytes: total > 0 ? total : null,
-        indeterminate: true,
-        detail: name,
-      );
-      await _finishUpload(_uri(temp), _uri(name));
-      tracker.emit(
-        phase: BackupTransferPhase.completed,
-        transferredBytes: total,
-        totalBytes: total > 0 ? total : null,
-        fraction: 1.0,
-        detail: name,
-        force: true,
-      );
+          return;
+        } catch (e) {
+          if (cancel?.isCancelled == true || attempt + 1 >= _maxUploadAttempts || !_isTransientUploadError(e)) {
+            rethrow;
+          }
+          await _abortableDelay(Duration(milliseconds: 600 * (attempt + 1)), cancel, tempUri);
+        }
+      }
     } catch (e) {
       tracker.emit(
         phase: BackupTransferPhase.failed,
@@ -834,27 +1067,227 @@ class WebDavClient {
         // Best effort: a stale temp file is invisible to the browser, but it
         // still wastes space on the server.
         try {
-          await Net.text('DELETE', _uri(temp), headers: _auth);
+          await Net.text('DELETE', tempUri, headers: _auth);
         } catch (_) {}
       }
       rethrow;
     }
   }
 
-  Future<void> _finishUpload(Uri source, Uri target) async {
-    Future<void> move(String destination) =>
-        Net.text('MOVE', source, headers: {..._auth, 'Destination': destination, 'Overwrite': 'T'});
+  /// Streams [bytes] directly over a fresh [HttpClient] with `bufferOutput = false`
+  /// and explicit per-chunk socket flushes so progress tracks actual OS/TLS writes
+  /// and `finalizing` fires strictly after 100% of bytes have been flushed.
+  Future<void> _putStreamedWithFlush(
+    Uri uri,
+    Uint8List bytes, {
+    required int chunkSize,
+    required void Function(int sent) onChunkSent,
+    required void Function() onAllFlushed,
+    CancelToken? cancel,
+  }) async {
+    if (cancel?.isCancelled == true) throw http.RequestAbortedException(uri);
 
-    // The archive stays on the same server. Behind a reverse proxy, the public
-    // authority may differ from the backend's; an absolute URL can yield 502.
-    final path = target.hasQuery ? '${target.path}?${target.query}' : target.path;
+    final hc = Net.createRawHttpClient();
+    HttpClientRequest? activeReq;
+    var done = false;
+    var clientClosed = false;
+
+    void closeClient({required bool force}) {
+      if (clientClosed) return;
+      clientClosed = true;
+      hc.close(force: force);
+    }
+
+    if (cancel != null) {
+      unawaited(
+        cancel.future.then((_) {
+          if (done) return;
+          try {
+            activeReq?.abort();
+          } catch (_) {}
+          closeClient(force: true);
+        }),
+      );
+    }
+
     try {
-      await move(path);
-    } on ApiException catch (e) {
-      // Some servers accept only the absolute URI form. Retry just the rename,
-      // never the body, and don't turn auth, lock or quota failures into retries.
-      if (e.status != HttpStatus.badRequest && e.status != HttpStatus.badGateway) rethrow;
-      await move(target.toString());
+      final ioReq = await hc.openUrl('PUT', uri).timeout(NetConfig.connectTimeout);
+      if (cancel?.isCancelled == true) {
+        try {
+          ioReq.abort();
+        } catch (_) {}
+        throw http.RequestAbortedException(uri);
+      }
+      activeReq = ioReq;
+      ioReq.bufferOutput = false;
+      ioReq.persistentConnection = false;
+      ioReq.followRedirects = false;
+      ioReq.contentLength = bytes.length;
+      _auth.forEach(ioReq.headers.set);
+      ioReq.headers.set(HttpHeaders.contentTypeHeader, 'application/zip');
+      if (NetConfig.userAgent.isNotEmpty) {
+        ioReq.headers.set(HttpHeaders.userAgentHeader, NetConfig.userAgent);
+      }
+
+      for (var offset = 0; offset < bytes.length; offset += chunkSize) {
+        if (cancel?.isCancelled == true) {
+          try {
+            ioReq.abort();
+          } catch (_) {}
+          throw http.RequestAbortedException(uri);
+        }
+        final end = math.min(offset + chunkSize, bytes.length);
+        ioReq.add(Uint8List.sublistView(bytes, offset, end));
+        await ioReq.flush().timeout(const Duration(seconds: 90));
+        onChunkSent(end);
+      }
+
+      if (cancel?.isCancelled == true) {
+        try {
+          ioReq.abort();
+        } catch (_) {}
+        throw http.RequestAbortedException(uri);
+      }
+      onAllFlushed();
+
+      final ioRes = await ioReq.close().timeout(const Duration(minutes: 5));
+      if (ioRes.statusCode < 200 || ioRes.statusCode >= 300) {
+        final bodyBuilder = await ioRes.fold<BytesBuilder>(BytesBuilder(copy: false), (b, c) => b..add(c));
+        final bodyText = utf8.decode(bodyBuilder.takeBytes(), allowMalformed: true);
+        throw ApiException(extractErrorMessage(bodyText, ioRes.reasonPhrase), status: ioRes.statusCode, body: bodyText);
+      }
+      await ioRes.drain<void>();
+    } on http.RequestAbortedException {
+      rethrow;
+    } on IOException {
+      if (cancel?.isCancelled == true) throw http.RequestAbortedException(uri);
+      rethrow;
+    } on TimeoutException {
+      if (cancel?.isCancelled == true) throw http.RequestAbortedException(uri);
+      rethrow;
+    } finally {
+      done = true;
+      activeReq = null;
+      closeClient(force: cancel?.isCancelled == true);
+    }
+  }
+
+  static bool _isTransientUploadError(Object e) {
+    if (e is http.RequestAbortedException) return false;
+    if (e is SocketException ||
+        e is HandshakeException ||
+        e is HttpException ||
+        e is TlsException ||
+        e is http.ClientException ||
+        e is TimeoutException) {
+      return true;
+    }
+    if (e is ApiException) {
+      if (e.cause is http.RequestAbortedException) return false;
+      return e.status == null || const {408, 429, 500, 502, 503, 504}.contains(e.status);
+    }
+    return false;
+  }
+
+  static bool _isMoveTransientError(Object e) {
+    if (e is http.RequestAbortedException) return false;
+    if (e is SocketException || e is TimeoutException || e is HttpException) return true;
+    if (e is ApiException) {
+      if (e.cause is SocketException || e.cause is TimeoutException || e.cause is HttpException) return true;
+      return e.status == null || e.status == HttpStatus.serviceUnavailable || e.status == HttpStatus.gatewayTimeout;
+    }
+    return false;
+  }
+
+  static Future<void> _abortableDelay(Duration delay, CancelToken? cancel, Uri uri) async {
+    if (cancel == null) {
+      await Future<void>.delayed(delay);
+      return;
+    }
+    if (cancel.isCancelled) throw http.RequestAbortedException(uri);
+    final completer = Completer<void>();
+    final timer = Timer(delay, () {
+      if (!completer.isCompleted) completer.complete();
+    });
+    unawaited(
+      cancel.future.then((_) {
+        timer.cancel();
+        if (!completer.isCompleted) completer.completeError(http.RequestAbortedException(uri));
+      }),
+    );
+    try {
+      await completer.future;
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  static String _normalizeDavPath(String rawPath) {
+    try {
+      return Uri.decodeComponent(rawPath);
+    } on ArgumentError {
+      return rawPath;
+    } on FormatException {
+      return rawPath;
+    }
+  }
+
+  Future<bool> _remoteFileMatchesSize(Uri target, int expectedSize, {CancelToken? cancel}) async {
+    try {
+      final xml = await Net.text(
+        'PROPFIND',
+        target,
+        headers: {..._auth, 'Depth': '0', 'Content-Type': 'application/xml'},
+        body: _propfind,
+        cancel: cancel,
+        timeout: const Duration(seconds: 15),
+      );
+      final targetPath = _normalizeDavPath(target.path);
+      final responses = RegExp(
+        r'<(?:\w+:)?response[\s>][\s\S]*?</(?:\w+:)?response>',
+        caseSensitive: false,
+      ).allMatches(xml);
+      for (final r in responses) {
+        final block = r.group(0)!;
+        final href = RegExp(r'<(?:\w+:)?href[^>]*>([^<]+)</', caseSensitive: false).firstMatch(block)?.group(1);
+        if (href == null) continue;
+        if (_normalizeDavPath(_resolve(href.trim()).path) != targetPath) continue;
+        final len = RegExp(r'getcontentlength[^>]*>(\d+)<', caseSensitive: false).firstMatch(block)?.group(1);
+        if (len == null) return false;
+        return int.tryParse(len) == expectedSize;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _finishUpload(Uri source, Uri target, {required int expectedSize, CancelToken? cancel}) async {
+    Future<void> move(String destination) =>
+        Net.text('MOVE', source, headers: {..._auth, 'Destination': destination, 'Overwrite': 'T'}, cancel: cancel);
+
+    Future<void> moveWithFallback() async {
+      // The archive stays on the same server. Behind a reverse proxy, the public
+      // authority may differ from the backend's; an absolute URL can yield 502.
+      final path = target.hasQuery ? '${target.path}?${target.query}' : target.path;
+      try {
+        await move(path);
+      } on ApiException catch (e) {
+        // Some servers accept only the absolute URI form. Retry just the rename,
+        // never the body, and don't turn auth, lock or quota failures into retries.
+        if (e.status != HttpStatus.badRequest && e.status != HttpStatus.badGateway) rethrow;
+        await move(target.toString());
+      }
+    }
+
+    try {
+      await moveWithFallback();
+    } catch (e) {
+      if (cancel?.isCancelled == true || !_isMoveTransientError(e)) rethrow;
+      if (await _remoteFileMatchesSize(target, expectedSize, cancel: cancel)) {
+        return;
+      }
+      await moveWithFallback();
     }
   }
 
@@ -1006,50 +1439,6 @@ class WebDavClient {
     }
     out.sort((a, b) => (b.modified ?? DateTime(0)).compareTo(a.modified ?? DateTime(0)));
     return out;
-  }
-}
-
-/// PUT body that reports progress as the HTTP client pulls chunks off the
-/// stream, rather than as they are queued in memory. Explicitly sets
-/// `contentLength` so WebDAV servers and reverse proxies that reject chunked
-/// transfer-encoding accept the upload.
-class _UploadRequest extends http.BaseRequest with http.Abortable {
-  _UploadRequest(
-    super.method,
-    super.url,
-    this.bytes, {
-    required this.chunkSize,
-    required this.onChunkSent,
-    this.onBodyFlushed,
-    this.abortTrigger,
-  }) {
-    contentLength = bytes.length;
-  }
-
-  final Uint8List bytes;
-  final int chunkSize;
-  final void Function(int sent) onChunkSent;
-  final void Function()? onBodyFlushed;
-
-  @override
-  final Future<void>? abortTrigger;
-
-  @override
-  http.ByteStream finalize() {
-    super.finalize();
-    return http.ByteStream(_chunks());
-  }
-
-  /// An async generator is pull-based: it resumes only when the client asks
-  /// for the next chunk, so the counter follows the socket instead of
-  /// outrunning it by the whole archive.
-  Stream<List<int>> _chunks() async* {
-    for (var offset = 0; offset < bytes.length; offset += chunkSize) {
-      final end = math.min(offset + chunkSize, bytes.length);
-      yield Uint8List.sublistView(bytes, offset, end);
-      onChunkSent(end);
-    }
-    onBodyFlushed?.call();
   }
 }
 

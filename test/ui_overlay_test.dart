@@ -329,7 +329,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('OnboardingPage steps forward, toggles API key visibility, steps back, and skips cleanly', (
+  testWidgets('OnboardingPage steps across 3 pages, toggles API key visibility, steps back, and skips on page 2', (
     tester,
   ) async {
     final store = _OnboardingSettings();
@@ -345,23 +345,44 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('MewHub'), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-skip-btn')), findsNothing);
 
-    await tester.tap(find.byIcon(Icons.arrow_forward_rounded));
+    // Page 0 -> Page 1 (capabilities & cloud agents).
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-0')));
     await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-repo-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-skip-btn')), findsNothing);
+
+    // Page 1 -> Page 2 (ZaKoAPI gateway).
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('ZaKoAPI'), findsOneWidget);
     expect(find.text('API Key'), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-skip-btn')), findsOneWidget);
 
     // Toggle API key visibility.
     await tester.tap(find.byIcon(Icons.visibility_outlined));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.visibility_off_outlined), findsOneWidget);
 
-    // Step back to welcome.
+    // Step back twice to Page 0.
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('Codex CLI'), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-skip-btn')), findsNothing);
+
     await tester.tap(find.byIcon(Icons.arrow_back_rounded));
     await tester.pumpAndSettle();
     expect(find.text('MewHub'), findsOneWidget);
+    expect(find.byKey(const ValueKey('onboarding-skip-btn')), findsNothing);
 
-    // Skip marks onboarded true.
-    await tester.tap(find.byType(TextButton).first);
+    // Return to Page 2 and skip marks onboarded true.
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-0')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('onboarding-next-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('onboarding-skip-btn')));
     await tester.pumpAndSettle();
     expect(store.value.onboarded, isTrue);
     expect(tester.takeException(), isNull);
