@@ -11,6 +11,7 @@ import 'package:share_plus/share_plus.dart';
 import 'package:super_sliver_list/super_sliver_list.dart';
 
 import '../../ai/message.dart';
+import '../../ai/provider_config.dart';
 import '../../chat/chat_controller.dart';
 import '../../chat/helpers.dart';
 import '../../core/i18n.dart';
@@ -734,7 +735,8 @@ class _ChatPageState extends State<ChatPage> with SingleTickerProviderStateMixin
                             store.upsertAssistant(current.copyWith(enableWebSearch: on));
                             toast(context, on ? t('联网搜索已开启', 'Web search on') : t('联网搜索已关闭', 'Web search off'));
                           },
-                          reasoning: c.reasoning,
+                          reasoning: c.effectiveReasoning,
+                          availableReasoningLevels: model?.selectableReasoningLevels ?? ReasoningLevel.selectable,
                           onReasoning: (l) => store.update(
                             (s) => s.copyWith(
                               lastReasoning: l,

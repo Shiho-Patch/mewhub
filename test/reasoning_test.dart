@@ -15,13 +15,30 @@ import 'package:mewhub/ui/theme.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('UI offers auto through max, without off', () {
-    expect(ReasoningLevel.selectable.map((e) => e.effort), ['auto', 'low', 'medium', 'high', 'xhigh', 'max']);
+  test('UI offers auto through persistent, without off', () {
+    expect(ReasoningLevel.selectable.map((e) => e.effort), [
+      'auto',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+      'persistent',
+    ]);
   });
 
   test('levels are shown capitalised while the API keeps lowercase efforts', () {
-    expect(ReasoningLevel.selectable.map((e) => e.displayName), ['Auto', 'Low', 'Medium', 'High', 'XHigh', 'Max']);
+    expect(ReasoningLevel.selectable.map((e) => e.displayName), [
+      'Auto',
+      'Low',
+      'Medium',
+      'High',
+      'XHigh',
+      'Max',
+      'Persistent',
+    ]);
     expect(ReasoningLevel.max.effort, 'max');
+    expect(ReasoningLevel.persistent.effort, 'persistent');
   });
 
   test('stored "off" and unknown values load as auto', () {
@@ -116,7 +133,7 @@ void main() {
         ),
       ),
     );
-    for (final label in ['Auto', 'Low', 'Medium', 'High', 'XHigh', 'Max']) {
+    for (final label in ['Auto', 'Low', 'Medium', 'High', 'XHigh', 'Max', 'Persistent']) {
       expect(find.text(label), findsOneWidget, reason: 'slider stop "$label" is capitalised');
     }
     expect(find.text('xhigh'), findsNothing);

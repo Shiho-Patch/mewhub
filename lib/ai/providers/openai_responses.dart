@@ -18,7 +18,7 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
   @override
   Stream<StreamChunk> stream(List<ChatMessage> messages, GenerationParams p, {CancelToken? cancel}) async* {
     final url = Uri.parse('${config.trimmedBaseUrl}${config.responsesPath}');
-    final body = mergeBody(await _buildBody(messages, p), p);
+    final body = mergeBody(await _buildBody(messages, p, url), p);
     final headers = mergeHeaders({
       'Content-Type': 'application/json',
       'Authorization': 'Bearer ${nextKey()}',
@@ -26,7 +26,13 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
     }, p);
 
     if (!p.stream) {
-      final j = asMap(await Net.json('POST', url, headers: headers, body: body, cancel: cancel, providerId: config.id));
+      final j = asMap(
+        await _sendWithReasoningFallback(
+          body,
+          p,
+          (payload) => Net.json('POST', url, headers: headers, body: payload, cancel: cancel, providerId: config.id),
+        ),
+      );
       for (final item in asList(j['output'])) {
         yield* _emitItem(asMap(item), full: true);
       }
@@ -36,13 +42,11 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
       return;
     }
 
-    final res = await Net.send(
-      'POST',
-      url,
-      headers: headers,
-      body: jsonEncode(body),
-      cancel: cancel,
-      providerId: config.id,
+    final res = await _sendWithReasoningFallback(
+      body,
+      p,
+      (payload) =>
+          Net.send('POST', url, headers: headers, body: jsonEncode(payload), cancel: cancel, providerId: config.id),
     );
     final callByItem = <String, String>{}; // item_id -> call_id
     final argsSeen = <String>{};
@@ -122,6 +126,11 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
                 final ann = asList(asMap(c)['annotations']);
                 if (ann.isNotEmpty) yield CitationChunk(parseUrlCitations(ann));
               }
+            case 'reasoning_deadline':
+            case 'current_time_reminder':
+            case 'clock_call':
+            case 'clock_call_output':
+              break;
           }
         case 'response.web_search_call.in_progress':
         case 'response.web_search_call.searching':
@@ -155,6 +164,76 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
     }
   }
 
+  Future<T> _sendWithReasoningFallback<T>(
+    Map<String, dynamic> body,
+    GenerationParams p,
+    Future<T> Function(Map<String, dynamic> payload) sendFn,
+  ) async {
+    final payload = Map<String, dynamic>.from(body);
+    var strippedClock = false;
+    for (var attempt = 0; attempt < 5; attempt++) {
+      try {
+        return await sendFn(payload);
+      } on ApiException catch (e) {
+        if (e.status != 400) rethrow;
+        final errorText = '${e.body ?? ''}\n${e.message}';
+        final lower = errorText.toLowerCase();
+        var changed = false;
+
+        final hadClock = _hasClockTool(payload);
+        if (!strippedClock && hadClock && (lower.contains('clock') || lower.contains('unsupported_tool_type'))) {
+          _stripClockTool(payload);
+          strippedClock = true;
+          changed = true;
+        }
+        if (_hasPersistentReasoning(payload) &&
+            (lower.contains('persistent') ||
+                lower.contains('experimental') ||
+                (!hadClock && (lower.contains('unsupported_tool_type') || lower.contains('clock'))))) {
+          payload['reasoning'] = {'effort': openAiEffort(p.model.modelId, ReasoningLevel.max), 'summary': 'auto'};
+          if (_hasClockTool(payload)) {
+            _stripClockTool(payload);
+            strippedClock = true;
+          }
+          changed = true;
+        }
+        if (!changed) {
+          final reasoning = asMapOrNull(payload['reasoning']);
+          final effort = asStrOrNull(reasoning?['effort']);
+          final nextEffort = switch (effort) {
+            'max' => 'xhigh',
+            'xhigh' => 'high',
+            _ => null,
+          };
+          if (nextEffort != null &&
+              (lower.contains('effort') || RegExp('\\b${RegExp.escape(effort!.toLowerCase())}\\b').hasMatch(lower))) {
+            payload['reasoning'] = {...reasoning!, 'effort': nextEffort};
+            changed = true;
+          }
+        }
+        if (!changed) rethrow;
+      }
+    }
+    return sendFn(payload);
+  }
+
+  static bool _hasClockTool(Map<String, dynamic> payload) =>
+      asList(payload['tools']).any((t) => asMap(t)['type'] == 'clock');
+
+  static void _stripClockTool(Map<String, dynamic> payload) {
+    final remaining = asList(payload['tools']).where((t) => asMap(t)['type'] != 'clock').toList();
+    if (remaining.isEmpty) {
+      payload.remove('tools');
+    } else {
+      payload['tools'] = remaining;
+    }
+  }
+
+  static bool _hasPersistentReasoning(Map<String, dynamic> payload) {
+    final experimental = asMapOrNull(asMapOrNull(payload['reasoning'])?['experimental']);
+    return experimental != null && experimental.containsKey('persistent');
+  }
+
   Stream<StreamChunk> _emitItem(Map<String, dynamic> item, {bool full = false}) async* {
     switch (item['type']) {
       case 'reasoning':
@@ -185,6 +264,11 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
             meta: {'status': 'completed', 'raw': item},
           ),
         );
+      case 'reasoning_deadline':
+      case 'current_time_reminder':
+      case 'clock_call':
+      case 'clock_call_output':
+        break;
     }
   }
 
@@ -195,7 +279,7 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
     reasoning: asInt(asMap(u['output_tokens_details'])['reasoning_tokens']),
   );
 
-  Future<Map<String, dynamic>> _buildBody(List<ChatMessage> messages, GenerationParams p) async {
+  Future<Map<String, dynamic>> _buildBody(List<ChatMessage> messages, GenerationParams p, Uri url) async {
     final body = <String, dynamic>{'model': p.model.modelId, 'stream': p.stream, 'store': false};
     final reasoningModel = p.model.reasoning;
     if (!(reasoningModel && isOpenAiReasoningModel(p.model.modelId))) {
@@ -207,16 +291,27 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
     final system = messages.where((m) => m.role == Role.system).map((m) => m.text).join('\n\n');
     if (system.isNotEmpty) body['instructions'] = system;
 
+    final usePersistent =
+        reasoningModel && p.reasoning.enabled && p.reasoning == ReasoningLevel.persistent && p.model.isGptModel;
     if (reasoningModel) {
-      final r = <String, dynamic>{};
-      if (p.reasoning.enabled) r['summary'] = 'auto';
-      if (p.reasoning != ReasoningLevel.auto) {
-        r['effort'] = switch (p.reasoning) {
-          ReasoningLevel.off => 'minimal',
-          _ => openAiEffort(p.model.modelId, p.reasoning),
+      if (usePersistent) {
+        body['reasoning'] = {
+          'experimental': {
+            'persistent': {'deadline': '24h'},
+          },
+          'summary': 'auto',
         };
+      } else {
+        final r = <String, dynamic>{};
+        if (p.reasoning.enabled) r['summary'] = 'auto';
+        if (p.reasoning != ReasoningLevel.auto) {
+          r['effort'] = switch (p.reasoning) {
+            ReasoningLevel.off => 'minimal',
+            _ => openAiEffort(p.model.modelId, p.reasoning),
+          };
+        }
+        if (r.isNotEmpty) body['reasoning'] = r;
       }
-      if (r.isNotEmpty) body['reasoning'] = r;
       body['include'] = ['reasoning.encrypted_content'];
     }
     if (p.sessionId != null) body['prompt_cache_key'] = p.sessionId;
@@ -238,6 +333,9 @@ class OpenAiResponsesProvider extends AiProvider with OpenAiCommon {
       if (p.requireWebSearch) body['tool_choice'] = {'type': 'web_search'};
     } else if (p.requireSearchFunction) {
       body['tool_choice'] = {'type': 'function', 'name': 'search_web'};
+    }
+    if (usePersistent && url.host.toLowerCase() == 'api.openai.com' && !tools.any((t) => t['type'] == 'clock')) {
+      tools.add({'type': 'clock'});
     }
     if (tools.isNotEmpty) body['tools'] = tools;
 

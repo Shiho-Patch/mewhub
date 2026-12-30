@@ -632,14 +632,15 @@ void main() {
     });
   });
 
-  group('Pillar 7: unified 6-level effort, coding engines & skills query', () {
-    test('WorkReasoningEffort exposes 6 ordered levels, concise labels, descriptions, and Ultra helpers', () {
+  group('Pillar 7: unified 7-level effort, coding engines & skills query', () {
+    test('WorkReasoningEffort exposes 7 ordered levels, concise labels, descriptions, and Ultra helpers', () {
       expect(WorkReasoningEffort.values, [
         WorkReasoningEffort.low,
         WorkReasoningEffort.medium,
         WorkReasoningEffort.high,
         WorkReasoningEffort.xhigh,
         WorkReasoningEffort.max,
+        WorkReasoningEffort.persistent,
         WorkReasoningEffort.ultra,
       ]);
       expect(WorkReasoningEffort.values.map((e) => e.wire).toList(), [
@@ -648,6 +649,7 @@ void main() {
         'high',
         'xhigh',
         'max',
+        'persistent',
         'ultra',
       ]);
       expect(WorkReasoningEffort.values.map((e) => e.label).toList(), [
@@ -656,6 +658,7 @@ void main() {
         'High',
         'xHigh',
         'Max',
+        'Persistent',
         '✦ Ultra',
       ]);
       for (final effort in WorkReasoningEffort.values) {

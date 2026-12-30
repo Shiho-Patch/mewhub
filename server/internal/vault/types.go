@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -22,13 +24,30 @@ type EnvelopeV1 struct {
 
 // ModelEntry describes an individual model under a synced provider.
 type ModelEntry struct {
-	ID            string            `json:"id"`
-	LocalID       string            `json:"local_id,omitempty"`
-	AliasLocalIDs []string          `json:"alias_local_ids,omitempty"`
-	DisplayName   string            `json:"display_name,omitempty"`
-	ContextLength int               `json:"context_length,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	CustomBodies  map[string]any    `json:"custom_bodies,omitempty"`
+	ID              string            `json:"id"`
+	LocalID         string            `json:"local_id,omitempty"`
+	AliasLocalIDs   []string          `json:"alias_local_ids,omitempty"`
+	DisplayName     string            `json:"display_name,omitempty"`
+	ContextLength   int               `json:"context_length,omitempty"`
+	Reasoning       bool              `json:"reasoning"`
+	Vision          bool              `json:"vision"`
+	Tools           bool              `json:"tools"`
+	ReasoningLevels []string          `json:"reasoning_levels,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	CustomBodies    map[string]any    `json:"custom_bodies,omitempty"`
+}
+
+// VaultModelSummary exposes non-secret model metadata and normalized reasoning
+// levels for sync-diffing without leaking headers or custom bodies.
+type VaultModelSummary struct {
+	ID              string   `json:"id"`
+	LocalID         string   `json:"local_id,omitempty"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	ContextLength   int      `json:"context_length,omitempty"`
+	Reasoning       bool     `json:"reasoning"`
+	Vision          bool     `json:"vision"`
+	Tools           bool     `json:"tools"`
+	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
 }
 
 // ProviderEntry describes a synced upstream LLM provider configuration and its
@@ -136,17 +155,19 @@ type VaultSummary struct {
 // VaultProviderInventory exposes non-secret provider metadata, masked keys,
 // deterministic key fingerprints, aliases, and contributing device IDs.
 type VaultProviderInventory struct {
-	ID              string   `json:"id"`
-	AliasIDs        []string `json:"alias_ids,omitempty"`
-	Name            string   `json:"name"`
-	Kind            string   `json:"kind"`
-	BaseURL         string   `json:"base_url"`
-	KeyCount        int      `json:"key_count"`
-	MaskedKeys      []string `json:"masked_keys,omitempty"`
-	KeyFingerprints []string `json:"key_fingerprints,omitempty"`
-	SourceDevices   []string `json:"source_devices,omitempty"`
-	ModelCount      int      `json:"model_count"`
-	Models          []string `json:"models,omitempty"`
+	ID                string              `json:"id"`
+	AliasIDs          []string            `json:"alias_ids,omitempty"`
+	Name              string              `json:"name"`
+	Kind              string              `json:"kind"`
+	BaseURL           string              `json:"base_url"`
+	KeyCount          int                 `json:"key_count"`
+	MaskedKeys        []string            `json:"masked_keys,omitempty"`
+	KeyFingerprints   []string            `json:"key_fingerprints,omitempty"`
+	SourceDevices     []string            `json:"source_devices,omitempty"`
+	ModelCount        int                 `json:"model_count"`
+	Models            []string            `json:"models,omitempty"`
+	ModelsFingerprint string              `json:"models_fingerprint,omitempty"`
+	ModelEntries      []VaultModelSummary `json:"model_entries,omitempty"`
 }
 
 // MergedProviderReport summarizes how a canonical provider changed during a
@@ -185,6 +206,91 @@ func KeyFingerprint(key string) string {
 		return ""
 	}
 	sum := sha256.Sum256([]byte("mewhub-key-fp-v1:" + trimmed))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func isGPTModel(id, display string) bool {
+	return strings.Contains(strings.ToLower(id), "gpt") || strings.Contains(strings.ToLower(display), "gpt")
+}
+
+func normalizeModelReasoningLevels(raw []string, id, display string) []string {
+	allowPersistent := isGPTModel(id, display)
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, lv := range raw {
+		norm := strings.ToLower(strings.TrimSpace(lv))
+		switch norm {
+		case "low", "medium", "high", "xhigh", "max":
+		case "persistent":
+			if !allowPersistent {
+				continue
+			}
+		default:
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		out = []string{"low", "medium", "high", "xhigh"}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ModelsFingerprint computes a deterministic 16-hex-char SHA-256 digest over a
+// provider's normalized model metadata, matching the Dart client byte-for-byte.
+func ModelsFingerprint(models []ModelEntry) string {
+	seen := make(map[string]struct{}, len(models))
+	dedup := make([]ModelEntry, 0, len(models))
+	for _, m := range models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		cp := m
+		cp.ID = id
+		dedup = append(dedup, cp)
+	}
+	if len(dedup) == 0 {
+		return ""
+	}
+	sort.Slice(dedup, func(i, j int) bool {
+		return dedup[i].ID < dedup[j].ID
+	})
+	records := make([]string, 0, len(dedup))
+	for _, m := range dedup {
+		id := m.ID
+		display := strings.TrimSpace(m.DisplayName)
+		if display == "" {
+			display = id
+		}
+		ctx := m.ContextLength
+		if ctx <= 0 {
+			ctx = 128000
+		}
+		rStr, vStr, tStr := "0", "0", "0"
+		if m.Reasoning {
+			rStr = "1"
+		}
+		if m.Vision {
+			vStr = "1"
+		}
+		if m.Tools {
+			tStr = "1"
+		}
+		levels := normalizeModelReasoningLevels(m.ReasoningLevels, id, display)
+		records = append(records, fmt.Sprintf("%s\t%s\t%d\t%s\t%s\t%s\t%s", id, display, ctx, rStr, vStr, tStr, strings.Join(levels, ",")))
+	}
+	payload := "mewhub-models-fp-v1\n" + strings.Join(records, "\n")
+	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])[:16]
 }
 

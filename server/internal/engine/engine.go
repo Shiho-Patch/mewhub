@@ -333,7 +333,7 @@ func MapCodexReasoningEffort(effort string) string {
 		return "medium"
 	case "high":
 		return "high"
-	case "xhigh", "max", "ultra":
+	case "xhigh", "max", "persistent", "ultra":
 		return e
 	default:
 		return e
@@ -961,7 +961,7 @@ func claudeThinkingTokens(effort string) string {
 		return "10000"
 	case "high":
 		return "20000"
-	case "xhigh", "max", "ultra":
+	case "xhigh", "max", "persistent", "ultra":
 		return "31999"
 	default:
 		return ""

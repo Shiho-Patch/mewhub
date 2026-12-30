@@ -168,7 +168,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.8.1"
+		opts.PackVersion = "2.9.0"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -1340,10 +1340,17 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 	tierExplicitUltra := strings.EqualFold(strings.TrimSpace(executionTier), "ultra")
 	reasoningEffort = normalizeSessionEffort(reasoningEffort)
 	executionTier = engine.NormalizeExecutionTier(executionTier)
-	if engine.IsUltraEffort(reasoningEffort) {
-		executionTier = "ultra"
-	} else if rawEffortExplicit && isStandardEffortLevel(reasoningEffort) && !tierExplicitUltra {
-		executionTier = "standard"
+	if isOrthogonalTierEngine(engineID) {
+		if engine.IsUltraEffort(reasoningEffort) {
+			executionTier = "ultra"
+			reasoningEffort = "high"
+		}
+	} else {
+		if engine.IsUltraEffort(reasoningEffort) {
+			executionTier = "ultra"
+		} else if rawEffortExplicit && isStandardEffortLevel(reasoningEffort) && !tierExplicitUltra {
+			executionTier = "standard"
+		}
 	}
 	isScratch := ws.ID == NoProjectWorkspaceID
 	sessWorkspaceName := ws.Name
@@ -1465,13 +1472,26 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 	}
 	if opts.ReasoningEffort != nil {
 		e := normalizeSessionEffort(*opts.ReasoningEffort)
-		opts.ReasoningEffort = &e
-		if engine.IsUltraEffort(e) {
-			t := "ultra"
-			opts.ExecutionTier = &t
-		} else if isStandardEffortLevel(e) && !tierExplicitUltra {
-			t := "standard"
-			opts.ExecutionTier = &t
+		orthogonal := false
+		if sess, sErr := s.store.GetSession(sessionID); sErr == nil && sess != nil {
+			orthogonal = isOrthogonalTierEngine(sess.EngineID)
+		}
+		if orthogonal {
+			if engine.IsUltraEffort(e) {
+				e = "high"
+				t := "ultra"
+				opts.ExecutionTier = &t
+			}
+			opts.ReasoningEffort = &e
+		} else {
+			opts.ReasoningEffort = &e
+			if engine.IsUltraEffort(e) {
+				t := "ultra"
+				opts.ExecutionTier = &t
+			} else if isStandardEffortLevel(e) && !tierExplicitUltra {
+				t := "standard"
+				opts.ExecutionTier = &t
+			}
 		}
 	}
 	updated, err := s.store.UpdateSessionFields(sessionID, opts)
@@ -1562,6 +1582,9 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 	}
 	if engine.IsUltraEffort(rawEffort) {
 		effectiveTier = "ultra"
+		if isOrthogonalTierEngine(sess.EngineID) {
+			rawEffort = "high"
+		}
 	}
 	normalizedEffort := engine.MapCodexReasoningEffort(rawEffort)
 	sandboxClass := engine.NormalizeCodexSandboxMode(effectivePolicy, "")
@@ -2093,14 +2116,23 @@ func (s *Server) startTurnReserved(ctx context.Context, turnID, sessionID, promp
 		effectiveEffort = normalizeSessionEffort(sess.ReasoningEffort)
 	}
 	effectiveTier := engine.NormalizeExecutionTier(firstNonEmpty(executionTier, sess.ExecutionTier))
-	if effortExplicit {
+	if isOrthogonalTierEngine(sess.EngineID) {
 		if engine.IsUltraEffort(effectiveEffort) {
-			effectiveTier = "ultra"
-		} else if isStandardEffortLevel(effectiveEffort) && !tierExplicitUltra {
-			effectiveTier = "standard"
+			if effortExplicit || !tierExplicit {
+				effectiveTier = "ultra"
+			}
+			effectiveEffort = "high"
 		}
-	} else if engine.IsUltraEffort(effectiveEffort) && !tierExplicit {
-		effectiveTier = "ultra"
+	} else {
+		if effortExplicit {
+			if engine.IsUltraEffort(effectiveEffort) {
+				effectiveTier = "ultra"
+			} else if isStandardEffortLevel(effectiveEffort) && !tierExplicitUltra {
+				effectiveTier = "standard"
+			}
+		} else if engine.IsUltraEffort(effectiveEffort) && !tierExplicit {
+			effectiveTier = "ultra"
+		}
 	}
 
 	var upd protocol.SessionUpdate
@@ -3500,9 +3532,14 @@ func normalizeSessionEffort(raw string) string {
 	}
 }
 
+func isOrthogonalTierEngine(engineID string) bool {
+	e := strings.ToLower(strings.TrimSpace(engineID))
+	return e == engine.EngineClaudeCode || e == engine.EngineOpenCode
+}
+
 func isStandardEffortLevel(effort string) bool {
 	switch normalizeSessionEffort(effort) {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent":
 		return true
 	default:
 		return false

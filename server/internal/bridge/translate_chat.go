@@ -495,6 +495,12 @@ func buildChatCompletionsRequest(
 	reasoningActive := false
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
 		effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
+		if effort == "" && hasPersistentReasoningConfig(reasoning) {
+			effort = "persistent"
+		}
+		if effort == "persistent" {
+			effort = "max"
+		}
 		if effort == "none" {
 			delete(out, "reasoning_effort")
 		} else if effort != "" {
@@ -502,6 +508,9 @@ func buildChatCompletionsRequest(
 			reasoningActive = true
 		}
 	} else if effort := normalizeOutboundReasoningEffort(asString(req["reasoning_effort"])); effort != "" {
+		if effort == "persistent" {
+			effort = "max"
+		}
 		if effort == "none" {
 			delete(out, "reasoning_effort")
 		} else {

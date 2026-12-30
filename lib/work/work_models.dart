@@ -1,8 +1,11 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
+import '../ai/provider_config.dart';
 import '../core/net.dart';
 import '../core/util.dart';
 import '../data/settings.dart';
+import 'work_crypto.dart';
 
 /// Top-level workspace mode in MewHub 2.0.
 enum AppWorkspaceMode { chat, work }
@@ -63,6 +66,7 @@ enum WorkReasoningEffort {
   high('high'),
   xhigh('xhigh'),
   max('max'),
+  persistent('persistent'),
   ultra('ultra');
 
   const WorkReasoningEffort(this.wire);
@@ -74,6 +78,7 @@ enum WorkReasoningEffort {
     high => 'High',
     xhigh => 'xHigh',
     max => 'Max',
+    persistent => 'Persistent',
     ultra => '✦ Ultra',
   };
 
@@ -87,6 +92,7 @@ enum WorkReasoningEffort {
     high => '高 · 默认推荐',
     xhigh => '超高 · 深度推理',
     max => '极限 · 最强单智能体',
+    persistent => '持久 · 超长自主深思',
     ultra => 'Ultra · 多智能体协作',
   };
 
@@ -96,6 +102,7 @@ enum WorkReasoningEffort {
     high => 'High · Recommended default',
     xhigh => 'xHigh · Deep reasoning',
     max => 'Max · Strongest single agent',
+    persistent => 'Persistent · Long-horizon deep reasoning',
     ultra => 'Ultra · Multi-agent collaboration',
   };
 
@@ -106,6 +113,57 @@ enum WorkReasoningEffort {
   static WorkReasoningEffort effective(WorkReasoningEffort effort, WorkExecutionTier tier) =>
       tier == WorkExecutionTier.ultra ? WorkReasoningEffort.ultra : effort;
 
+  static WorkReasoningEffort displayEffortForEngine(
+    WorkReasoningEffort effort,
+    WorkExecutionTier tier,
+    String? engineId,
+  ) {
+    if (WorkCodingEngine.resolve(engineId).supportsNativeUltraEffort) {
+      return tier == WorkExecutionTier.ultra ? WorkReasoningEffort.ultra : effort;
+    }
+    return effort == WorkReasoningEffort.ultra ? WorkReasoningEffort.high : effort;
+  }
+
+  static List<WorkReasoningEffort> availableEffortsFor({
+    required String? engineId,
+    String modelId = '',
+    String modelDisplayName = '',
+    Iterable<String>? configuredModelLevels,
+  }) {
+    final engine = WorkCodingEngine.resolve(engineId);
+    final isGpt = isGptModelName(modelId, modelDisplayName);
+    final List<WorkReasoningEffort> base;
+    if (configuredModelLevels != null && configuredModelLevels.isNotEmpty) {
+      final normalized = configuredModelLevels.map((e) => e.trim().toLowerCase()).toSet();
+      const ordered = [
+        WorkReasoningEffort.low,
+        WorkReasoningEffort.medium,
+        WorkReasoningEffort.high,
+        WorkReasoningEffort.xhigh,
+        WorkReasoningEffort.max,
+        WorkReasoningEffort.persistent,
+      ];
+      final filtered = [
+        for (final level in ordered)
+          if (normalized.contains(level.wire) && (level != WorkReasoningEffort.persistent || isGpt)) level,
+      ];
+      base = filtered.isEmpty
+          ? [WorkReasoningEffort.low, WorkReasoningEffort.medium, WorkReasoningEffort.high, WorkReasoningEffort.xhigh]
+          : filtered;
+    } else {
+      final includePersistent = (engine.isCodex && (modelId.trim().isEmpty || isGpt)) || (!engine.isCodex && isGpt);
+      base = [
+        WorkReasoningEffort.low,
+        WorkReasoningEffort.medium,
+        WorkReasoningEffort.high,
+        WorkReasoningEffort.xhigh,
+        WorkReasoningEffort.max,
+        if (includePersistent) WorkReasoningEffort.persistent,
+      ];
+    }
+    return [...base, if (engine.supportsNativeUltraEffort) WorkReasoningEffort.ultra];
+  }
+
   static WorkReasoningEffort fromWire(Object? value, [WorkReasoningEffort fallback = WorkReasoningEffort.high]) {
     final s = asStr(value).trim().toLowerCase();
     return switch (s) {
@@ -114,6 +172,7 @@ enum WorkReasoningEffort {
       'high' => WorkReasoningEffort.high,
       'xhigh' || 'x_high' => WorkReasoningEffort.xhigh,
       'max' => WorkReasoningEffort.max,
+      'persistent' || 'persist' => WorkReasoningEffort.persistent,
       'ultra' => WorkReasoningEffort.ultra,
       _ => fallback,
     };
@@ -167,6 +226,16 @@ class WorkCodingEngine {
   final bool comingSoon;
   final String descZh;
   final String descEn;
+
+  bool get isCodex => id == 'codex-appserver' || id == 'codex-exec' || id == 'codex';
+  bool get isClaudeCode => id == 'claude-code';
+  bool get isOpenCode => id == 'opencode';
+  bool get supportsNativeUltraEffort => isCodex;
+  bool get supportsMultiAgentSwitch => isClaudeCode || isOpenCode;
+  String get multiAgentModeName => 'UltraCode';
+  String multiAgentSubtitle({required bool zh}) => isOpenCode
+      ? (zh ? 'OpenCode 多智能体协调模式 · Task 子智能体协同' : 'OpenCode multi-agent coordination · Task subagent swarm')
+      : (zh ? '多智能体协调模式 · 子智能体并行编排' : 'Multi-agent coordination · parallel subagents');
 
   static const WorkCodingEngine codex = WorkCodingEngine(
     id: 'codex-appserver',
@@ -2915,6 +2984,51 @@ class WorkSyncMergeReport {
   };
 }
 
+/// Non-secret model metadata summary exposed inside [WorkVaultProviderInventory].
+class WorkVaultModelSummary {
+  const WorkVaultModelSummary({
+    required this.id,
+    this.localId = '',
+    this.displayName = '',
+    this.contextLength = 128000,
+    this.reasoning = false,
+    this.vision = false,
+    this.tools = false,
+    this.reasoningLevels = const [],
+  });
+
+  final String id;
+  final String localId;
+  final String displayName;
+  final int contextLength;
+  final bool reasoning;
+  final bool vision;
+  final bool tools;
+  final List<String> reasoningLevels;
+
+  factory WorkVaultModelSummary.fromJson(Map<String, dynamic> j) => WorkVaultModelSummary(
+    id: asStr(j['id']),
+    localId: asStr(j['local_id'] ?? j['localId']),
+    displayName: asStr(j['display_name'] ?? j['displayName']),
+    contextLength: asInt(j['context_length'] ?? j['contextLength'], 128000),
+    reasoning: asBool(j['reasoning']),
+    vision: asBool(j['vision']),
+    tools: asBool(j['tools']),
+    reasoningLevels: _workStringList(j['reasoning_levels'] ?? j['reasoningLevels']),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'id': id,
+    if (localId.isNotEmpty) 'local_id': localId,
+    if (displayName.isNotEmpty) 'display_name': displayName,
+    'context_length': contextLength,
+    'reasoning': reasoning,
+    'vision': vision,
+    'tools': tools,
+    if (reasoningLevels.isNotEmpty) 'reasoning_levels': reasoningLevels,
+  };
+}
+
 /// Non-secret provider key inventory exposed by `GET /api/v1/sync/status`.
 class WorkVaultProviderInventory {
   const WorkVaultProviderInventory({
@@ -2929,6 +3043,8 @@ class WorkVaultProviderInventory {
     this.sourceDevices = const [],
     this.modelCount = 0,
     this.models = const [],
+    this.modelsFingerprint = '',
+    this.modelEntries = const [],
   });
 
   final String id;
@@ -2942,6 +3058,8 @@ class WorkVaultProviderInventory {
   final List<String> sourceDevices;
   final int modelCount;
   final List<String> models;
+  final String modelsFingerprint;
+  final List<WorkVaultModelSummary> modelEntries;
 
   factory WorkVaultProviderInventory.fromJson(Map<String, dynamic> j) => WorkVaultProviderInventory(
     id: asStr(j['id']),
@@ -2955,6 +3073,8 @@ class WorkVaultProviderInventory {
     sourceDevices: _workStringList(j['source_devices'] ?? j['sourceDevices']),
     modelCount: asInt(j['model_count'] ?? j['modelCount']),
     models: _workStringList(j['models']),
+    modelsFingerprint: asStr(j['models_fingerprint'] ?? j['modelsFingerprint']),
+    modelEntries: mapList(j['model_entries'] ?? j['modelEntries'], WorkVaultModelSummary.fromJson),
   );
 
   Map<String, dynamic> toJson() => {
@@ -2969,7 +3089,108 @@ class WorkVaultProviderInventory {
     if (sourceDevices.isNotEmpty) 'source_devices': sourceDevices,
     'model_count': modelCount,
     if (models.isNotEmpty) 'models': models,
+    if (modelsFingerprint.isNotEmpty) 'models_fingerprint': modelsFingerprint,
+    if (modelEntries.isNotEmpty) 'model_entries': modelEntries.map((e) => e.toJson()).toList(),
   };
+}
+
+const Set<String> _kSyncableReasoningLevelNames = {'low', 'medium', 'high', 'xhigh', 'max', 'persistent'};
+
+List<String> _normalizeModelReasoningLevels(Iterable<String> rawLevels, {required String id, required String display}) {
+  final isGpt = isGptModelName(id, display);
+  final seen = <String>{};
+  for (final raw in rawLevels) {
+    final s = raw.trim().toLowerCase();
+    if (!_kSyncableReasoningLevelNames.contains(s)) continue;
+    if (s == 'persistent' && !isGpt) continue;
+    seen.add(s);
+  }
+  final out = seen.isEmpty ? <String>['low', 'medium', 'high', 'xhigh'] : seen.toList();
+  out.sort();
+  return out;
+}
+
+/// Computes the canonical 16-hex-char fingerprint for a provider's model list,
+/// matching the Go daemon byte-for-byte.
+String workProviderModelsFingerprint(Iterable<ModelConfig> models) {
+  final dedup = <String, ModelConfig>{};
+  for (final model in models) {
+    final id = model.modelId.trim();
+    if (id.isEmpty) continue;
+    dedup.putIfAbsent(id, () => model);
+  }
+  if (dedup.isEmpty) return '';
+  final sortedIds = dedup.keys.toList()..sort();
+  final records = <String>[];
+  for (final id in sortedIds) {
+    final model = dedup[id]!;
+    final display = model.displayName.trim().isEmpty ? id : model.displayName.trim();
+    final ctx = model.contextLength <= 0 ? 128000 : model.contextLength;
+    final reasoning = model.reasoning ? '1' : '0';
+    final vision = model.vision ? '1' : '0';
+    final tools = model.tools ? '1' : '0';
+    final levels = _normalizeModelReasoningLevels(
+      model.effectiveReasoningLevels.map((e) => e.name),
+      id: id,
+      display: display,
+    ).join(',');
+    records.add('$id\t$display\t$ctx\t$reasoning\t$vision\t$tools\t$levels');
+  }
+  final payload = 'mewhub-models-fp-v1\n${records.join('\n')}';
+  return sha256HexSync(utf8.encode(payload)).substring(0, 16);
+}
+
+/// Returns true when [local]'s models differ from the synced [remote] inventory.
+bool hasProviderModelSyncChanges({required ProviderConfig local, required WorkVaultProviderInventory? remote}) {
+  if (remote == null) return false;
+  if (remote.modelsFingerprint.isNotEmpty) {
+    if (remote.sourceDevices.length <= 1) {
+      return workProviderModelsFingerprint(local.models) != remote.modelsFingerprint;
+    }
+    final remoteById = <String, WorkVaultModelSummary>{};
+    for (final entry in remote.modelEntries) {
+      final id = entry.id.trim();
+      if (id.isEmpty) continue;
+      remoteById.putIfAbsent(id, () => entry);
+    }
+    final seenLocal = <String>{};
+    for (final model in local.models) {
+      final id = model.modelId.trim();
+      if (id.isEmpty || !seenLocal.add(id)) continue;
+      final entry = remoteById[id];
+      if (entry == null) return true;
+      final localDisplay = model.displayName.trim().isEmpty ? id : model.displayName.trim();
+      final remoteDisplay = entry.displayName.trim().isEmpty ? id : entry.displayName.trim();
+      final localCtx = model.contextLength <= 0 ? 128000 : model.contextLength;
+      final remoteCtx = entry.contextLength <= 0 ? 128000 : entry.contextLength;
+      if (localDisplay != remoteDisplay ||
+          localCtx != remoteCtx ||
+          model.reasoning != entry.reasoning ||
+          model.vision != entry.vision ||
+          model.tools != entry.tools) {
+        return true;
+      }
+      final localLevels = _normalizeModelReasoningLevels(
+        model.effectiveReasoningLevels.map((e) => e.name),
+        id: id,
+        display: localDisplay,
+      );
+      final remoteLevels = _normalizeModelReasoningLevels(entry.reasoningLevels, id: id, display: remoteDisplay);
+      if (localLevels.length != remoteLevels.length) return true;
+      for (var i = 0; i < localLevels.length; i++) {
+        if (localLevels[i] != remoteLevels[i]) return true;
+      }
+    }
+    return false;
+  }
+
+  final localIds = local.models.map((m) => m.modelId.trim()).where((id) => id.isNotEmpty).toSet().toList()..sort();
+  final remoteIds = remote.models.map((id) => id.trim()).where((id) => id.isNotEmpty).toSet().toList()..sort();
+  if (localIds.length != remoteIds.length) return true;
+  for (var i = 0; i < localIds.length; i++) {
+    if (localIds[i] != remoteIds[i]) return true;
+  }
+  return false;
 }
 
 /// Non-secret vault synchronization status and multi-device key pool inventory.

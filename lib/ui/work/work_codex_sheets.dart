@@ -1613,9 +1613,12 @@ class _WorkSessionCostSheet extends StatelessWidget {
           final sessionIn = session?.totalInputTokens ?? 0;
           final sessionOut = session?.totalOutputTokens ?? 0;
           final sessionUsd = session?.estimatedUsd ?? 0.0;
-          final effort = session != null
-              ? WorkReasoningEffort.effective(session.reasoningEffort, session.executionTier)
-              : liveNode.defaultReasoningEffort;
+          final tier = session?.executionTier ?? liveNode.defaultExecutionTier;
+          final effort = WorkReasoningEffort.displayEffortForEngine(
+            session?.reasoningEffort ?? liveNode.defaultReasoningEffort,
+            tier,
+            engine.id,
+          );
 
           final nodeSessions = work.sessionsForNode(liveNode.id);
           var nodeIn = 0;
@@ -1748,6 +1751,12 @@ class _WorkSessionCostSheet extends StatelessWidget {
                                   children: [
                                     MewPillBadge(label: engine.shortName, color: agentColor, compact: true),
                                     MewPillBadge(label: effort.label, color: scheme.onSurfaceVariant, compact: true),
+                                    if (engine.supportsMultiAgentSwitch && tier == WorkExecutionTier.ultra)
+                                      MewPillBadge(
+                                        label: '✦ ${engine.multiAgentModeName}',
+                                        color: const Color(0xFFB35F2C),
+                                        compact: true,
+                                      ),
                                   ],
                                 ),
                               ),

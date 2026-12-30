@@ -315,6 +315,10 @@ class WorkSyncService {
           'local_id': model.id,
           'display_name': model.displayName,
           'context_length': model.contextLength,
+          'reasoning': model.reasoning,
+          'vision': model.vision,
+          'tools': model.tools,
+          'reasoning_levels': model.effectiveReasoningLevels.map((e) => e.name).toList(),
           if (modelSplit.safeHeaders.isNotEmpty) 'headers': modelSplit.safeHeaders,
           if (customBodies.isNotEmpty) 'custom_bodies': customBodies,
         };

@@ -18,7 +18,9 @@ import '../pages/data_management_page.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
+import '../widgets/motion.dart';
 import '../widgets/provider_logo.dart';
+import 'work_composer.dart';
 import 'work_install_guide_card.dart';
 import 'work_node_metrics_card.dart';
 import 'work_server_deploy_page.dart';
@@ -462,42 +464,75 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     return null;
   }
 
-  ({String? badge, bool highlight}) _providerSyncDelta(
+  ({String? badge, bool highlight, bool modelsModified, bool needsSync}) _providerSyncDelta(
     ProviderConfig provider,
     bool isSynced,
     WorkVaultSyncStatus? syncStatus,
     WorkVaultProviderInventory? remoteInv,
   ) {
-    if (!isSynced || syncStatus == null) return (badge: null, highlight: false);
+    if (!isSynced || syncStatus == null) {
+      return (badge: null, highlight: false, modelsModified: false, needsSync: false);
+    }
     final localKeys = provider.keys;
     if (remoteInv == null) {
       if (localKeys.isNotEmpty) {
-        return (badge: t('本地密钥已更新 · 待同步', 'Local key ready · pending sync'), highlight: true);
+        return (
+          badge: t('本地密钥已更新 · 待同步', 'Local key ready · pending sync'),
+          highlight: true,
+          modelsModified: false,
+          needsSync: true,
+        );
       }
-      return (badge: t('已勾选 · 待同步', 'Enabled · pending sync'), highlight: false);
-    }
-
-    final cloudFps = remoteInv.keyFingerprints.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet();
-    if (cloudFps.isNotEmpty) {
-      final localFps = localKeys.map(workKeyFingerprint).where((e) => e.isNotEmpty).toSet();
-      if (localFps.any((fp) => !cloudFps.contains(fp))) {
-        return (badge: t('本地密钥已更新 · 待同步', 'Local key updated · pending sync'), highlight: true);
-      }
-      if (localKeys.length != remoteInv.keyCount) {
-        return (badge: t('已同步 · 可更新密钥', 'Synced · update key'), highlight: true);
-      }
-      return (badge: t('已同步', 'Synced'), highlight: false);
-    }
-
-    if (localKeys.length != remoteInv.keyCount) {
       return (
-        badge: localKeys.length > remoteInv.keyCount
-            ? t('本地密钥已更新 · 待同步', 'Local key updated · pending sync')
-            : t('已同步 · 可更新密钥', 'Synced · update key'),
-        highlight: true,
+        badge: t('已勾选 · 待同步', 'Enabled · pending sync'),
+        highlight: provider.models.isNotEmpty,
+        modelsModified: false,
+        needsSync: provider.models.isNotEmpty,
       );
     }
-    return (badge: t('已同步', 'Synced'), highlight: false);
+
+    final modelsModified = hasProviderModelSyncChanges(local: provider, remote: remoteInv);
+    final cloudFps = remoteInv.keyFingerprints.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet();
+    final bool hasPartialNewKeys;
+    final bool keyCountDiff;
+    if (cloudFps.isNotEmpty) {
+      final localFps = localKeys.map(workKeyFingerprint).where((e) => e.isNotEmpty).toSet();
+      hasPartialNewKeys = localFps.any((fp) => !cloudFps.contains(fp));
+      keyCountDiff = localKeys.length != remoteInv.keyCount;
+    } else {
+      hasPartialNewKeys = localKeys.length > remoteInv.keyCount;
+      keyCountDiff = localKeys.length != remoteInv.keyCount;
+    }
+    final keysNeedSync = hasPartialNewKeys || keyCountDiff;
+
+    if (modelsModified && keysNeedSync) {
+      return (
+        badge: t('密钥与模型已修改 · 待同步', 'Keys & models modified · pending sync'),
+        highlight: true,
+        modelsModified: true,
+        needsSync: true,
+      );
+    }
+    if (modelsModified) {
+      return (
+        badge: t('模型列表已修改 · 待同步', 'Models modified · pending sync'),
+        highlight: true,
+        modelsModified: true,
+        needsSync: true,
+      );
+    }
+    if (hasPartialNewKeys) {
+      return (
+        badge: t('本地密钥已更新 · 待同步', 'Local key updated · pending sync'),
+        highlight: true,
+        modelsModified: false,
+        needsSync: true,
+      );
+    }
+    if (keyCountDiff) {
+      return (badge: t('已同步 · 可更新密钥', 'Synced · update key'), highlight: true, modelsModified: false, needsSync: true);
+    }
+    return (badge: t('已同步', 'Synced'), highlight: false, modelsModified: false, needsSync: false);
   }
 
   Future<void> _editAndSyncProviderApiKey(
@@ -509,7 +544,8 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
   ) async {
     final result = await showDialog<({String apiKey, bool syncNow})>(
       context: context,
-      builder: (_) => _ProviderApiKeyDialog(provider: provider, remoteInventory: remoteInventory),
+      builder: (_) =>
+          _ProviderApiKeyDialog(provider: provider, remoteInventory: remoteInventory, work: work, node: node),
     );
     if (result == null || !mounted) return;
     final nextApiKey = result.apiKey.trim();
@@ -539,6 +575,9 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
     setState(() => _syncing = true);
     try {
       final result = await work.syncNodeNow(node.id, fullSnapshot: true);
+      try {
+        await work.fetchSyncStatus(node.id);
+      } catch (_) {}
       if (!mounted) return;
       final skippedProxies = result.localOnlyProxies.length;
       final mergeDetails = formatWorkSyncMergeSummary(
@@ -2012,236 +2051,451 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
           ),
 
           // Section 3: Synced Config & Secrets
-          SettingsGroup(
-            index: 3,
-            title: t('同步到此节点的配置', 'Config & secrets synced to node'),
-            trailing: MewPillBadge(label: 'rev #${node.syncRevision}', compact: true, color: scheme.primary),
-            footer:
-                _lastSyncSummary ??
-                t(
-                  '仅勾选的供应商、MCP、搜索与技能会以 X25519 + AES-GCM 端到端加密同步到本节点，手机端本机回环代理会被自动过滤。',
-                  'Only checked items are E2EE-synced to this node. Local loopback proxies are filtered automatically.',
-                ),
-            children: [
-              if (conflicts.isNotEmpty)
-                ListTile(
-                  key: const ValueKey('node-detail-conflicts-tile'),
-                  leading: IconBadge(Icons.sync_problem_rounded, color: mew.warning),
-                  title: Text(
-                    t('存在 ${conflicts.length} 项多设备密钥冲突', '${conflicts.length} secret sync conflict(s)'),
-                    style: TextStyle(color: mew.warning, fontWeight: FontWeight.w700),
+          Builder(
+            builder: (context) {
+              final providerRows = [
+                for (final provider in settings.providers)
+                  (
+                    provider: provider,
+                    isSynced: syncedProviderIds.contains(provider.id),
+                    remoteInv: _findRemoteProviderInventory(syncStatus, provider),
                   ),
-                  subtitle: Text(t('点击对比设备掩码并选择保留版本', 'Tap to inspect masked keys and choose resolution')),
-                  trailing: const Icon(Icons.chevron_right_rounded),
-                  onTap: () => _showConflictResolutionSheet(work, node, conflicts),
-                ),
-              for (final provider in settings.providers)
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final isSynced = syncedProviderIds.contains(provider.id);
-                    final remoteInv = _findRemoteProviderInventory(syncStatus, provider);
-                    final delta = _providerSyncDelta(provider, isSynced, syncStatus, remoteInv);
-                    final hasOverride = node.providerOverrides.containsKey(provider.id);
-                    final isNarrow = constraints.maxWidth < 340;
-                    if (isNarrow) {
-                      return Padding(
-                        padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
-                                ProviderLogo(provider: provider, size: 32, showStatusDot: true),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
+              ];
+              final rowDeltas = [
+                for (final row in providerRows)
+                  (row: row, delta: _providerSyncDelta(row.provider, row.isSynced, syncStatus, row.remoteInv)),
+              ];
+              final pendingSyncProviders = [
+                for (final item in rowDeltas)
+                  if (item.delta.needsSync) item.row.provider,
+              ];
+              final hasModelsModified = rowDeltas.any((item) => item.delta.modelsModified);
+              final calloutTitle = hasModelsModified
+                  ? t('检测到已绑定供应商的模型列表或思考强度有修改', 'Bound provider models or thinking levels modified')
+                  : t(
+                      '检测到 ${pendingSyncProviders.length} 个已绑定供应商待同步至云端',
+                      '${pendingSyncProviders.length} bound provider(s) pending cloud sync',
+                    );
+              return SettingsGroup(
+                index: 3,
+                title: t('同步到此节点的配置', 'Config & secrets synced to node'),
+                trailing: MewPillBadge(label: 'rev #${node.syncRevision}', compact: true, color: scheme.primary),
+                footer:
+                    _lastSyncSummary ??
+                    t(
+                      '仅勾选的供应商、MCP、搜索与技能会以 X25519 + AES-GCM 端到端加密同步到本节点，手机端本机回环代理会被自动过滤。',
+                      'Only checked items are E2EE-synced to this node. Local loopback proxies are filtered automatically.',
+                    ),
+                children: [
+                  if (conflicts.isNotEmpty)
+                    ListTile(
+                      key: const ValueKey('node-detail-conflicts-tile'),
+                      leading: IconBadge(Icons.sync_problem_rounded, color: mew.warning),
+                      title: Text(
+                        t('存在 ${conflicts.length} 项多设备密钥冲突', '${conflicts.length} secret sync conflict(s)'),
+                        style: TextStyle(color: mew.warning, fontWeight: FontWeight.w700),
+                      ),
+                      subtitle: Text(t('点击对比设备掩码并选择保留版本', 'Tap to inspect masked keys and choose resolution')),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => _showConflictResolutionSheet(work, node, conflicts),
+                    ),
+                  AnimatedSize(
+                    duration: MewMotion.duration(context, MewMotion.standard),
+                    curve: MewMotion.decelerate,
+                    alignment: Alignment.topCenter,
+                    child: pendingSyncProviders.isEmpty
+                        ? const SizedBox.shrink()
+                        : Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+                            child: MewAnimatedSurface(
+                              key: const ValueKey('node-detail-models-modified-callout'),
+                              padding: const EdgeInsets.all(12),
+                              color: mew.warning.withValues(alpha: theme.brightness == Brightness.dark ? 0.16 : 0.10),
+                              borderColor: mew.warning.withValues(alpha: 0.48),
+                              borderWidth: 0.9,
+                              borderRadius: MewRadius.rMd,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Row(
                                     crossAxisAlignment: CrossAxisAlignment.start,
                                     children: [
-                                      Text(
-                                        provider.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
-                                      ),
-                                      _buildProviderSyncSubtitle(
-                                        context,
-                                        provider,
-                                        node.providerOverrides[provider.id],
-                                        deltaBadge: delta.badge,
-                                        highlight: delta.highlight,
+                                      IconBadge(Icons.cloud_upload_rounded, color: mew.warning, size: 32, iconSize: 17),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text(
+                                              calloutTitle,
+                                              style: theme.textTheme.labelLarge?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                                color: scheme.onSurface,
+                                                height: 1.28,
+                                              ),
+                                            ),
+                                            const SizedBox(height: 3),
+                                            Text(
+                                              pendingSyncProviders.map((p) => p.name).join('、'),
+                                              maxLines: 2,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: theme.textTheme.bodySmall?.copyWith(
+                                                color: scheme.onSurfaceVariant,
+                                                height: 1.32,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ],
                                   ),
-                                ),
-                                Switch(
-                                  key: ValueKey('node-provider-switch-${provider.id}'),
-                                  value: isSynced,
-                                  onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 4),
-                            Padding(
-                              padding: const EdgeInsets.only(left: 42),
-                              child: Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                children: [
-                                  TextButton.icon(
-                                    key: ValueKey('node-provider-update-key-${provider.id}'),
-                                    style: TextButton.styleFrom(
-                                      visualDensity: VisualDensity.compact,
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                      foregroundColor: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
-                                    ),
-                                    icon: const Icon(Icons.key_rounded, size: 15),
-                                    label: Text(
-                                      t('更新密钥', 'Key'),
-                                      style: theme.textTheme.labelSmall?.copyWith(
-                                        color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
-                                        fontWeight: FontWeight.w600,
+                                  const SizedBox(height: 10),
+                                  Semantics(
+                                    button: true,
+                                    enabled: !_syncing,
+                                    child: MewPressScale(
+                                      enabled: !_syncing,
+                                      scale: 0.98,
+                                      onTap: () => unawaited(_syncNow(work, node)),
+                                      child: Container(
+                                        key: const ValueKey('node-detail-callout-sync-btn'),
+                                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9.5),
+                                        decoration: BoxDecoration(
+                                          color: _syncing
+                                              ? const Color(0xFFB35F2C).withValues(alpha: 0.65)
+                                              : const Color(0xFFB35F2C),
+                                          borderRadius: MewRadius.rPill,
+                                        ),
+                                        child: Row(
+                                          mainAxisAlignment: MainAxisAlignment.center,
+                                          children: [
+                                            if (_syncing)
+                                              const SizedBox(
+                                                width: 14,
+                                                height: 14,
+                                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+                                              )
+                                            else
+                                              const Icon(Icons.sync_rounded, size: 17, color: Colors.white),
+                                            const SizedBox(width: 7),
+                                            Flexible(
+                                              child: Text(
+                                                _syncing ? t('正在同步…', 'Syncing…') : t('一键同步至云端', 'Sync to cloud'),
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: theme.textTheme.labelLarge?.copyWith(
+                                                  color: Colors.white,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
                                       ),
                                     ),
-                                    onPressed: () =>
-                                        unawaited(_editAndSyncProviderApiKey(work, store, node, provider, remoteInv)),
-                                  ),
-                                  TextButton.icon(
-                                    key: ValueKey('node-provider-override-${provider.id}'),
-                                    style: TextButton.styleFrom(
-                                      visualDensity: VisualDensity.compact,
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                                      foregroundColor: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
-                                    ),
-                                    icon: const Icon(Icons.tune_rounded, size: 15),
-                                    label: Text(
-                                      t('覆写参数', 'Override'),
-                                      style: theme.textTheme.labelSmall?.copyWith(
-                                        color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
-                                        fontWeight: FontWeight.w600,
-                                      ),
-                                    ),
-                                    onPressed: () => _editProviderOverride(work, node, provider),
                                   ),
                                 ],
                               ),
                             ),
-                          ],
-                        ),
-                      );
-                    }
-                    return ListTile(
-                      leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
-                      title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
-                      subtitle: _buildProviderSyncSubtitle(
-                        context,
-                        provider,
-                        node.providerOverrides[provider.id],
-                        deltaBadge: delta.badge,
-                        highlight: delta.highlight,
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            key: ValueKey('node-provider-update-key-${provider.id}'),
-                            tooltip: t('更新 API 密钥并同步', 'Update API key & sync'),
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.all(6),
-                            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                            icon: Icon(
-                              Icons.key_rounded,
-                              size: 19,
-                              color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
-                            ),
-                            onPressed: () =>
-                                unawaited(_editAndSyncProviderApiKey(work, store, node, provider, remoteInv)),
                           ),
-                          IconButton(
-                            key: ValueKey('node-provider-override-${provider.id}'),
-                            tooltip: t('覆写 Base URL / 代理', 'Override Base URL / proxy'),
-                            visualDensity: VisualDensity.compact,
-                            padding: const EdgeInsets.all(6),
-                            constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                            icon: Icon(
-                              Icons.tune_rounded,
-                              size: 19,
-                              color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
-                            ),
-                            onPressed: () => _editProviderOverride(work, node, provider),
-                          ),
-                          Switch(
-                            key: ValueKey('node-provider-switch-${provider.id}'),
-                            value: isSynced,
-                            onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              for (final mcp in settings.mcpServers)
-                SwitchListTile(
-                  key: ValueKey('node-mcp-switch-${mcp.id}'),
-                  secondary: const IconBadge(Icons.extension_outlined),
-                  title: Text('MCP · ${mcp.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text(mcp.url, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  value: syncedMcpIds.contains(mcp.id),
-                  onChanged: (v) => _toggleMcpSync(store, node, mcp.id, v),
-                ),
-              SwitchListTile(
-                key: const ValueKey('node-search-switch'),
-                secondary: const IconBadge(Icons.travel_explore_rounded),
-                title: Text(t('同步联网搜索配置', 'Sync web search config')),
-                subtitle: Text(settings.currentSearch?.label ?? t('当前未配置搜索服务', 'No search service configured')),
-                value: syncSearch,
-                onChanged: (v) => _toggleSearchSync(store, node, v),
-              ),
-              SwitchListTile(
-                key: const ValueKey('node-prompts-switch'),
-                secondary: const IconBadge(Icons.auto_stories_outlined),
-                title: Text(t('同步快捷指令与助手技能', 'Sync prompts & assistant skills')),
-                subtitle: Text(
-                  t(
-                    '${settings.customPromptTemplates.length} 条自定义指令 · 当前助手系统提示词',
-                    '${settings.customPromptTemplates.length} custom prompts · active assistant prompt',
                   ),
-                ),
-                value: syncPrompts,
-                onChanged: (v) => _togglePromptsSync(store, node, v),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-                child: SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    key: const ValueKey('node-detail-sync-now-btn'),
-                    onPressed: _syncing ? null : () => _syncNow(work, node),
-                    icon: _syncing
-                        ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
-                        : const Icon(Icons.lock_reset_rounded, size: 18),
-                    label: Text(
-                      _syncing
-                          ? t('正在加密同步…', 'Encrypting & syncing…')
-                          : t('更新密钥并立即加密同步', 'Update keys & encrypt-sync now'),
+                  for (final item in rowDeltas)
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final provider = item.row.provider;
+                        final isSynced = item.row.isSynced;
+                        final remoteInv = item.row.remoteInv;
+                        final delta = item.delta;
+                        final hasOverride = node.providerOverrides.containsKey(provider.id);
+                        final isNarrow = constraints.maxWidth < 340;
+                        final inlineSyncPill = delta.needsSync
+                            ? MewPressScale(
+                                enabled: !_syncing,
+                                scale: 0.93,
+                                onTap: () => unawaited(_syncNow(work, node)),
+                                child: Container(
+                                  key: ValueKey('node-provider-sync-btn-${provider.id}'),
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                                  decoration: BoxDecoration(
+                                    color: mew.warning.withValues(
+                                      alpha: theme.brightness == Brightness.dark ? 0.22 : 0.14,
+                                    ),
+                                    borderRadius: MewRadius.rPill,
+                                    border: Border.all(color: mew.warning.withValues(alpha: 0.50), width: 0.85),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      if (_syncing)
+                                        SizedBox(
+                                          width: 11,
+                                          height: 11,
+                                          child: CircularProgressIndicator(strokeWidth: 1.7, color: mew.warning),
+                                        )
+                                      else
+                                        Icon(Icons.sync_rounded, size: 13, color: mew.warning),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        t('一键同步', 'Sync'),
+                                        style: theme.textTheme.labelSmall?.copyWith(
+                                          color: theme.brightness == Brightness.dark
+                                              ? const Color(0xFFF3C382)
+                                              : mew.warning,
+                                          fontWeight: FontWeight.w700,
+                                          fontSize: 11,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                            : null;
+                        if (isNarrow) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Row(
+                                  children: [
+                                    ProviderLogo(provider: provider, size: 32, showStatusDot: true),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            provider.name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                                          ),
+                                          _buildProviderSyncSubtitle(
+                                            context,
+                                            provider,
+                                            node.providerOverrides[provider.id],
+                                            deltaBadge: delta.badge,
+                                            highlight: delta.highlight,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Switch(
+                                      key: ValueKey('node-provider-switch-${provider.id}'),
+                                      value: isSynced,
+                                      onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 4),
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 42),
+                                  child: Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    crossAxisAlignment: WrapCrossAlignment.center,
+                                    children: [
+                                      ?inlineSyncPill,
+                                      TextButton.icon(
+                                        key: ValueKey('node-provider-update-key-${provider.id}'),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                          foregroundColor: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                                        ),
+                                        icon: const Icon(Icons.key_rounded, size: 15),
+                                        label: Text(
+                                          t('更新密钥', 'Key'),
+                                          style: theme.textTheme.labelSmall?.copyWith(
+                                            color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        onPressed: () => unawaited(
+                                          _editAndSyncProviderApiKey(work, store, node, provider, remoteInv),
+                                        ),
+                                      ),
+                                      TextButton.icon(
+                                        key: ValueKey('node-provider-override-${provider.id}'),
+                                        style: TextButton.styleFrom(
+                                          visualDensity: VisualDensity.compact,
+                                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                          foregroundColor: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
+                                        ),
+                                        icon: const Icon(Icons.tune_rounded, size: 15),
+                                        label: Text(
+                                          t('覆写参数', 'Override'),
+                                          style: theme.textTheme.labelSmall?.copyWith(
+                                            color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        onPressed: () => _editProviderOverride(work, node, provider),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }
+                        return Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            ListTile(
+                              leading: ProviderLogo(provider: provider, size: 34, showStatusDot: true),
+                              title: Text(provider.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+                              subtitle: _buildProviderSyncSubtitle(
+                                context,
+                                provider,
+                                node.providerOverrides[provider.id],
+                                deltaBadge: delta.badge,
+                                highlight: delta.highlight,
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    key: ValueKey('node-provider-update-key-${provider.id}'),
+                                    tooltip: t('更新 API 密钥并同步', 'Update API key & sync'),
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.all(6),
+                                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                                    icon: Icon(
+                                      Icons.key_rounded,
+                                      size: 19,
+                                      color: delta.highlight ? mew.warning : scheme.onSurfaceVariant,
+                                    ),
+                                    onPressed: () =>
+                                        unawaited(_editAndSyncProviderApiKey(work, store, node, provider, remoteInv)),
+                                  ),
+                                  IconButton(
+                                    key: ValueKey('node-provider-override-${provider.id}'),
+                                    tooltip: t('覆写 Base URL / 代理', 'Override Base URL / proxy'),
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.all(6),
+                                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                                    icon: Icon(
+                                      Icons.tune_rounded,
+                                      size: 19,
+                                      color: hasOverride ? scheme.primary : scheme.onSurfaceVariant,
+                                    ),
+                                    onPressed: () => _editProviderOverride(work, node, provider),
+                                  ),
+                                  Switch(
+                                    key: ValueKey('node-provider-switch-${provider.id}'),
+                                    value: isSynced,
+                                    onChanged: (v) => _toggleProviderSync(store, node, provider.id, v),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            if (inlineSyncPill != null)
+                              Padding(
+                                padding: const EdgeInsets.fromLTRB(60, 0, 16, 8),
+                                child: Wrap(
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    if (delta.modelsModified)
+                                      MewPillBadge(
+                                        label: t('模型或思考强度已修改', 'Models or levels modified'),
+                                        icon: Icons.edit_note_rounded,
+                                        color: mew.warning,
+                                        compact: true,
+                                      ),
+                                    inlineSyncPill,
+                                  ],
+                                ),
+                              ),
+                          ],
+                        );
+                      },
+                    ),
+                  for (final mcp in settings.mcpServers)
+                    SwitchListTile(
+                      key: ValueKey('node-mcp-switch-${mcp.id}'),
+                      secondary: const IconBadge(Icons.extension_outlined),
+                      title: Text('MCP · ${mcp.name}', maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: Text(mcp.url, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      value: syncedMcpIds.contains(mcp.id),
+                      onChanged: (v) => _toggleMcpSync(store, node, mcp.id, v),
+                    ),
+                  SwitchListTile(
+                    key: const ValueKey('node-search-switch'),
+                    secondary: const IconBadge(Icons.travel_explore_rounded),
+                    title: Text(t('同步联网搜索配置', 'Sync web search config')),
+                    subtitle: Text(settings.currentSearch?.label ?? t('当前未配置搜索服务', 'No search service configured')),
+                    value: syncSearch,
+                    onChanged: (v) => _toggleSearchSync(store, node, v),
+                  ),
+                  SwitchListTile(
+                    key: const ValueKey('node-prompts-switch'),
+                    secondary: const IconBadge(Icons.auto_stories_outlined),
+                    title: Text(t('同步快捷指令与助手技能', 'Sync prompts & assistant skills')),
+                    subtitle: Text(
+                      t(
+                        '${settings.customPromptTemplates.length} 条自定义指令 · 当前助手系统提示词',
+                        '${settings.customPromptTemplates.length} custom prompts · active assistant prompt',
+                      ),
+                    ),
+                    value: syncPrompts,
+                    onChanged: (v) => _togglePromptsSync(store, node, v),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        key: const ValueKey('node-detail-sync-now-btn'),
+                        onPressed: _syncing ? null : () => _syncNow(work, node),
+                        icon: _syncing
+                            ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                            : const Icon(Icons.lock_reset_rounded, size: 18),
+                        label: Text(
+                          _syncing
+                              ? t('正在加密同步…', 'Encrypting & syncing…')
+                              : t('更新密钥并立即加密同步', 'Update keys & encrypt-sync now'),
+                        ),
+                      ),
                     ),
                   ),
-                ),
-              ),
-            ],
+                ],
+              );
+            },
           ),
 
-          // Section 4: Engine Built-in Policy, Unified 6-Level Effort & Sandbox Network
+          // Section 4: Engine Built-in Policy, Engine-adapted Effort & Sandbox Network
           Builder(
             builder: (context) {
-              final effectiveEffort = WorkReasoningEffort.effective(
+              final engine = node.codingEngine;
+              final modelSpec = resolveWorkModelReasoningSpec(
+                settings: settings,
+                modelRef: node.defaultModelRef,
+                syncStatus: syncStatus,
+                syncedProviderIds: syncedProviderIds,
+              );
+              final availableEfforts = WorkReasoningEffort.availableEffortsFor(
+                engineId: engine.id,
+                modelId: modelSpec.modelId,
+                modelDisplayName: modelSpec.displayName,
+                configuredModelLevels: modelSpec.reasoningLevels,
+              );
+              final effectiveEffort = WorkReasoningEffort.displayEffortForEngine(
                 node.defaultReasoningEffort,
                 node.defaultExecutionTier,
+                engine.id,
               );
+              final isMultiAgentActive =
+                  engine.supportsMultiAgentSwitch && node.defaultExecutionTier == WorkExecutionTier.ultra;
+              final showUltraAccent = effectiveEffort.isUltra || isMultiAgentActive;
               return SettingsGroup(
                 index: 4,
-                title: t('${node.codingEngine.shortName} 策略与默认档位', '${node.codingEngine.shortName} policy & defaults'),
+                title: t('${engine.shortName} 策略与默认档位', '${engine.shortName} policy & defaults'),
                 children: [
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
@@ -2264,19 +2518,22 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                   ),
                   _buildResponsiveDropdownTile(
                     leading: IconBadge(
-                      effectiveEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                      color: effectiveEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                      showUltraAccent ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                      color: showUltraAccent ? const Color(0xFFB35F2C) : null,
                     ),
                     title: t('默认模式档位', 'Default level'),
-                    subtitle: t(effectiveEffort.descZh, effectiveEffort.descEn),
+                    subtitle: isMultiAgentActive
+                        ? '${t(effectiveEffort.descZh, effectiveEffort.descEn)} · ${engine.multiAgentModeName}'
+                        : t(effectiveEffort.descZh, effectiveEffort.descEn),
                     dropdown: MewDropdownButton<WorkReasoningEffort>(
                       key: const ValueKey('node-detail-reasoning-dropdown'),
                       compact: true,
                       title: null,
-                      tint: effectiveEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                      tint: showUltraAccent ? const Color(0xFFB35F2C) : null,
                       value: effectiveEffort,
+                      labelOverride: availableEfforts.contains(effectiveEffort) ? null : effectiveEffort.label,
                       options: [
-                        for (final effort in WorkReasoningEffort.values)
+                        for (final effort in availableEfforts)
                           MewDropdownOption<WorkReasoningEffort>(
                             value: effort,
                             label: effort.label,
@@ -2290,12 +2547,49 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
                           work,
                           node.copyWith(
                             defaultReasoningEffort: effort,
-                            defaultExecutionTier: effort.impliedExecutionTier,
+                            defaultExecutionTier: engine.supportsMultiAgentSwitch
+                                ? node.defaultExecutionTier
+                                : effort.impliedExecutionTier,
                           ),
                         ),
                       ),
                     ),
                   ),
+                  if (engine.supportsMultiAgentSwitch)
+                    SwitchListTile(
+                      key: const ValueKey('node-detail-ultracode-switch'),
+                      secondary: IconBadge(
+                        isMultiAgentActive ? Icons.auto_awesome_rounded : Icons.hub_outlined,
+                        color: isMultiAgentActive ? const Color(0xFFB35F2C) : null,
+                      ),
+                      title: Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            engine.multiAgentModeName,
+                            style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+                          ),
+                          MewPillBadge(
+                            label: engine.isOpenCode ? 'OPENCODE SWARM' : 'MULTI-AGENT',
+                            color: isMultiAgentActive ? const Color(0xFFB35F2C) : scheme.onSurfaceVariant,
+                            compact: true,
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(engine.multiAgentSubtitle(zh: I18n.isZh)),
+                      value: isMultiAgentActive,
+                      onChanged: (enabled) => unawaited(
+                        _saveNode(
+                          work,
+                          node.copyWith(
+                            defaultExecutionTier: enabled ? WorkExecutionTier.ultra : WorkExecutionTier.standard,
+                            defaultReasoningEffort: effectiveEffort,
+                          ),
+                        ),
+                      ),
+                    ),
                   SwitchListTile(
                     key: const ValueKey('node-detail-sandbox-network-switch'),
                     secondary: const IconBadge(Icons.public_rounded),
@@ -2700,10 +2994,12 @@ class _WorkNodeDetailPageState extends State<WorkNodeDetailPage> {
 }
 
 class _ProviderApiKeyDialog extends StatefulWidget {
-  const _ProviderApiKeyDialog({required this.provider, this.remoteInventory});
+  const _ProviderApiKeyDialog({required this.provider, this.remoteInventory, this.work, this.node});
 
   final ProviderConfig provider;
   final WorkVaultProviderInventory? remoteInventory;
+  final WorkAppState? work;
+  final WorkNode? node;
 
   @override
   State<_ProviderApiKeyDialog> createState() => _ProviderApiKeyDialogState();
@@ -2712,8 +3008,12 @@ class _ProviderApiKeyDialog extends StatefulWidget {
 class _ProviderApiKeyDialogState extends State<_ProviderApiKeyDialog> {
   late final TextEditingController _keyCtrl = TextEditingController(text: widget.provider.apiKey);
   late bool _multiLine = widget.provider.keys.length > 1 || widget.provider.apiKey.contains('\n');
+  late WorkVaultProviderInventory? _liveRemote = widget.remoteInventory;
   bool _obscure = true;
   bool _syncImmediately = true;
+  bool _syncingModels = false;
+  bool _modelsSyncedOk = false;
+  String? _modelsSyncError;
 
   @override
   void dispose() {
@@ -2721,13 +3021,60 @@ class _ProviderApiKeyDialogState extends State<_ProviderApiKeyDialog> {
     super.dispose();
   }
 
+  WorkVaultProviderInventory? _findRemote(WorkVaultSyncStatus? status) {
+    if (status == null) return null;
+    for (final inv in status.providers) {
+      if (inv.id == widget.provider.id || inv.aliasIds.contains(widget.provider.id)) return inv;
+    }
+    return null;
+  }
+
+  Future<void> _syncModelsAndConfig() async {
+    final work = widget.work;
+    final node = widget.node;
+    if (work == null || node == null || _syncingModels) return;
+    setState(() {
+      _syncingModels = true;
+      _modelsSyncedOk = false;
+      _modelsSyncError = null;
+    });
+    try {
+      await work.syncNodeNow(node.id, fullSnapshot: true);
+      try {
+        await work.fetchSyncStatus(node.id);
+      } catch (_) {}
+      if (!mounted) return;
+      final refreshed = _findRemote(work.syncStatusFor(node.id));
+      setState(() {
+        _liveRemote = refreshed ?? _liveRemote;
+        _modelsSyncedOk = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _modelsSyncError = '$e');
+    } finally {
+      if (mounted) {
+        setState(() => _syncingModels = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
-    final remote = widget.remoteInventory;
+    final dark = theme.brightness == Brightness.dark;
+    final remote = _liveRemote;
     final hasCloudInfo = remote != null && (remote.maskedKeys.isNotEmpty || remote.keyCount > 0);
+    final localModelCount = widget.provider.models.where((m) => m.modelId.trim().isNotEmpty).length;
+    final remoteModelCount = remote == null
+        ? 0
+        : (remote.modelEntries.isNotEmpty
+              ? remote.modelEntries.length
+              : (remote.models.isNotEmpty ? remote.models.length : remote.modelCount));
+    final modelsModified = hasProviderModelSyncChanges(local: widget.provider, remote: remote);
+    final canSyncModels = widget.work != null && widget.node != null;
 
     return AlertDialog(
       key: ValueKey('node-update-key-dialog-${widget.provider.id}'),
@@ -2808,6 +3155,153 @@ class _ProviderApiKeyDialogState extends State<_ProviderApiKeyDialog> {
                         t('${remote.keyCount} 个唯一密钥', '${remote.keyCount} unique key(s)'),
                         style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant),
                       ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 10),
+            ],
+            if (remote != null || localModelCount > 0) ...[
+              MewAnimatedSurface(
+                key: ValueKey('node-update-key-models-status-${widget.provider.id}'),
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                color: modelsModified
+                    ? mew.warning.withValues(alpha: dark ? 0.16 : 0.10)
+                    : (_modelsSyncedOk ? mew.success.withValues(alpha: dark ? 0.16 : 0.10) : mew.cardSurface),
+                borderColor: modelsModified
+                    ? mew.warning.withValues(alpha: 0.50)
+                    : (_modelsSyncedOk ? mew.success.withValues(alpha: 0.45) : mew.cardBorder),
+                borderWidth: 0.85,
+                borderRadius: MewRadius.rSm,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          modelsModified
+                              ? Icons.edit_note_rounded
+                              : (_modelsSyncedOk ? Icons.check_circle_rounded : Icons.view_list_rounded),
+                          size: 16,
+                          color: modelsModified
+                              ? mew.warning
+                              : (_modelsSyncedOk ? mew.success : scheme.onSurfaceVariant),
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            t(
+                              '本地 $localModelCount 个模型 / 云端 $remoteModelCount 个模型',
+                              'Local $localModelCount model(s) / Cloud $remoteModelCount model(s)',
+                            ),
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: scheme.onSurface,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    MewAnimatedSwitcher(
+                      duration: MewMotion.fast,
+                      alignment: Alignment.centerLeft,
+                      child: modelsModified
+                          ? Padding(
+                              key: const ValueKey('models-status-modified'),
+                              padding: const EdgeInsets.only(top: 5),
+                              child: Text(
+                                t(
+                                  '模型或思考强度已修改，点击下方按钮立即同步至云端。',
+                                  'Models or thinking levels modified. Tap below to sync to cloud.',
+                                ),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: dark ? const Color(0xFFF3C382) : mew.warning,
+                                  fontWeight: FontWeight.w600,
+                                  height: 1.3,
+                                ),
+                              ),
+                            )
+                          : (_modelsSyncedOk
+                                ? Padding(
+                                    key: const ValueKey('models-status-synced-ok'),
+                                    padding: const EdgeInsets.only(top: 5),
+                                    child: Text(
+                                      t('已同步最新模型与配置至云端', 'Latest models & config synced to cloud'),
+                                      style: theme.textTheme.labelSmall?.copyWith(
+                                        color: mew.success,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  )
+                                : const SizedBox.shrink(key: ValueKey('models-status-idle'))),
+                    ),
+                    if (_modelsSyncError != null) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        t('同步失败：$_modelsSyncError', 'Sync failed: $_modelsSyncError'),
+                        style: theme.textTheme.labelSmall?.copyWith(color: scheme.error, fontSize: 10.8),
+                      ),
+                    ],
+                    if (canSyncModels) ...[
+                      const SizedBox(height: 8),
+                      Semantics(
+                        button: true,
+                        enabled: !_syncingModels,
+                        child: MewPressScale(
+                          enabled: !_syncingModels,
+                          scale: 0.97,
+                          onTap: () => unawaited(_syncModelsAndConfig()),
+                          child: Container(
+                            key: const ValueKey('node-update-key-sync-models-btn'),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: modelsModified
+                                  ? (_syncingModels
+                                        ? const Color(0xFFB35F2C).withValues(alpha: 0.65)
+                                        : const Color(0xFFB35F2C))
+                                  : scheme.primary.withValues(alpha: dark ? 0.22 : 0.12),
+                              borderRadius: MewRadius.rPill,
+                            ),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                if (_syncingModels)
+                                  SizedBox(
+                                    width: 13,
+                                    height: 13,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      color: modelsModified ? Colors.white : scheme.primary,
+                                    ),
+                                  )
+                                else
+                                  Icon(
+                                    Icons.cloud_upload_rounded,
+                                    size: 15,
+                                    color: modelsModified ? Colors.white : scheme.primary,
+                                  ),
+                                const SizedBox(width: 6),
+                                Flexible(
+                                  child: Text(
+                                    _syncingModels
+                                        ? t('正在同步…', 'Syncing…')
+                                        : t('一键同步模型与配置至云端', 'Sync models & config to cloud'),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.labelMedium?.copyWith(
+                                      fontSize: 11.8,
+                                      fontWeight: FontWeight.w700,
+                                      color: modelsModified ? Colors.white : scheme.primary,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),

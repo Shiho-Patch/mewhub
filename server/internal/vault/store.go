@@ -282,9 +282,11 @@ func (s *Store) ProviderInventory() []VaultProviderInventory {
 			sources = append([]string(nil), src...)
 		}
 		var models []string
+		var modelEntries []VaultModelSummary
 		if len(p.Models) > 0 {
 			seenModels := make(map[string]struct{}, len(p.Models))
 			models = make([]string, 0, len(p.Models))
+			modelEntries = make([]VaultModelSummary, 0, len(p.Models))
 			for _, m := range p.Models {
 				mid := strings.TrimSpace(m.ID)
 				if mid == "" {
@@ -295,20 +297,40 @@ func (s *Store) ProviderInventory() []VaultProviderInventory {
 				}
 				seenModels[mid] = struct{}{}
 				models = append(models, mid)
+				display := strings.TrimSpace(m.DisplayName)
+				if display == "" {
+					display = mid
+				}
+				ctxLen := m.ContextLength
+				if ctxLen <= 0 {
+					ctxLen = 128000
+				}
+				modelEntries = append(modelEntries, VaultModelSummary{
+					ID:              mid,
+					LocalID:         strings.TrimSpace(m.LocalID),
+					DisplayName:     display,
+					ContextLength:   ctxLen,
+					Reasoning:       m.Reasoning,
+					Vision:          m.Vision,
+					Tools:           m.Tools,
+					ReasoningLevels: normalizeModelReasoningLevels(m.ReasoningLevels, mid, display),
+				})
 			}
 		}
 		out = append(out, VaultProviderInventory{
-			ID:              p.ID,
-			AliasIDs:        aliasesByCanon[id],
-			Name:            p.Name,
-			Kind:            p.Kind,
-			BaseURL:         p.BaseURL,
-			KeyCount:        len(p.Keys),
-			MaskedKeys:      masked,
-			KeyFingerprints: fps,
-			SourceDevices:   sources,
-			ModelCount:      len(p.Models),
-			Models:          models,
+			ID:                p.ID,
+			AliasIDs:          aliasesByCanon[id],
+			Name:              p.Name,
+			Kind:              p.Kind,
+			BaseURL:           p.BaseURL,
+			KeyCount:          len(p.Keys),
+			MaskedKeys:        masked,
+			KeyFingerprints:   fps,
+			SourceDevices:     sources,
+			ModelCount:        len(p.Models),
+			Models:            models,
+			ModelsFingerprint: ModelsFingerprint(p.Models),
+			ModelEntries:      modelEntries,
 		})
 	}
 	return out
@@ -2339,6 +2361,25 @@ func mergeProviderEntries(dst *ProviderEntry, src ProviderEntry) {
 		if dm.ContextLength == 0 && sm.ContextLength > 0 {
 			dm.ContextLength = sm.ContextLength
 		}
+		if sm.Reasoning {
+			dm.Reasoning = true
+		}
+		if sm.Vision {
+			dm.Vision = true
+		}
+		if sm.Tools {
+			dm.Tools = true
+		}
+		if len(sm.ReasoningLevels) > 0 {
+			if len(dm.ReasoningLevels) == 0 {
+				dm.ReasoningLevels = normalizeModelReasoningLevels(sm.ReasoningLevels, dm.ID, dm.DisplayName)
+			} else {
+				combined := make([]string, 0, len(dm.ReasoningLevels)+len(sm.ReasoningLevels))
+				combined = append(combined, dm.ReasoningLevels...)
+				combined = append(combined, sm.ReasoningLevels...)
+				dm.ReasoningLevels = normalizeModelReasoningLevels(combined, dm.ID, dm.DisplayName)
+			}
+		}
 		if len(sm.Headers) > 0 {
 			if dm.Headers == nil {
 				dm.Headers = make(map[string]string, len(sm.Headers))
@@ -2791,6 +2832,9 @@ func cloneModel(m ModelEntry) ModelEntry {
 	out := m
 	if m.AliasLocalIDs != nil {
 		out.AliasLocalIDs = append([]string(nil), m.AliasLocalIDs...)
+	}
+	if m.ReasoningLevels != nil {
+		out.ReasoningLevels = append([]string(nil), m.ReasoningLevels...)
 	}
 	if m.Headers != nil {
 		out.Headers = maps.Clone(m.Headers)

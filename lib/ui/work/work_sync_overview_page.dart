@@ -29,6 +29,7 @@ class WorkSyncOverviewPage extends StatefulWidget {
 class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
   final Set<String> _autoFetchedNodeIds = {};
   final Set<String> _refreshingNodeIds = {};
+  final Set<String> _syncingNodeIds = {};
 
   bool _isOnlineConnection(WorkConnectionState state) =>
       state == WorkConnectionState.connected || state == WorkConnectionState.degradedSse;
@@ -62,6 +63,39 @@ class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
     }
   }
 
+  Future<void> _syncNodesForProvider(BuildContext context, WorkAppState work, List<WorkNode> targets) async {
+    final pending = targets.where((n) => !_syncingNodeIds.contains(n.id)).toList();
+    if (pending.isEmpty) return;
+    setState(() => _syncingNodeIds.addAll(pending.map((n) => n.id)));
+    var ok = 0;
+    var failed = 0;
+    try {
+      for (final node in pending) {
+        try {
+          await work.syncNodeNow(node.id, fullSnapshot: true);
+          ok++;
+          try {
+            await work.fetchSyncStatus(node.id);
+          } catch (_) {}
+        } catch (_) {
+          failed++;
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _syncingNodeIds.removeAll(pending.map((n) => n.id)));
+      }
+    }
+    if (!context.mounted) return;
+    toast(
+      context,
+      failed == 0
+          ? t('已同步最新模型与配置至 $ok 台节点', 'Synced models & config to $ok node(s)')
+          : t('同步完成：$ok 台成功，$failed 台失败', 'Synced $ok node(s), $failed failed'),
+      error: failed > 0,
+    );
+  }
+
   Future<void> _syncAllNodes(BuildContext context, WorkAppState work) async {
     if (work.nodes.isEmpty) return;
     toast(context, t('正在向全部 ${work.nodes.length} 台节点加密同步…', 'Encrypting & syncing ${work.nodes.length} node(s)…'));
@@ -77,6 +111,9 @@ class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
       try {
         final res = await work.syncNodeNow(node.id, fullSnapshot: true);
         ok++;
+        try {
+          await work.fetchSyncStatus(node.id);
+        } catch (_) {}
         localDupRemoved += res.localDuplicateKeysRemoved;
         final report = res.mergeReport;
         if (report != null && report.hasData) {
@@ -359,6 +396,8 @@ class _WorkSyncOverviewPageState extends State<WorkSyncOverviewPage> {
                           for (final node in nodes)
                             if (settings.work.syncedProvidersFor(node.id).contains(provider.id)) node.id,
                         },
+                        syncingNodeIds: _syncingNodeIds,
+                        onSyncNodes: (targets) => unawaited(_syncNodesForProvider(context, work, targets)),
                         onToggleNode: (nodeId, enabled) => _toggleProviderOnNode(store, nodeId, provider.id, enabled),
                         onRevokeGlobally: () => _revokeProviderGlobally(context, work, store, provider),
                       ),
@@ -457,6 +496,8 @@ class _ProviderSyncRow extends StatelessWidget {
     required this.nodes,
     required this.work,
     required this.syncedNodeIds,
+    required this.syncingNodeIds,
+    required this.onSyncNodes,
     required this.onToggleNode,
     required this.onRevokeGlobally,
   });
@@ -465,14 +506,34 @@ class _ProviderSyncRow extends StatelessWidget {
   final List<WorkNode> nodes;
   final WorkAppState work;
   final Set<String> syncedNodeIds;
+  final Set<String> syncingNodeIds;
+  final void Function(List<WorkNode> targets) onSyncNodes;
   final void Function(String nodeId, bool enabled) onToggleNode;
   final VoidCallback onRevokeGlobally;
+
+  WorkVaultProviderInventory? _remoteForNode(String nodeId) {
+    final status = work.syncStatusFor(nodeId);
+    if (status == null) return null;
+    for (final inv in status.providers) {
+      if (inv.id == provider.id || inv.aliasIds.contains(provider.id)) return inv;
+    }
+    return null;
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final modifiedNodes = <WorkNode>[
+      for (final node in nodes)
+        if (syncedNodeIds.contains(node.id) &&
+            hasProviderModelSyncChanges(local: provider, remote: _remoteForNode(node.id)))
+          node,
+    ];
+    final hasModelsModified = modifiedNodes.isNotEmpty;
+    final isSyncingModified = modifiedNodes.any((n) => syncingNodeIds.contains(n.id));
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -519,6 +580,59 @@ class _ProviderSyncRow extends StatelessWidget {
                 ),
             ],
           ),
+          if (hasModelsModified) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                MewPillBadge(
+                  key: ValueKey('sync-overview-models-modified-${provider.id}'),
+                  label: t('模型已修改', 'Models modified'),
+                  icon: Icons.edit_note_rounded,
+                  color: mew.warning,
+                  compact: true,
+                ),
+                MewPressScale(
+                  enabled: !isSyncingModified,
+                  scale: 0.94,
+                  onTap: () => onSyncNodes(modifiedNodes),
+                  child: Container(
+                    key: ValueKey('sync-overview-sync-models-${provider.id}'),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: mew.warning.withValues(alpha: dark ? 0.22 : 0.14),
+                      borderRadius: MewRadius.rPill,
+                      border: Border.all(color: mew.warning.withValues(alpha: dark ? 0.55 : 0.42), width: 0.85),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (isSyncingModified)
+                          SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(strokeWidth: 1.8, color: mew.warning),
+                          )
+                        else
+                          Icon(Icons.cloud_upload_rounded, size: 13.5, color: mew.warning),
+                        const SizedBox(width: 5),
+                        Text(
+                          isSyncingModified ? t('同步中…', 'Syncing…') : t('一键同步云端', 'Sync to cloud'),
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: dark ? const Color(0xFFF3C382) : mew.warning,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 11.2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,

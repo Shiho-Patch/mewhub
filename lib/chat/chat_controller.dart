@@ -85,6 +85,18 @@ class ChatController extends ChangeNotifier {
   /// The level last picked in any chat wins over the assistant's stored one.
   ReasoningLevel get reasoning => settings.lastReasoning ?? assistant.reasoning;
 
+  /// Active model configuration resolved for this conversation, if any.
+  ModelConfig? get activeModel => resolvedModel?.model;
+
+  /// Reasoning level clamped to the active model's configured intensities.
+  ReasoningLevel get effectiveReasoning {
+    final model = activeModel;
+    if (model != null && model.reasoning) {
+      return model.clampReasoningLevel(reasoning);
+    }
+    return reasoning;
+  }
+
   ResolvedChatModel? get resolvedModel {
     final s = settings;
     return s.findModel(_conv.modelId) ??
@@ -444,12 +456,14 @@ class ChatController extends ChangeNotifier {
         );
         final requireSearch =
             round == 0 && search != null && WebSearchRoute.canSetChoice([...model.bodies, ...a.bodies]);
+        final rawReasoning = settings.lastReasoning ?? a.reasoning;
+        final clampedReasoning = model.reasoning ? model.clampReasoningLevel(rawReasoning) : rawReasoning;
         GenerationParams params(bool forceSearch) => GenerationParams(
           model: model,
           temperature: a.temperature,
           topP: a.topP,
           maxTokens: a.maxTokens,
-          reasoning: settings.lastReasoning ?? a.reasoning,
+          reasoning: clampedReasoning,
           tools: tools.map((e) => e.spec).toList(),
           extraHeaders: a.headers,
           extraBodies: a.bodies,

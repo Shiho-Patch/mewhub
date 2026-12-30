@@ -19,11 +19,13 @@ import (
 )
 
 // normalizeReasoningEffort normalizes known reasoning effort levels (including
-// the max alias) to lowercase and returns "" for empty or unrecognized values.
+// max and persistent aliases) to lowercase and returns "" for empty or unrecognized values.
 func normalizeReasoningEffort(effort string) string {
 	switch v := strings.ToLower(strings.TrimSpace(effort)); v {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent":
 		return v
+	case "persist":
+		return "persistent"
 	default:
 		return ""
 	}
@@ -56,7 +58,7 @@ func effortToGeminiThinkingLevel(effort string) string {
 		return "LOW"
 	case "medium":
 		return "MEDIUM"
-	case "high", "xhigh", "max":
+	case "high", "xhigh", "max", "persistent":
 		return "HIGH"
 	default:
 		return ""
@@ -156,6 +158,36 @@ func reqReasoningEffort(req map[string]any) string {
 	return normalizeOutboundReasoningEffort(asString(req["reasoning_effort"]))
 }
 
+func rewriteCodexTurnMetadataEffort(req, cp map[string]any, newEffort string) {
+	cm, ok := req["client_metadata"].(map[string]any)
+	if !ok || cm == nil {
+		return
+	}
+	rawMeta := strings.TrimSpace(asString(cm["x-codex-turn-metadata"]))
+	if rawMeta == "" {
+		return
+	}
+	dec := json.NewDecoder(strings.NewReader(rawMeta))
+	dec.UseNumber()
+	var meta map[string]any
+	if err := dec.Decode(&meta); err != nil || meta == nil {
+		return
+	}
+	if _, hasEffort := meta["reasoning_effort"]; !hasEffort {
+		return
+	}
+	meta["reasoning_effort"] = newEffort
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(meta); err != nil {
+		return
+	}
+	cmCopy := shallowCloneMap(cm)
+	cmCopy["x-codex-turn-metadata"] = strings.TrimSuffix(buf.String(), "\n")
+	cp["client_metadata"] = cmCopy
+}
+
 func cloneReqWithEffort(req map[string]any, newEffort string) map[string]any {
 	cp := shallowCloneMap(req)
 	if rm, ok := req["reasoning"].(map[string]any); ok {
@@ -166,22 +198,103 @@ func cloneReqWithEffort(req map[string]any, newEffort string) map[string]any {
 		cp["reasoning"] = map[string]any{"effort": newEffort, "summary": "auto"}
 		delete(cp, "reasoning_effort")
 	}
+	rewriteCodexTurnMetadataEffort(req, cp, newEffort)
 	return cp
 }
 
-func isUnsupportedMinimalEffortError(status int, rawErr []byte) bool {
+func cloneReqWithReplacementEffort(req map[string]any, newEffort string) map[string]any {
+	cp := shallowCloneMap(req)
+	cp["reasoning"] = map[string]any{"effort": newEffort, "summary": "auto"}
+	delete(cp, "reasoning_effort")
+	rewriteCodexTurnMetadataEffort(req, cp, newEffort)
+	return cp
+}
+
+func cloneReqWithoutClockTool(req map[string]any) map[string]any {
+	rawTools, ok := req["tools"].([]any)
+	if !ok || len(rawTools) == 0 {
+		return req
+	}
+	cp := shallowCloneMap(req)
+	filtered := make([]any, 0, len(rawTools))
+	for _, rt := range rawTools {
+		if m, ok := rt.(map[string]any); ok && strings.EqualFold(strings.TrimSpace(asString(m["type"])), "clock") {
+			continue
+		}
+		filtered = append(filtered, rt)
+	}
+	if len(filtered) == 0 {
+		delete(cp, "tools")
+	} else {
+		cp["tools"] = filtered
+	}
+	return cp
+}
+
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsWordToken(s, word string) bool {
+	if word == "" {
+		return false
+	}
+	for off := 0; off < len(s); {
+		idx := strings.Index(s[off:], word)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(word)
+		leftOK := start == 0 || !isWordChar(s[start-1])
+		rightOK := end == len(s) || !isWordChar(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
+}
+
+func isUnsupportedClockToolError(status int, rawErr []byte) bool {
 	if status != http.StatusBadRequest {
 		return false
 	}
 	lower := strings.ToLower(string(rawErr))
-	if !strings.Contains(lower, "minimal") {
+	return strings.Contains(lower, "clock") || strings.Contains(lower, "unsupported_tool_type")
+}
+
+func isUnsupportedPersistentReasoningError(status int, rawErr []byte, hasClock bool) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(rawErr))
+	if strings.Contains(lower, "persistent") || strings.Contains(lower, "experimental") || strings.Contains(lower, "reasoning") {
+		return true
+	}
+	// Some gateways return unsupported_tool_type or mention clock for experimental
+	// persistent reasoning even when no clock tool is attached (model-level rejection).
+	return !hasClock && (strings.Contains(lower, "unsupported_tool_type") || strings.Contains(lower, "clock"))
+}
+
+func isUnsupportedEffortValueError(status int, rawErr []byte, value string) bool {
+	if status != http.StatusBadRequest {
+		return false
+	}
+	lower := strings.ToLower(string(rawErr))
+	if !containsWordToken(lower, strings.ToLower(value)) {
 		return false
 	}
 	return strings.Contains(lower, "effort") ||
 		strings.Contains(lower, "reasoning") ||
 		strings.Contains(lower, "thinking") ||
 		strings.Contains(lower, "not support") ||
-		strings.Contains(lower, "unsupported")
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "invalid")
+}
+
+func isUnsupportedMinimalEffortError(status int, rawErr []byte) bool {
+	return isUnsupportedEffortValueError(status, rawErr, "minimal")
 }
 
 func isModelNotFoundError(status int, rawErr []byte) bool {
@@ -381,6 +494,11 @@ func (p *Proxy) dispatchUpstreamForProtocol(
 
 	curReq := req
 	curModelCfg := modelCfg
+	stripClock := false
+	retriedClock := false
+	retriedPersistent := false
+	retriedMax := false
+	retriedXHigh := false
 	retriedMinimal := false
 	retriedModelFallback := false
 	retriedTransient := false
@@ -388,8 +506,10 @@ func (p *Proxy) dispatchUpstreamForProtocol(
 	for {
 		startIdx := p.stickyKeyIndex(scope.SessionID, providerID, len(keys))
 		var (
-			usedKey    string
-			usedKeyIdx int
+			usedKey        string
+			usedKeyIdx     int
+			sentClock      bool
+			sentPersistent bool
 		)
 		upstreamResp = nil
 
@@ -398,12 +518,14 @@ func (p *Proxy) dispatchUpstreamForProtocol(
 			apiKey := keys[idx]
 			kd := keyDomainHash(providerID, apiKey)
 
-			upReq, tm, buildErr := p.buildUpstreamRequest(r.Context(), kind, provider, curModelCfg, curReq, apiKey, kd, stream)
+			upReq, tm, reqHasClock, reqHasPersistent, buildErr := p.buildUpstreamRequestWithOpts(r.Context(), kind, provider, curModelCfg, curReq, apiKey, kd, stream, stripClock)
 			if buildErr != nil {
 				writeBridgeError(w, http.StatusBadRequest, "build_request_failed", buildErr.Error(), scrubber)
 				return nil, "", "", nil, false
 			}
 			toolMap = tm
+			sentClock = reqHasClock
+			sentPersistent = reqHasPersistent
 
 			resp, doErr := client.Do(upReq)
 			if doErr != nil {
@@ -454,8 +576,39 @@ func (p *Proxy) dispatchUpstreamForProtocol(
 		status := upstreamResp.StatusCode
 		_ = upstreamResp.Body.Close()
 
+		// Retry once immediately without the hosted clock tool if upstream rejects it.
+		if !retriedClock && sentClock && isUnsupportedClockToolError(status, rawErr) {
+			retriedClock = true
+			stripClock = true
+			curReq = cloneReqWithoutClockTool(curReq)
+			continue
+		}
+
+		// Retry stepping down experimental persistent reasoning to standard effort "max"
+		// (which chains cleanly into max -> xhigh -> high below).
+		if !retriedPersistent && sentPersistent && isUnsupportedPersistentReasoningError(status, rawErr, sentClock) {
+			retriedPersistent = true
+			curReq = cloneReqWithReplacementEffort(curReq, "max")
+			continue
+		}
+
+		eff := reqReasoningEffort(curReq)
+		if eff == "persistent" && kind == "openai_chat" {
+			eff = "max"
+		}
+		if !retriedMax && eff == "max" && isUnsupportedEffortValueError(status, rawErr, "max") {
+			retriedMax = true
+			curReq = cloneReqWithEffort(curReq, "xhigh")
+			continue
+		}
+		if !retriedXHigh && eff == "xhigh" && isUnsupportedEffortValueError(status, rawErr, "xhigh") {
+			retriedXHigh = true
+			curReq = cloneReqWithEffort(curReq, "high")
+			continue
+		}
+
 		// Retry once mapping reasoning effort "minimal" -> "low" when upstream rejects "minimal".
-		if !retriedMinimal && reqReasoningEffort(curReq) == "minimal" && isUnsupportedMinimalEffortError(status, rawErr) {
+		if !retriedMinimal && eff == "minimal" && isUnsupportedMinimalEffortError(status, rawErr) {
 			retriedMinimal = true
 			curReq = cloneReqWithEffort(curReq, "low")
 			continue

@@ -147,6 +147,9 @@ func (p *Proxy) buildGeminiRequest(
 	var effort string
 	if reasoning, ok := req["reasoning"].(map[string]any); ok {
 		effort = normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
+		if effort == "" && hasPersistentReasoningConfig(reasoning) {
+			effort = "persistent"
+		}
 	} else {
 		effort = normalizeOutboundReasoningEffort(asString(req["reasoning_effort"]))
 	}

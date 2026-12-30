@@ -370,11 +370,28 @@ func (p *Proxy) buildUpstreamRequest(
 	keyDomain string,
 	stream bool,
 ) (*http.Request, *outboundToolMap, error) {
+	upReq, tm, _, _, err := p.buildUpstreamRequestWithOpts(ctx, kind, provider, modelCfg, req, apiKey, keyDomain, stream, false)
+	return upReq, tm, err
+}
+
+func (p *Proxy) buildUpstreamRequestWithOpts(
+	ctx context.Context,
+	kind string,
+	provider vault.ProviderEntry,
+	modelCfg *vault.ModelEntry,
+	req map[string]any,
+	apiKey string,
+	keyDomain string,
+	stream bool,
+	suppressClock bool,
+) (*http.Request, *outboundToolMap, bool, bool, error) {
 	modelID := asString(req["model"])
 	var (
-		targetURL string
-		payload   map[string]any
-		toolMap   *outboundToolMap
+		targetURL      string
+		payload        map[string]any
+		toolMap        *outboundToolMap
+		sentClock      bool
+		sentPersistent bool
 	)
 
 	switch kind {
@@ -395,6 +412,10 @@ func (p *Proxy) buildUpstreamRequest(
 			effort := normalizeOutboundReasoningEffort(asString(reasoning["effort"]))
 			if effort == "none" {
 				delete(payload, "reasoning")
+			} else if effort == "persistent" {
+				payload["reasoning"] = buildPersistentReasoningConfig()
+				reasoningActive = true
+				sentPersistent = true
 			} else if effort != "" {
 				rClone := shallowCloneMap(reasoning)
 				rClone["effort"] = effort
@@ -403,11 +424,18 @@ func (p *Proxy) buildUpstreamRequest(
 				}
 				payload["reasoning"] = rClone
 				reasoningActive = true
+			} else if hasPersistentReasoningConfig(reasoning) {
+				reasoningActive = true
+				sentPersistent = true
 			}
 		} else if effort := normalizeOutboundReasoningEffort(asString(payload["reasoning_effort"])); effort != "" {
 			delete(payload, "reasoning_effort")
 			if effort == "none" {
 				delete(payload, "reasoning")
+			} else if effort == "persistent" {
+				payload["reasoning"] = buildPersistentReasoningConfig()
+				reasoningActive = true
+				sentPersistent = true
 			} else {
 				payload["reasoning"] = map[string]any{
 					"effort":  effort,
@@ -420,9 +448,21 @@ func (p *Proxy) buildUpstreamRequest(
 			delete(payload, "temperature")
 			delete(payload, "top_p")
 		}
+		if sentPersistent && !suppressClock && isOpenAIOfficialHost(targetURL) {
+			ensureClockTool(payload)
+		}
 		mergeCustomBodies(payload, provider.CustomBodies)
 		if modelCfg != nil {
 			mergeCustomBodies(payload, modelCfg.CustomBodies)
+		}
+		sentClock = hasClockTool(payload)
+		if rm, ok := payload["reasoning"].(map[string]any); ok {
+			sentPersistent = hasPersistentReasoningConfig(rm)
+		} else {
+			sentPersistent = false
+		}
+		if !sentPersistent && codexTurnMetadataHasPersistent(payload) {
+			sentPersistent = true
 		}
 
 	case "openai_chat":
@@ -446,16 +486,16 @@ func (p *Proxy) buildUpstreamRequest(
 		payload, toolMap = p.buildGeminiRequest(req, provider, modelCfg, keyDomain)
 
 	default:
-		return nil, nil, fmt.Errorf("unsupported kind %q", kind)
+		return nil, nil, false, false, fmt.Errorf("unsupported kind %q", kind)
 	}
 
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, false, err
 	}
 	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(raw))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, false, err
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	if stream {
@@ -495,7 +535,7 @@ func (p *Proxy) buildUpstreamRequest(
 		}
 	}
 
-	return upReq, toolMap, nil
+	return upReq, toolMap, sentClock, sentPersistent, nil
 }
 
 func (p *Proxy) passthroughResponsesStream(
@@ -1505,11 +1545,86 @@ func parseDataURI(uri string) (mediaType, b64 string, ok bool) {
 
 func isHostedOpenAITool(toolType string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolType)) {
-	case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "image_generation", "code_interpreter", "file_search":
+	case "web_search", "web_search_preview", "web_search_preview_2025_03_11", "image_generation", "code_interpreter", "file_search", "clock":
 		return true
 	default:
 		return false
 	}
+}
+
+func buildPersistentReasoningConfig() map[string]any {
+	return map[string]any{
+		"experimental": map[string]any{
+			"persistent": map[string]any{
+				"deadline": "24h",
+			},
+		},
+		"summary": "auto",
+	}
+}
+
+func hasPersistentReasoningConfig(reasoning map[string]any) bool {
+	if reasoning == nil {
+		return false
+	}
+	exp, ok := reasoning["experimental"].(map[string]any)
+	if !ok || exp == nil {
+		return false
+	}
+	_, hasPersistent := exp["persistent"]
+	return hasPersistent
+}
+
+func codexTurnMetadataHasPersistent(payload map[string]any) bool {
+	cm, ok := payload["client_metadata"].(map[string]any)
+	if !ok || cm == nil {
+		return false
+	}
+	rawMeta := strings.TrimSpace(asString(cm["x-codex-turn-metadata"]))
+	if rawMeta == "" {
+		return false
+	}
+	var meta map[string]any
+	if json.Unmarshal([]byte(rawMeta), &meta) != nil || meta == nil {
+		return false
+	}
+	return normalizeOutboundReasoningEffort(asString(meta["reasoning_effort"])) == "persistent"
+}
+
+func isOpenAIOfficialHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Hostname(), "api.openai.com")
+}
+
+func hasClockTool(payload map[string]any) bool {
+	tools, ok := payload["tools"].([]any)
+	if !ok {
+		return false
+	}
+	for _, rt := range tools {
+		if m, ok := rt.(map[string]any); ok && strings.EqualFold(strings.TrimSpace(asString(m["type"])), "clock") {
+			return true
+		}
+	}
+	return false
+}
+
+func ensureClockTool(payload map[string]any) {
+	if hasClockTool(payload) {
+		return
+	}
+	clockTool := map[string]any{"type": "clock"}
+	if rawTools, ok := payload["tools"].([]any); ok {
+		next := make([]any, len(rawTools), len(rawTools)+1)
+		copy(next, rawTools)
+		next = append(next, clockTool)
+		payload["tools"] = next
+		return
+	}
+	payload["tools"] = []any{clockTool}
 }
 
 func mergeCustomBodies(dst map[string]any, custom map[string]any) {
@@ -1587,6 +1702,8 @@ func normalizeOutboundReasoningEffort(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "ultra":
 		return "xhigh"
+	case "persist", "persistent":
+		return "persistent"
 	case "middle", "moddle":
 		return "medium"
 	default:

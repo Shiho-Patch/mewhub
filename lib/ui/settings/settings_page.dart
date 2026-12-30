@@ -76,12 +76,17 @@ class SettingsPage extends StatelessWidget {
         : syncedProviderIds.isNotEmpty
         ? t('已授权同步 ${syncedProviderIds.length} 个供应商', '${syncedProviderIds.length} provider(s) authorized')
         : t('按节点加密同步供应商与 MCP', 'E2EE sync for providers & MCP');
+    final activeEngineId = activeNode?.defaultEngineId;
+    final activeEngine = WorkCodingEngine.resolve(activeEngineId);
     final activeTier = WorkExecutionTier.fromWire(s.work.defaultExecutionTier);
-    final activeEffort = WorkReasoningEffort.effective(
+    final activeEffort = WorkReasoningEffort.displayEffortForEngine(
       WorkReasoningEffort.fromWire(s.work.defaultReasoningEffort),
       activeTier,
+      activeEngineId,
     );
-    final workPrefSubtitle = '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · ${activeEffort.label}';
+    final showMultiAgentMode = activeEngine.supportsMultiAgentSwitch && activeTier == WorkExecutionTier.ultra;
+    final workPrefSubtitle =
+        '${workApprovalPolicyWireLabel(s.work.defaultApprovalPolicy)} · ${activeEffort.label}${showMultiAgentMode ? ' · ${activeEngine.multiAgentModeName}' : ''}';
 
     final ghUsername = s.work.githubUsername.trim();
     final ghSubtitle = ghUsername.isNotEmpty

@@ -236,8 +236,12 @@ func mapOpenCodeEffort(effort string) string {
 		return "low"
 	case "medium":
 		return "medium"
-	case "high", "xhigh", "max", "ultra":
+	case "high":
 		return "high"
+	case "xhigh":
+		return "xhigh"
+	case "max", "persistent", "ultra":
+		return "max"
 	default:
 		return "default"
 	}
@@ -371,6 +375,13 @@ func BuildOpenCodeConfig(cfg LaunchConfig, modelOverride, policyOverride string)
 				"models": map[string]any{
 					effectiveModel: map[string]any{
 						"name": effectiveModel,
+						"variants": map[string]any{
+							"low":    map[string]any{"reasoningEffort": "low"},
+							"medium": map[string]any{"reasoningEffort": "medium"},
+							"high":   map[string]any{"reasoningEffort": "high"},
+							"xhigh":  map[string]any{"reasoningEffort": "xhigh"},
+							"max":    map[string]any{"reasoningEffort": "max"},
+						},
 					},
 				},
 			},
@@ -384,9 +395,88 @@ func BuildOpenCodeConfig(cfg LaunchConfig, modelOverride, policyOverride string)
 	return doc
 }
 
+func isOpenCodeUltraCodeMode(executionTier, reasoningEffort string) bool {
+	return NormalizeExecutionTier(executionTier) == "ultra" || IsUltraEffort(reasoningEffort)
+}
+
+const openCodeUltraCodeSection = "\n## UltraCode Multi-Agent Coordination Mode\n\n" +
+	"- UltraCode is active for this session. Decompose non-trivial tasks into focused subtasks and coordinate specialists via the `task` tool:\n" +
+	"  - `architect`: analyze the codebase, identify constraints, risks, and minimal change plans.\n" +
+	"  - `implementer`: apply targeted, idiomatic code changes following repository conventions.\n" +
+	"  - `verifier`: review diffs, run builds/tests, and verify edge cases without making unrequested edits.\n" +
+	"- Synthesize specialist outputs clearly and verify the final result before responding.\n"
+
+type openCodeSubagentSpec struct {
+	name        string
+	description string
+	prompt      string
+}
+
+var openCodeUltraCodeAgents = []openCodeSubagentSpec{
+	{
+		name:        "architect",
+		description: "Analyzes repository architecture, constraints, and risks to design minimal implementation plans.",
+		prompt:      "Inspect the relevant files and produce a concise, concrete implementation plan noting invariants, edge cases, and verification steps. Do not edit files.",
+	},
+	{
+		name:        "implementer",
+		description: "Implements scoped code changes cleanly following existing repository conventions.",
+		prompt:      "Apply minimal, idiomatic edits for the assigned subtask, preserving unrelated comments and behavior. Report exact files and symbols changed.",
+	},
+	{
+		name:        "verifier",
+		description: "Independently verifies changes with tests, static checks, and careful diff review.",
+		prompt:      "Inspect the changes for bugs, regressions, and missing edge cases, and run the relevant build, vet, and test commands. Report concise pass/fail findings.",
+	},
+}
+
+func syncOpenCodeUltraCodeAgents(cfgDir string, ultraCode bool) error {
+	agentsDir := filepath.Join(cfgDir, "agents")
+	if !ultraCode {
+		for _, spec := range openCodeUltraCodeAgents {
+			p := filepath.Join(agentsDir, spec.name+".md")
+			existing, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			if strings.Contains(string(existing), mewhubOpenCodeMDHeader) {
+				_ = os.Remove(p)
+			}
+		}
+		if entries, err := os.ReadDir(agentsDir); err == nil && len(entries) == 0 {
+			_ = os.Remove(agentsDir)
+		}
+		return nil
+	}
+	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
+		return fmt.Errorf("create opencode agents dir: %w", err)
+	}
+	for _, spec := range openCodeUltraCodeAgents {
+		p := filepath.Join(agentsDir, spec.name+".md")
+		desired := fmt.Sprintf("---\ndescription: %s\nmode: subagent\n---\n\n%s\n\n%s\n", spec.description, mewhubOpenCodeMDHeader, spec.prompt)
+		if existing, err := os.ReadFile(p); err == nil {
+			text := string(existing)
+			if !strings.Contains(text, mewhubOpenCodeMDHeader) || text == desired {
+				continue
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read opencode agent %s: %w", spec.name, err)
+		}
+		if err := os.WriteFile(p, []byte(desired), 0o600); err != nil {
+			return fmt.Errorf("write opencode agent %s: %w", spec.name, err)
+		}
+	}
+	return nil
+}
+
 // WriteOpenCodeRuntimeFiles creates the isolated XDG directory layout inside opencodeHome
-// and writes config/opencode/opencode.json (0600), AGENTS.md (0600), and commands/*.md.
+// and writes config/opencode/opencode.json (0600), AGENTS.md (0600), commands/*.md, and
+// managed UltraCode subagent definitions when ultra tier is active.
 func WriteOpenCodeRuntimeFiles(cfg LaunchConfig, opencodeHome, modelOverride, policyOverride string) (string, error) {
+	return writeOpenCodeRuntimeFilesWithUltra(cfg, opencodeHome, modelOverride, policyOverride, isOpenCodeUltraCodeMode(cfg.ExecutionTier, cfg.ReasoningEffort))
+}
+
+func writeOpenCodeRuntimeFilesWithUltra(cfg LaunchConfig, opencodeHome, modelOverride, policyOverride string, ultraCode bool) (string, error) {
 	if strings.TrimSpace(opencodeHome) == "" {
 		return "", errors.New("opencode_home is required")
 	}
@@ -412,7 +502,10 @@ func WriteOpenCodeRuntimeFiles(cfg LaunchConfig, opencodeHome, modelOverride, po
 		return "", fmt.Errorf("write opencode.json: %w", err)
 	}
 	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(policyOverride, cfg.ApprovalPolicy))
-	if err := writeOpenCodeAgentsMD(cfgDir, effectivePolicy); err != nil {
+	if err := writeOpenCodeAgentsMD(cfgDir, effectivePolicy, ultraCode); err != nil {
+		return "", err
+	}
+	if err := syncOpenCodeUltraCodeAgents(cfgDir, ultraCode); err != nil {
 		return "", err
 	}
 	if err := copyOpenCodeSkills(cfg.SkillsDirs, cfgDir); err != nil {
@@ -421,9 +514,12 @@ func WriteOpenCodeRuntimeFiles(cfg LaunchConfig, opencodeHome, modelOverride, po
 	return cfgPath, nil
 }
 
-func writeOpenCodeAgentsMD(cfgDir, approvalPolicy string) error {
+func writeOpenCodeAgentsMD(cfgDir, approvalPolicy string, ultraCode bool) error {
 	path := filepath.Join(cfgDir, "AGENTS.md")
 	desired := buildManagedPolicyDoc(mewhubOpenCodeMDHeader, approvalPolicy)
+	if ultraCode {
+		desired += openCodeUltraCodeSection
+	}
 	existing, err := os.ReadFile(path)
 	if err == nil {
 		text := string(existing)
@@ -1063,6 +1159,8 @@ func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest,
 	effectiveModel := normalizeOpenCodeModelID(firstNonEmpty(req.ModelID, w.cfg.ModelID))
 	effectivePolicy := normalizeOpenCodePolicy(firstNonEmpty(req.ApprovalPolicy, w.cfg.ApprovalPolicy))
 	effectiveEffort := firstNonEmpty(req.ReasoningEffort, w.cfg.ReasoningEffort)
+	effectiveTier := NormalizeExecutionTier(firstNonEmpty(req.ExecutionTier, w.cfg.ExecutionTier))
+	ultraCodeMode := !opts.ephemeralPolicy && isOpenCodeUltraCodeMode(effectiveTier, effectiveEffort)
 
 	turnID := strings.TrimSpace(req.TurnID)
 	if turnID == "" {
@@ -1073,7 +1171,7 @@ func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest,
 	w.mu.Unlock()
 
 	if w.adapter.useRunJSON() {
-		if err := w.launchRunJSONTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
+		if err := w.launchRunJSONTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort, ultraCodeMode); err != nil {
 			w.clearActiveTurn(turn)
 			if opts.ephemeralPolicy {
 				w.restoreEphemeralPolicyFiles()
@@ -1083,7 +1181,7 @@ func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest,
 		return turn, nil
 	}
 
-	if err := w.launchACPTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort); err != nil {
+	if err := w.launchACPTurn(ctx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort, ultraCodeMode); err != nil {
 		w.clearActiveTurn(turn)
 		if opts.ephemeralPolicy {
 			w.restoreEphemeralPolicyFiles()
@@ -1093,12 +1191,16 @@ func (w *openCodeWorker) startTurnInternal(ctx context.Context, req TurnRequest,
 	return turn, nil
 }
 
-func (w *openCodeWorker) configSignature(model, policy string) string {
-	sum := sha256.Sum256([]byte(model + "\x00" + policy + "\x00" + w.cfg.SessionToken + "\x00" + w.cfg.ProxyAddr + "\x00" + w.cfg.ProviderID))
+func (w *openCodeWorker) configSignature(model, policy string, ultraCode bool) string {
+	ultraFlag := "0"
+	if ultraCode {
+		ultraFlag = "1"
+	}
+	sum := sha256.Sum256([]byte(model + "\x00" + policy + "\x00" + ultraFlag + "\x00" + w.cfg.SessionToken + "\x00" + w.cfg.ProxyAddr + "\x00" + w.cfg.ProviderID))
 	return hex.EncodeToString(sum[:8])
 }
 
-func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnState, req TurnRequest, opts openCodeTurnOptions, effectiveModel, effectivePolicy, effectiveEffort string) error {
+func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnState, req TurnRequest, opts openCodeTurnOptions, effectiveModel, effectivePolicy, effectiveEffort string, ultraCodeMode bool) error {
 	runCtx, cancel := context.WithCancel(context.Background())
 	turn.cancel = cancel
 
@@ -1111,12 +1213,12 @@ func (w *openCodeWorker) launchACPTurn(_ context.Context, turn *openCodeTurnStat
 	}
 	w.emit(protocol.EventTurnStarted, turn.turnID, "", startedPayload)
 
-	go w.runACPTurnLoop(runCtx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort)
+	go w.runACPTurnLoop(runCtx, turn, req, opts, effectiveModel, effectivePolicy, effectiveEffort, ultraCodeMode)
 	return nil
 }
 
-func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, effectivePolicy string) (*openCodeACPClient, string, error) {
-	sig := w.configSignature(effectiveModel, effectivePolicy)
+func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, effectivePolicy string, ultraCodeMode bool) (*openCodeACPClient, string, error) {
+	sig := w.configSignature(effectiveModel, effectivePolicy, ultraCodeMode)
 
 	w.mu.Lock()
 	reload := w.reloadPending
@@ -1141,7 +1243,7 @@ func (w *openCodeWorker) ensureACPClient(ctx context.Context, effectiveModel, ef
 
 	if w.acp == nil {
 		w.fileMu.Lock()
-		cfgPath, err := WriteOpenCodeRuntimeFiles(w.cfg, w.opencodeHome, effectiveModel, effectivePolicy)
+		cfgPath, err := writeOpenCodeRuntimeFilesWithUltra(w.cfg, w.opencodeHome, effectiveModel, effectivePolicy, ultraCodeMode)
 		w.fileMu.Unlock()
 		if err != nil {
 			return nil, "", err
@@ -1350,6 +1452,7 @@ func (w *openCodeWorker) runACPTurnLoop(
 	effectiveModel string,
 	effectivePolicy string,
 	effectiveEffort string,
+	ultraCodeMode bool,
 ) {
 	defer close(turn.finished)
 	defer turn.closeDone()
@@ -1364,7 +1467,7 @@ func (w *openCodeWorker) runACPTurnLoop(
 	}
 	defer restoreEphemeral()
 
-	client, sessionID, err := w.ensureACPClient(runCtx, effectiveModel, effectivePolicy)
+	client, sessionID, err := w.ensureACPClient(runCtx, effectiveModel, effectivePolicy, ultraCodeMode)
 	if err != nil {
 		restoreEphemeral()
 		w.finishTurnError(turn, err.Error())
@@ -2304,9 +2407,10 @@ func (w *openCodeWorker) launchRunJSONTurn(
 	effectiveModel string,
 	effectivePolicy string,
 	effectiveEffort string,
+	ultraCodeMode bool,
 ) error {
 	w.fileMu.Lock()
-	cfgPath, err := WriteOpenCodeRuntimeFiles(w.cfg, w.opencodeHome, effectiveModel, effectivePolicy)
+	cfgPath, err := writeOpenCodeRuntimeFilesWithUltra(w.cfg, w.opencodeHome, effectiveModel, effectivePolicy, ultraCodeMode)
 	w.fileMu.Unlock()
 	if err != nil {
 		return err

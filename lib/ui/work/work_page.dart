@@ -1045,6 +1045,29 @@ class _WorkPageState extends State<WorkPage> {
         await _pickModel(work, controller);
       case WorkVisualCompatTarget.reasoningEffort:
         if (node == null) return;
+        final settings = context.read<SettingsStore>().value;
+        final engine = _resolveActiveEngine(node, controller?.session ?? work.activeSession);
+        final imported = _resolveCloudImportedModels(settings, work, node);
+        final modelRef = resolveEffectiveWorkModelRef(
+          settings,
+          controller: controller,
+          session: controller?.session ?? work.activeSession,
+          node: node,
+          nodeSessions: work.sessionsForNode(node.id),
+          allowedProviderIds: imported.allowedProviderIds,
+        );
+        final modelSpec = resolveWorkModelReasoningSpec(
+          settings: settings,
+          modelRef: modelRef,
+          syncStatus: work.syncStatusFor(node.id),
+          syncedProviderIds: imported.allowedProviderIds,
+        );
+        final availableEfforts = WorkReasoningEffort.availableEffortsFor(
+          engineId: engine.id,
+          modelId: modelSpec.modelId,
+          modelDisplayName: modelSpec.displayName,
+          configuredModelLevels: modelSpec.reasoningLevels,
+        );
         final raw = invocation.args.trim().toLowerCase();
         const valid = {
           'none',
@@ -1061,20 +1084,47 @@ class _WorkPageState extends State<WorkPage> {
           'xhigh',
           'x_high',
           'max',
+          'persistent',
+          'persist',
           'ultra',
         };
         if (raw.isEmpty || !valid.contains(raw)) {
           if (mounted) {
+            final opts = availableEfforts.map((e) => e.wire).join(' / ');
+            toast(context, t('可选档位：$opts', 'Levels: $opts'));
+          }
+          return;
+        }
+        if (raw == 'ultra' && !engine.supportsNativeUltraEffort) {
+          if (mounted) {
             toast(
               context,
-              t('可选档位：low / medium / high / xhigh / max / ultra', 'Levels: low / medium / high / xhigh / max / ultra'),
+              t(
+                '请在档位菜单底部开启 ${engine.multiAgentModeName} 开关（或输入 /ultra）',
+                'Toggle ${engine.multiAgentModeName} in the effort menu footer (or use /ultra)',
+              ),
             );
           }
           return;
         }
         final effort = WorkReasoningEffort.fromWire(raw);
-        if (!effort.isUltra) _effortBeforeUltra = effort;
-        await _updateReasoningEffort(work, controller, node, effort);
+        if (effort == WorkReasoningEffort.persistent && !availableEfforts.contains(WorkReasoningEffort.persistent)) {
+          if (mounted) {
+            toast(
+              context,
+              t('Persistent 仅适用于已开启该档位的 GPT 模型', 'Persistent is only available for GPT models with Persistent enabled'),
+            );
+          }
+          return;
+        }
+        if (engine.supportsMultiAgentSwitch) {
+          final currentTier = controller?.session.executionTier ?? node.defaultExecutionTier;
+          _effortBeforeUltra = effort;
+          await _updateReasoningAndTier(work, controller, node, effort, currentTier);
+        } else {
+          if (!effort.isUltra) _effortBeforeUltra = effort;
+          await _updateReasoningEffort(work, controller, node, effort);
+        }
         if (controller == null || (controller.lastError?.isEmpty ?? true)) {
           if (mounted) toast(context, effort.label);
         }
@@ -1124,8 +1174,25 @@ class _WorkPageState extends State<WorkPage> {
         }
       case WorkVisualCompatTarget.executionTier:
         if (node == null) return;
+        final engine = _resolveActiveEngine(node, controller?.session ?? work.activeSession);
         final raw = invocation.args.trim().toLowerCase();
         final turnOff = raw == 'standard' || raw == 'off' || raw == 'false';
+        if (engine.supportsMultiAgentSwitch) {
+          final currentTier = controller?.session.executionTier ?? node.defaultExecutionTier;
+          final currentEffort = WorkReasoningEffort.displayEffortForEngine(
+            controller?.session.reasoningEffort ?? node.defaultReasoningEffort,
+            currentTier,
+            engine.id,
+          );
+          final nextTier = turnOff ? WorkExecutionTier.standard : WorkExecutionTier.ultra;
+          await _updateReasoningAndTier(work, controller, node, currentEffort, nextTier);
+          if (controller == null || (controller.lastError?.isEmpty ?? true)) {
+            if (mounted) {
+              toast(context, '${engine.multiAgentModeName}: ${turnOff ? t('已关闭', 'Off') : t('已开启', 'On')}');
+            }
+          }
+          return;
+        }
         final currentEffort = controller?.session.reasoningEffort ?? node.defaultReasoningEffort;
         if (!turnOff && !currentEffort.isUltra) {
           _effortBeforeUltra = currentEffort;
@@ -2141,11 +2208,30 @@ class _WorkPageState extends State<WorkPage> {
         final isGitWorkspace = !isNoProject && ((activeWs?.isGitRepo ?? false) || gitBranch.trim().isNotEmpty);
         final approvalPolicy = session?.approvalPolicy ?? activeNode?.defaultApprovalPolicy ?? WorkApprovalPolicy.ask;
         final executionTier = session?.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
+        final activeEngine = _resolveActiveEngine(activeNode, session);
         final rawReasoningEffort = controller != null
             ? WorkReasoningEffort.fromWire(controller.activeReasoningEffort)
             : (session?.reasoningEffort ?? activeNode?.defaultReasoningEffort ?? WorkReasoningEffort.high);
-        final reasoningEffort = WorkReasoningEffort.effective(rawReasoningEffort, executionTier);
-        final activeEngine = _resolveActiveEngine(activeNode, session);
+        final reasoningEffort = WorkReasoningEffort.displayEffortForEngine(
+          rawReasoningEffort,
+          executionTier,
+          activeEngine.id,
+        );
+        final importedModels = _resolveCloudImportedModels(settings, work, activeNode);
+        final activeModelRef = resolveEffectiveWorkModelRef(
+          settings,
+          controller: controller,
+          session: session,
+          node: activeNode,
+          nodeSessions: activeNode == null ? const [] : work.sessionsForNode(activeNode.id),
+          allowedProviderIds: importedModels.allowedProviderIds,
+        );
+        final activeModelSpec = resolveWorkModelReasoningSpec(
+          settings: settings,
+          modelRef: activeModelRef,
+          syncStatus: activeNode == null ? null : work.syncStatusFor(activeNode.id),
+          syncedProviderIds: importedModels.allowedProviderIds,
+        );
         final activeAgentCount = controller?.activeAgentCount ?? session?.activeAgentCount ?? 0;
         final filesChanged = controller?.totalFilesChanged ?? session?.filesChanged ?? diffs.length;
         final additions = controller?.totalAdditions ?? session?.additions ?? 0;
@@ -2259,6 +2345,9 @@ class _WorkPageState extends State<WorkPage> {
             sendOnEnter: settings.display.sendOnEnter,
             engineLabel: activeEngine.shortName,
             engineId: activeEngine.id,
+            modelId: activeModelSpec.modelId,
+            modelDisplayName: activeModelSpec.displayName,
+            configuredModelLevels: activeModelSpec.reasoningLevels,
           ),
         );
 
@@ -2375,6 +2464,9 @@ class _WorkPageState extends State<WorkPage> {
     required bool sendOnEnter,
     required String engineLabel,
     required String engineId,
+    required String modelId,
+    required String modelDisplayName,
+    required List<String>? configuredModelLevels,
   }) {
     final topInset = MediaQuery.paddingOf(context).top + kToolbarHeight + 8;
     final showHydrating = controller != null && controller.isHydrating && entries.isEmpty;
@@ -2592,6 +2684,9 @@ class _WorkPageState extends State<WorkPage> {
               engineLabel: engineLabel,
               engineId: engineId,
               modelLabel: _resolveModelDisplay(context, work, controller, activeNode),
+              modelId: modelId,
+              modelDisplayName: modelDisplayName,
+              configuredModelLevels: configuredModelLevels,
               pendingOutbox: outbox,
               cloudQueue: controller?.cloudQueue ?? const [],
               onSteerQueued: controller == null ? null : (queueId) => _steerQueuedMessage(controller, queueId),

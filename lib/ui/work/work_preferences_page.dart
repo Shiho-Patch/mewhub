@@ -127,11 +127,14 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
     final scheme = theme.colorScheme;
     final mew = MewThemeColors.of(context);
 
+    final activeEngine = workState?.activeNode?.codingEngine ?? WorkCodingEngine.codex;
+    final rawEffort = WorkReasoningEffort.fromWire(workPrefs.defaultReasoningEffort);
+    final rawTier = WorkExecutionTier.fromWire(workPrefs.defaultExecutionTier);
     final activePolicy = WorkApprovalPolicy.fromWire(workPrefs.defaultApprovalPolicy);
-    final activeEffort = WorkReasoningEffort.effective(
-      WorkReasoningEffort.fromWire(workPrefs.defaultReasoningEffort),
-      WorkExecutionTier.fromWire(workPrefs.defaultExecutionTier),
-    );
+    final activeEffort = WorkReasoningEffort.displayEffortForEngine(rawEffort, rawTier, activeEngine.id);
+    final availableEfforts = WorkReasoningEffort.availableEffortsFor(engineId: activeEngine.id);
+    final ultraCodeEnabled = rawTier == WorkExecutionTier.ultra;
+    final showUltraAccent = activeEffort.isUltra || (activeEngine.supportsMultiAgentSwitch && ultraCodeEnabled);
     final selectedMirrorValue = _useCustomMirror
         ? '_custom'
         : (workMirrorPresets.any((p) => p.prefix == workPrefs.preferredMirrorPrefix)
@@ -146,7 +149,7 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
       body: ListView(
         padding: const EdgeInsets.only(bottom: 44),
         children: [
-          // Section 1: Entry, Policy, Unified Effort & Coding Engine
+          // Section 1: Entry, Policy, Engine-Adapted Effort & UltraCode
           SettingsGroup(
             index: 0,
             title: t(
@@ -156,19 +159,24 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
             children: [
               ListTile(
                 leading: IconBadge(
-                  activeEffort.isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                  color: activeEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                  showUltraAccent ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                  color: showUltraAccent ? const Color(0xFFB35F2C) : null,
                 ),
                 title: Text(t('默认模式档位', 'Default level')),
-                subtitle: Text(t(activeEffort.descZh, activeEffort.descEn)),
+                subtitle: Text(
+                  activeEngine.supportsMultiAgentSwitch && ultraCodeEnabled
+                      ? '${t(activeEffort.descZh, activeEffort.descEn)} · ${activeEngine.multiAgentModeName}'
+                      : t(activeEffort.descZh, activeEffort.descEn),
+                ),
                 trailing: MewDropdownButton<WorkReasoningEffort>(
                   key: const ValueKey('work-pref-reasoning-dropdown'),
                   compact: true,
                   title: null,
-                  tint: activeEffort.isUltra ? const Color(0xFFB35F2C) : null,
+                  tint: showUltraAccent ? const Color(0xFFB35F2C) : null,
                   value: activeEffort,
+                  labelOverride: availableEfforts.contains(activeEffort) ? null : activeEffort.label,
                   options: [
-                    for (final effort in WorkReasoningEffort.values)
+                    for (final effort in availableEfforts)
                       MewDropdownOption<WorkReasoningEffort>(
                         value: effort,
                         label: effort.label,
@@ -181,11 +189,60 @@ class _WorkPreferencesPageState extends State<WorkPreferencesPage> {
                     (s) => s.copyWith(
                       work: s.work.copyWith(
                         defaultReasoningEffort: v.wire,
-                        defaultExecutionTier: v.impliedExecutionTier.wire,
+                        defaultExecutionTier: activeEngine.supportsMultiAgentSwitch
+                            ? s.work.defaultExecutionTier
+                            : v.impliedExecutionTier.wire,
                       ),
                     ),
                   ),
                 ),
+              ),
+              SwitchListTile(
+                key: const ValueKey('work-pref-ultracode-switch'),
+                secondary: IconBadge(
+                  ultraCodeEnabled ? Icons.auto_awesome_rounded : Icons.hub_outlined,
+                  color: ultraCodeEnabled ? const Color(0xFFB35F2C) : null,
+                ),
+                title: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      activeEngine.multiAgentModeName,
+                      style: theme.textTheme.bodyLarge?.copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    MewPillBadge(
+                      label: activeEngine.isOpenCode ? 'OPENCODE SWARM' : 'MULTI-AGENT',
+                      color: ultraCodeEnabled ? const Color(0xFFB35F2C) : scheme.onSurfaceVariant,
+                      compact: true,
+                    ),
+                  ],
+                ),
+                subtitle: Text(
+                  activeEngine.supportsMultiAgentSwitch
+                      ? activeEngine.multiAgentSubtitle(zh: I18n.isZh)
+                      : t(
+                          '默认开启多智能体协同编排（独立于 Claude Code / OpenCode 推理强度）',
+                          'Default multi-agent orchestration (independent of Claude Code / OpenCode effort)',
+                        ),
+                ),
+                value: ultraCodeEnabled,
+                onChanged: (enabled) => store.update((s) {
+                  final nextTier = enabled ? WorkExecutionTier.ultra : WorkExecutionTier.standard;
+                  final currentEffort = WorkReasoningEffort.fromWire(s.work.defaultReasoningEffort);
+                  final preservedEffort = (!enabled && currentEffort.isUltra)
+                      ? WorkReasoningEffort.high
+                      : (activeEngine.supportsMultiAgentSwitch && currentEffort.isUltra
+                            ? WorkReasoningEffort.high
+                            : currentEffort);
+                  return s.copyWith(
+                    work: s.work.copyWith(
+                      defaultExecutionTier: nextTier.wire,
+                      defaultReasoningEffort: preservedEffort.wire,
+                    ),
+                  );
+                }),
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),

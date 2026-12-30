@@ -11,6 +11,7 @@ import '../widgets/code_block.dart';
 import '../widgets/common.dart';
 import '../widgets/mew_dropdown.dart';
 import '../widgets/motion.dart';
+import 'work_composer.dart';
 import 'work_subagent_view.dart';
 import 'work_tool_cards.dart';
 
@@ -84,18 +85,41 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
     }
   }
 
+  WorkCodingEngine _activeEngine() {
+    final sessionEngineId = widget.controller?.session.engineId ?? '';
+    return sessionEngineId.isNotEmpty
+        ? WorkCodingEngine.resolve(sessionEngineId)
+        : (widget.work.activeNode?.codingEngine ?? WorkCodingEngine.codex);
+  }
+
   Future<void> _setExecutionTier(WorkExecutionTier tier) async {
     FocusManager.instance.primaryFocus?.unfocus();
+    final engine = _activeEngine();
     final ctrl = widget.controller;
     if (ctrl != null) {
+      if (engine.supportsMultiAgentSwitch) {
+        final preservedEffort = WorkReasoningEffort.displayEffortForEngine(
+          ctrl.session.reasoningEffort,
+          tier,
+          engine.id,
+        );
+        await ctrl.updateReasoningEffortAndTier(
+          reasoningEffort: preservedEffort,
+          executionTier: tier,
+          syncEffort: ctrl.session.reasoningEffort.isUltra,
+        );
+        return;
+      }
       await ctrl.updateExecutionTier(tier);
       return;
     }
     final node = widget.work.activeNode;
     if (node != null) {
-      final syncedEffort = tier == WorkExecutionTier.ultra
-          ? WorkReasoningEffort.ultra
-          : (node.defaultReasoningEffort.isUltra ? WorkReasoningEffort.high : node.defaultReasoningEffort);
+      final syncedEffort = engine.supportsMultiAgentSwitch
+          ? WorkReasoningEffort.displayEffortForEngine(node.defaultReasoningEffort, tier, engine.id)
+          : (tier == WorkExecutionTier.ultra
+                ? WorkReasoningEffort.ultra
+                : (node.defaultReasoningEffort.isUltra ? WorkReasoningEffort.high : node.defaultReasoningEffort));
       await widget.work.saveNode(node.copyWith(defaultExecutionTier: tier, defaultReasoningEffort: syncedEffort));
     }
   }
@@ -183,7 +207,34 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
           final mew = MewThemeColors.of(context);
           final settings = context.watch<SettingsStore>().value;
           final activeNode = widget.work.activeNode;
+          final activeEngine = _activeEngine();
           final tier = ctrl?.session.executionTier ?? activeNode?.defaultExecutionTier ?? WorkExecutionTier.standard;
+          final activeModelRef = ctrl?.session.modelRef.trim().isNotEmpty == true
+              ? ctrl!.session.modelRef
+              : (activeNode?.defaultModelRef ?? '');
+          final modelSpec = resolveWorkModelReasoningSpec(
+            settings: settings,
+            modelRef: activeModelRef,
+            syncStatus: activeNode == null ? null : widget.work.syncStatusFor(activeNode.id),
+            syncedProviderIds: activeNode == null ? null : settings.work.syncedProvidersFor(activeNode.id).toSet(),
+          );
+          final availableEfforts = WorkReasoningEffort.availableEffortsFor(
+            engineId: activeEngine.id,
+            modelId: modelSpec.modelId,
+            modelDisplayName: modelSpec.displayName,
+            configuredModelLevels: modelSpec.reasoningLevels,
+          );
+          final clampedSpawnEffort = availableEfforts.contains(_spawnEffort)
+              ? _spawnEffort
+              : (availableEfforts.contains(WorkReasoningEffort.high)
+                    ? WorkReasoningEffort.high
+                    : availableEfforts.last);
+          final multiAgentTitle = activeEngine.supportsMultiAgentSwitch
+              ? activeEngine.multiAgentModeName
+              : t('✦ Ultra 多智能体协作', '✦ Ultra Multi-Agent');
+          final multiAgentSubtitle = activeEngine.supportsMultiAgentSwitch
+              ? activeEngine.multiAgentSubtitle(zh: I18n.isZh)
+              : t('并行规划 / 编码 / 验证', 'Parallel plan / code / verify');
           final agents = sortWorkAgentsForDisplay(
             ctrl?.agents ?? const <WorkAgentInfo>[],
             currentSessionId: ctrl?.session.id,
@@ -274,7 +325,9 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
                               Text(
-                                t('协作执行档位', 'Execution Tier'),
+                                activeEngine.supportsMultiAgentSwitch
+                                    ? '${activeEngine.multiAgentModeName} · ${t('多智能体协作', 'Multi-Agent')}'
+                                    : t('协作执行档位', 'Execution Tier'),
                                 style: theme.textTheme.labelLarge?.copyWith(fontWeight: FontWeight.w700),
                               ),
                               _CountBadge(activeCount: runningAgents.length, totalCount: agents.length),
@@ -300,8 +353,8 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                                   key: const ValueKey('agents-tier-ultra'),
                                   selected: tier == WorkExecutionTier.ultra,
                                   icon: Icons.auto_awesome_rounded,
-                                  title: t('✦ Ultra 多智能体协作', '✦ Ultra Multi-Agent'),
-                                  subtitle: t('并行规划 / 编码 / 验证', 'Parallel plan / code / verify'),
+                                  title: multiAgentTitle,
+                                  subtitle: multiAgentSubtitle,
                                   accent: const Color(0xFFB35F2C),
                                   onTap: () => unawaited(_setExecutionTier(WorkExecutionTier.ultra)),
                                 ),
@@ -393,8 +446,8 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                             MewDropdownField<WorkReasoningEffort>(
                               key: const ValueKey('agents-spawn-effort'),
                               labelText: t('思考强度', 'Reasoning Effort'),
-                              value: _spawnEffort,
-                              options: _effortOptions(),
+                              value: clampedSpawnEffort,
+                              options: _effortOptions(availableEfforts),
                               onChanged: (effort) => setState(() => _spawnEffort = effort),
                             ),
                             const SizedBox(height: 10),
@@ -442,10 +495,15 @@ class _AgentsInspectorSheetState extends State<_AgentsInspectorSheet> {
                       EmptyState(
                         icon: Icons.groups_outlined,
                         title: t('当前对话尚未调用子智能体', 'No sub-agents invoked in this conversation'),
-                        subtitle: t(
-                          '切换至 Ultra 多智能体协作档位或点击上方「派发子智能体」并行推进任务。',
-                          'Switch to Ultra mode or spawn a sub-agent to run tasks in parallel.',
-                        ),
+                        subtitle: activeEngine.supportsMultiAgentSwitch
+                            ? t(
+                                '开启 ${activeEngine.multiAgentModeName} 或点击上方「派发子智能体」并行推进任务。',
+                                'Enable ${activeEngine.multiAgentModeName} or spawn a sub-agent to run tasks in parallel.',
+                              )
+                            : t(
+                                '切换至 Ultra 多智能体协作档位或点击上方「派发子智能体」并行推进任务。',
+                                'Switch to Ultra mode or spawn a sub-agent to run tasks in parallel.',
+                              ),
                       )
                     else ...[
                       if (runningAgents.isNotEmpty) ...[
@@ -935,8 +993,8 @@ List<MewDropdownOption<String>> _roleOptions() => const [
   MewDropdownOption(value: 'subagent', label: 'Subagent', icon: Icons.smart_toy_outlined),
 ];
 
-List<MewDropdownOption<WorkReasoningEffort>> _effortOptions() => [
-  for (final effort in WorkReasoningEffort.values)
+List<MewDropdownOption<WorkReasoningEffort>> _effortOptions(List<WorkReasoningEffort> efforts) => [
+  for (final effort in efforts)
     MewDropdownOption(
       value: effort,
       label: effort.label,

@@ -3510,6 +3510,7 @@ String? _effortBadgeLabel(String raw) {
     'high' => WorkReasoningEffort.high.label,
     'xhigh' || 'x_high' || 'x-high' || 'very_high' || 'very-high' => WorkReasoningEffort.xhigh.label,
     'max' => WorkReasoningEffort.max.label,
+    'persistent' || 'persist' => WorkReasoningEffort.persistent.label,
     'ultra' => WorkReasoningEffort.ultra.label,
     _ => trimmed,
   };

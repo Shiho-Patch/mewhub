@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/i18n.dart';
 import '../../core/util.dart';
+import '../../data/settings.dart';
 import '../../work/work.dart';
 import '../theme.dart';
 import '../widgets/desktop_layout.dart';
@@ -57,7 +59,8 @@ class _ActiveToken {
 /// Floating MewHub-styled work composer supporting multi-line task prompts,
 /// agent native slash command palette (`Actions`), `@file` and `$skill`
 /// autocomplete palettes, attachment chips, anchored [MewDropdownButton]
-/// unified 6-level reasoning effort (`Low`..`✦ Ultra`), model picker, unified
+/// engine- and model-adapted reasoning efforts (with `UltraCode` multi-agent
+/// footer switch for Claude Code / OpenCode), model picker, unified
 /// send button, floating [WorkCloudQueueBar] for queued turns, and dashed
 /// offline outbox queue cards (`work_outbox`).
 class WorkComposer extends StatefulWidget {
@@ -67,6 +70,9 @@ class WorkComposer extends StatefulWidget {
     required this.isOnline,
     this.approvalPolicy = WorkApprovalPolicy.ask,
     required this.modelLabel,
+    this.modelId = '',
+    this.modelDisplayName = '',
+    this.configuredModelLevels,
     required this.onSend,
     this.onSteer,
     this.onKillSwitch,
@@ -112,6 +118,9 @@ class WorkComposer extends StatefulWidget {
   final bool isOnline;
   final WorkApprovalPolicy approvalPolicy;
   final String modelLabel;
+  final String modelId;
+  final String modelDisplayName;
+  final List<String>? configuredModelLevels;
   final String engineLabel;
   final String engineId;
   final Future<void> Function(String text) onSend;
@@ -194,6 +203,9 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
   int _activeMentionIndex = 0;
   int _activeSkillIndex = 0;
   String _lastText = '';
+  late final ValueNotifier<bool> _multiAgentNotifier = ValueNotifier<bool>(
+    widget.executionTier == WorkExecutionTier.ultra,
+  );
 
   @override
   void initState() {
@@ -232,6 +244,10 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     if (oldWidget.engineId != widget.engineId) {
       _activeSlashIndex = 0;
     }
+    final nextMultiAgent = widget.executionTier == WorkExecutionTier.ultra;
+    if (_multiAgentNotifier.value != nextMultiAgent) {
+      _multiAgentNotifier.value = nextMultiAgent;
+    }
     if (widget.cloudQueue.length <= 1 && _queueExpanded) {
       _queueExpanded = false;
     }
@@ -248,6 +264,7 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     _focus.removeListener(_onFocusChanged);
     _text.dispose();
     _focus.dispose();
+    _multiAgentNotifier.dispose();
     _paletteCurve.dispose();
     _paletteAnimCtrl.dispose();
     super.dispose();
@@ -715,8 +732,8 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     }
   }
 
-  List<MewDropdownOption<WorkReasoningEffort>> _reasoningOptions() => [
-    for (final effort in WorkReasoningEffort.values)
+  List<MewDropdownOption<WorkReasoningEffort>> _reasoningOptions(List<WorkReasoningEffort> efforts) => [
+    for (final effort in efforts)
       MewDropdownOption(
         value: effort,
         label: effort.label,
@@ -725,6 +742,16 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
         accentColor: effort.isUltra ? _kUltraAccent : null,
       ),
   ];
+
+  void _toggleMultiAgent(bool enabled, WorkReasoningEffort displayEffort) {
+    final nextTier = enabled ? WorkExecutionTier.ultra : WorkExecutionTier.standard;
+    _multiAgentNotifier.value = enabled;
+    if (widget.onReasoningAndTierChanged != null) {
+      widget.onReasoningAndTierChanged!(displayEffort, nextTier);
+    } else {
+      widget.onExecutionTierChanged?.call(nextTier);
+    }
+  }
 
   bool get _isCodexOnlyPsQuery {
     final query = _activeSlashQuery;
@@ -844,8 +871,30 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
     final dark = theme.brightness == Brightness.dark;
     final focused = _focus.hasFocus;
     final reduceMotion = MewMotion.reduceMotion(context);
-    final effectiveEffort = WorkReasoningEffort.effective(widget.reasoningEffort, widget.executionTier);
-    final isUltra = effectiveEffort.isUltra;
+    final engine = WorkCodingEngine.resolve(widget.engineId);
+    final availableEfforts = WorkReasoningEffort.availableEffortsFor(
+      engineId: widget.engineId,
+      modelId: widget.modelId,
+      modelDisplayName: widget.modelDisplayName,
+      configuredModelLevels: widget.configuredModelLevels,
+    );
+    final displayEffort = WorkReasoningEffort.displayEffortForEngine(
+      widget.reasoningEffort,
+      widget.executionTier,
+      widget.engineId,
+    );
+    final isMultiAgentActive = engine.supportsMultiAgentSwitch && widget.executionTier == WorkExecutionTier.ultra;
+    final isUltraAccent = displayEffort.isUltra || isMultiAgentActive;
+    final effortTriggerLabel = isMultiAgentActive
+        ? '✦ ${displayEffort.label} · ${engine.multiAgentModeName}'
+        : (availableEfforts.contains(displayEffort) ? null : displayEffort.label);
+    final canEditEffort =
+        widget.onReasoningAndTierChanged != null ||
+        widget.onReasoningChanged != null ||
+        widget.onExecutionTierChanged != null;
+    final canToggleMultiAgent =
+        engine.supportsMultiAgentSwitch &&
+        (widget.onReasoningAndTierChanged != null || widget.onExecutionTierChanged != null);
     final slashCommands = _slashCommands;
     final showCodexOnlyPsHint = _isCodexOnlyPsQuery;
     final paletteOpen = !showCodexOnlyPsHint && slashCommands.isNotEmpty;
@@ -958,32 +1007,50 @@ class WorkComposerState extends State<WorkComposer> with SingleTickerProviderSta
                         ),
                       ],
                       const SizedBox(width: 6),
-                      MewDropdownButton<WorkReasoningEffort>(
-                        key: const ValueKey('work-composer-reasoning'),
-                        value: effectiveEffort,
-                        options: _reasoningOptions(),
-                        compact: true,
-                        leadingIcon: isUltra ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
-                        tint: isUltra ? _kUltraAccent : scheme.tertiary,
-                        title: null,
-                        maxPopoverWidth: 268,
-                        onChanged:
-                            (widget.onReasoningAndTierChanged == null &&
-                                widget.onReasoningChanged == null &&
-                                widget.onExecutionTierChanged == null)
-                            ? null
-                            : (effort) {
-                                final tier = effort.impliedExecutionTier;
-                                if (widget.onReasoningAndTierChanged != null) {
-                                  widget.onReasoningAndTierChanged!(effort, tier);
-                                } else {
-                                  widget.onReasoningChanged?.call(effort);
-                                  widget.onExecutionTierChanged?.call(tier);
-                                }
-                              },
+                      Flexible(
+                        flex: 3,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: isMultiAgentActive ? 172 : 148),
+                          child: MewDropdownButton<WorkReasoningEffort>(
+                            key: const ValueKey('work-composer-reasoning'),
+                            value: displayEffort,
+                            options: _reasoningOptions(availableEfforts),
+                            compact: true,
+                            leadingIcon: isUltraAccent ? Icons.auto_awesome_rounded : Icons.psychology_outlined,
+                            labelOverride: effortTriggerLabel,
+                            tint: isUltraAccent ? _kUltraAccent : scheme.tertiary,
+                            title: null,
+                            maxPopoverWidth: engine.supportsMultiAgentSwitch ? 288 : 268,
+                            footer: canToggleMultiAgent
+                                ? WorkMultiAgentFooterSwitch(
+                                    key: const ValueKey('work-composer-ultracode-switch'),
+                                    value: widget.executionTier == WorkExecutionTier.ultra,
+                                    valueListenable: _multiAgentNotifier,
+                                    engine: engine,
+                                    onChanged: (enabled) => _toggleMultiAgent(enabled, displayEffort),
+                                  )
+                                : null,
+                            onChanged: !canEditEffort
+                                ? null
+                                : (effort) {
+                                    final nextTier = engine.supportsMultiAgentSwitch
+                                        ? widget.executionTier
+                                        : effort.impliedExecutionTier;
+                                    if (widget.onReasoningAndTierChanged != null) {
+                                      widget.onReasoningAndTierChanged!(effort, nextTier);
+                                    } else {
+                                      widget.onReasoningChanged?.call(effort);
+                                      if (!engine.supportsMultiAgentSwitch) {
+                                        widget.onExecutionTierChanged?.call(nextTier);
+                                      }
+                                    }
+                                  },
+                          ),
+                        ),
                       ),
                       const SizedBox(width: 6),
                       Flexible(
+                        flex: 2,
                         child: _CompactChip(
                           key: const ValueKey('work-composer-model'),
                           icon: Icons.auto_awesome_rounded,
@@ -1889,6 +1956,297 @@ class _DashedBorderPainter extends CustomPainter {
 }
 
 const Color _kUltraAccent = Color(0xFFB35F2C);
+
+/// Resolves the active work model's identifier, display name, and configured
+/// thinking intensity levels from synced node inventory and authorized local
+/// providers.
+({String modelId, String displayName, List<String>? reasoningLevels}) resolveWorkModelReasoningSpec({
+  required AppSettings settings,
+  required String modelRef,
+  WorkVaultSyncStatus? syncStatus,
+  Set<String>? syncedProviderIds,
+}) {
+  final trimmed = modelRef.trim();
+  if (trimmed.isEmpty) {
+    return (modelId: '', displayName: '', reasoningLevels: null);
+  }
+  final slash = trimmed.indexOf('/');
+  final refProviderId = (slash > 0 && slash < trimmed.length - 1) ? trimmed.substring(0, slash) : '';
+  final refModelId = (slash > 0 && slash < trimmed.length - 1) ? trimmed.substring(slash + 1) : trimmed;
+
+  WorkVaultModelSummary? matchedRemote;
+  if (syncStatus != null && syncStatus.providers.isNotEmpty) {
+    WorkVaultModelSummary? matchInInventory(WorkVaultProviderInventory inv) {
+      for (final entry in inv.modelEntries) {
+        final eid = entry.id.trim();
+        final elocal = entry.localId.trim();
+        if (eid == refModelId || elocal == refModelId || eid == trimmed || elocal == trimmed) {
+          return entry;
+        }
+      }
+      return null;
+    }
+
+    if (refProviderId.isNotEmpty) {
+      for (final inv in syncStatus.providers) {
+        if (inv.id == refProviderId || inv.aliasIds.contains(refProviderId)) {
+          matchedRemote = matchInInventory(inv);
+          if (matchedRemote != null) break;
+        }
+      }
+    }
+    if (matchedRemote == null) {
+      for (final inv in syncStatus.providers) {
+        matchedRemote = matchInInventory(inv);
+        if (matchedRemote != null) break;
+      }
+    }
+  }
+
+  if (matchedRemote != null && matchedRemote.reasoningLevels.isNotEmpty) {
+    return (
+      modelId: matchedRemote.id.trim().isNotEmpty ? matchedRemote.id.trim() : refModelId,
+      displayName: matchedRemote.displayName.trim(),
+      reasoningLevels: matchedRemote.reasoningLevels,
+    );
+  }
+
+  final localId = resolveLocalModelId(settings, trimmed);
+  if (localId != null) {
+    final found = settings.findModel(localId);
+    if (found != null &&
+        (syncedProviderIds == null || syncedProviderIds.isEmpty || syncedProviderIds.contains(found.provider.id))) {
+      return (
+        modelId: found.model.modelId,
+        displayName: found.model.displayName,
+        reasoningLevels: found.model.effectiveReasoningLevels.map((e) => e.name).toList(),
+      );
+    }
+  }
+
+  if (matchedRemote != null) {
+    return (
+      modelId: matchedRemote.id.trim().isNotEmpty ? matchedRemote.id.trim() : refModelId,
+      displayName: matchedRemote.displayName.trim(),
+      reasoningLevels: null,
+    );
+  }
+
+  return (modelId: refModelId, displayName: '', reasoningLevels: null);
+}
+
+/// Sleek animated `UltraCode` multi-agent switch rendered in the footer of the
+/// reasoning effort dropdown for Claude Code and OpenCode.
+class WorkMultiAgentFooterSwitch extends StatefulWidget {
+  const WorkMultiAgentFooterSwitch({
+    super.key,
+    required this.value,
+    this.valueListenable,
+    required this.engine,
+    required this.onChanged,
+  });
+
+  final bool value;
+  final ValueListenable<bool>? valueListenable;
+  final WorkCodingEngine engine;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  State<WorkMultiAgentFooterSwitch> createState() => _WorkMultiAgentFooterSwitchState();
+}
+
+class _WorkMultiAgentFooterSwitchState extends State<WorkMultiAgentFooterSwitch> {
+  late bool _localValue = widget.value;
+
+  @override
+  void didUpdateWidget(covariant WorkMultiAgentFooterSwitch oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.value != widget.value) {
+      _localValue = widget.value;
+    }
+  }
+
+  void _toggle(bool current) {
+    final next = !current;
+    unawaited(HapticFeedback.selectionClick());
+    if (widget.valueListenable == null) {
+      setState(() => _localValue = next);
+    }
+    widget.onChanged(next);
+  }
+
+  Widget _buildCard(BuildContext context, bool enabled) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final reduceMotion = MewMotion.reduceMotion(context);
+    final duration = MewMotion.duration(context, MewMotion.fast);
+    final accent = _kUltraAccent;
+    final badgeLabel = widget.engine.isOpenCode ? 'OPENCODE SWARM' : 'MULTI-AGENT';
+    final titleColor = enabled ? (dark ? const Color(0xFFF3B588) : accent) : scheme.onSurface;
+    final badgeBg = enabled
+        ? accent.withValues(alpha: dark ? 0.28 : 0.16)
+        : scheme.surfaceContainerHigh.withValues(alpha: dark ? 0.80 : 0.90);
+    final badgeFg = enabled ? (dark ? const Color(0xFFF6C6A1) : accent) : scheme.onSurfaceVariant;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 7, 8, 8),
+      child: Semantics(
+        button: true,
+        toggled: enabled,
+        label: '${widget.engine.multiAgentModeName} $badgeLabel',
+        child: MewPressScale(
+          scale: 0.975,
+          haptic: false,
+          onTap: () => _toggle(enabled),
+          child: MewAnimatedSurface(
+            duration: MewMotion.fast,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            color: enabled
+                ? accent.withValues(alpha: dark ? 0.22 : 0.11)
+                : mew.cardSurface.withValues(alpha: dark ? 0.65 : 0.85),
+            borderColor: enabled
+                ? accent.withValues(alpha: dark ? 0.62 : 0.45)
+                : mew.cardBorder.withValues(alpha: 0.80),
+            borderWidth: enabled ? 1.0 : 0.8,
+            borderRadius: MewRadius.rSm,
+            boxShadow: (enabled && !reduceMotion)
+                ? [
+                    BoxShadow(
+                      color: accent.withValues(alpha: dark ? 0.22 : 0.14),
+                      blurRadius: 10,
+                      offset: const Offset(0, 2),
+                    ),
+                  ]
+                : null,
+            child: Row(
+              children: [
+                AnimatedContainer(
+                  duration: duration,
+                  curve: MewMotion.decelerate,
+                  width: 28,
+                  height: 28,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: enabled
+                        ? accent.withValues(alpha: dark ? 0.28 : 0.18)
+                        : scheme.surfaceContainerHigh.withValues(alpha: 0.85),
+                  ),
+                  child: Icon(
+                    enabled ? Icons.auto_awesome_rounded : Icons.hub_outlined,
+                    size: 15,
+                    color: enabled ? accent : scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 9),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Text(
+                            widget.engine.multiAgentModeName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: theme.textTheme.labelLarge?.copyWith(
+                              fontSize: 12.8,
+                              fontWeight: FontWeight.w700,
+                              color: titleColor,
+                              height: 1.15,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: AnimatedContainer(
+                              duration: duration,
+                              curve: MewMotion.decelerate,
+                              padding: const EdgeInsets.symmetric(horizontal: 5.5, vertical: 1.5),
+                              decoration: BoxDecoration(color: badgeBg, borderRadius: MewRadius.rPill),
+                              child: Text(
+                                badgeLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  fontSize: 8.6,
+                                  fontWeight: FontWeight.w800,
+                                  letterSpacing: 0.35,
+                                  color: badgeFg,
+                                  height: 1.15,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        widget.engine.multiAgentSubtitle(zh: I18n.isZh),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          fontSize: 10.6,
+                          color: scheme.onSurfaceVariant,
+                          height: 1.2,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                AnimatedContainer(
+                  duration: duration,
+                  curve: MewMotion.decelerate,
+                  width: 38,
+                  height: 22,
+                  padding: const EdgeInsets.all(2.5),
+                  decoration: BoxDecoration(
+                    borderRadius: MewRadius.rPill,
+                    color: enabled ? accent : scheme.onSurfaceVariant.withValues(alpha: dark ? 0.34 : 0.22),
+                  ),
+                  child: AnimatedAlign(
+                    duration: duration,
+                    curve: MewMotion.decelerate,
+                    alignment: enabled ? Alignment.centerRight : Alignment.centerLeft,
+                    child: Container(
+                      width: 17,
+                      height: 17,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: Colors.white,
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withValues(alpha: 0.16),
+                            blurRadius: 3,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final listenable = widget.valueListenable;
+    if (listenable == null) {
+      return _buildCard(context, _localValue);
+    }
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      builder: (context, enabled, _) => _buildCard(context, enabled),
+    );
+  }
+}
 
 class _SlashToggleButton extends StatelessWidget {
   const _SlashToggleButton({super.key, required this.active, required this.onTap});

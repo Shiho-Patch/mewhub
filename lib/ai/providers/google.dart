@@ -244,11 +244,12 @@ class GoogleProvider extends AiProvider {
       final l = switch (level) {
         ReasoningLevel.low => 'low',
         ReasoningLevel.medium => 'medium',
-        _ => 'high',
+        ReasoningLevel.high || ReasoningLevel.xhigh || ReasoningLevel.max || ReasoningLevel.persistent => 'high',
+        ReasoningLevel.off || ReasoningLevel.auto => 'high',
       };
       return {'thinkingLevel': l, 'includeThoughts': true};
     }
-    return {'thinkingBudget': level.budget, 'includeThoughts': true};
+    return {'thinkingBudget': level == ReasoningLevel.persistent ? 24576 : level.budget, 'includeThoughts': true};
   }
 
   Future<List<Map<String, dynamic>>> _buildContents(List<ChatMessage> messages, ModelConfig model) async {

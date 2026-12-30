@@ -25,16 +25,18 @@ enum ReasoningLevel {
   medium(4096, 'medium'),
   high(16384, 'high'),
   xhigh(24576, 'xhigh'),
-  max(32768, 'max');
+  max(32768, 'max'),
+  persistent(65536, 'persistent');
 
   const ReasoningLevel(this.budget, this.effort);
   final int budget;
   final String effort;
 
   /// Capitalised effort for labels in the UI: Auto, Low, Medium, High,
-  /// XHigh, Max. [effort] stays lowercase because it is the API value.
+  /// XHigh, Max, Persistent. [effort] stays lowercase because it is the API value.
   String get displayName => switch (this) {
     xhigh => 'XHigh',
+    persistent => 'Persistent',
     _ => '${effort[0].toUpperCase()}${effort.substring(1)}',
   };
 
@@ -42,7 +44,7 @@ enum ReasoningLevel {
 
   /// Levels offered in the UI, weakest to strongest. [off] is internal only
   /// (background helpers such as title generation).
-  static const selectable = [auto, low, medium, high, xhigh, max];
+  static const selectable = [auto, low, medium, high, xhigh, max, persistent];
 
   /// Old settings may still hold [off]; the UI no longer offers it.
   static ReasoningLevel fromName(Object? name) {
@@ -53,31 +55,52 @@ enum ReasoningLevel {
   }
 }
 
+const Set<ReasoningLevel> kConfigurableReasoningLevels = {
+  ReasoningLevel.low,
+  ReasoningLevel.medium,
+  ReasoningLevel.high,
+  ReasoningLevel.xhigh,
+  ReasoningLevel.max,
+  ReasoningLevel.persistent,
+};
+
+const Set<ReasoningLevel> kDefaultModelReasoningLevels = {
+  ReasoningLevel.low,
+  ReasoningLevel.medium,
+  ReasoningLevel.high,
+  ReasoningLevel.xhigh,
+};
+
+bool isGptModelName(String modelId, [String displayName = '']) =>
+    modelId.toLowerCase().contains('gpt') || displayName.toLowerCase().contains('gpt');
+
 /// `reasoning.effort` / `reasoning_effort` for OpenAI-style models.
 /// Older GPT models reject `xhigh` / `max`, so those step down to the
 /// strongest level the model family is known to accept.
 String openAiEffort(String modelId, ReasoningLevel level) {
-  if (level != ReasoningLevel.xhigh && level != ReasoningLevel.max) return level.effort;
+  final effective = level == ReasoningLevel.persistent ? ReasoningLevel.max : level;
+  if (effective != ReasoningLevel.xhigh && effective != ReasoningLevel.max) return effective.effort;
   final id = modelId.toLowerCase();
-  if (id.contains('claude')) return anthropicEffort(modelId, level);
+  if (id.contains('claude')) return anthropicEffort(modelId, effective);
   final m = RegExp(r'gpt-(\d+)(?:\.(\d+))?').firstMatch(id);
   if (m == null) return 'high';
   final v = int.parse(m.group(1)!) * 100 + int.parse(m.group(2) ?? '0');
   final xhigh = v >= 502 || id.contains('codex-max');
   final max = v >= 506;
-  if (level == ReasoningLevel.max && max) return 'max';
+  if (effective == ReasoningLevel.max && max) return 'max';
   return xhigh ? 'xhigh' : 'high';
 }
 
 /// `output_config.effort` for Claude. Opus 4.5 has neither `xhigh` nor `max`;
 /// Opus / Sonnet 4.6 have `max` but not `xhigh`.
 String anthropicEffort(String modelId, ReasoningLevel level) {
+  final effective = level == ReasoningLevel.persistent ? ReasoningLevel.max : level;
   final id = modelId.toLowerCase();
   if (RegExp(r'(opus|sonnet)-4-5').hasMatch(id)) {
-    return level.index > ReasoningLevel.high.index ? 'high' : level.effort;
+    return effective.index > ReasoningLevel.high.index ? 'high' : effective.effort;
   }
-  if (level == ReasoningLevel.xhigh && RegExp(r'(opus|sonnet)-4-6').hasMatch(id)) return 'high';
-  return level.effort;
+  if (effective == ReasoningLevel.xhigh && RegExp(r'(opus|sonnet)-4-6').hasMatch(id)) return 'high';
+  return effective.effort;
 }
 
 class KeyValue {
@@ -121,8 +144,12 @@ class ModelConfig {
     this.headers = const [],
     this.bodies = const [],
     this.contextLength = 128000,
+    Set<ReasoningLevel>? reasoningLevels,
   }) : id = id ?? newId(),
-       displayName = (displayName == null || displayName.isEmpty) ? modelId : displayName;
+       displayName = (displayName == null || displayName.isEmpty) ? modelId : displayName,
+       reasoningLevels = (reasoningLevels == null || reasoningLevels.isEmpty)
+           ? kDefaultModelReasoningLevels
+           : Set.unmodifiable(reasoningLevels);
 
   final String id;
   final String modelId;
@@ -135,11 +162,47 @@ class ModelConfig {
   final List<KeyValue> headers;
   final List<CustomBody> bodies;
   final int contextLength;
+  final Set<ReasoningLevel> reasoningLevels;
 
   bool get vision => input.contains(Modality.image);
   bool get tools => abilities.contains(ModelAbility.tool);
   bool get reasoning => abilities.contains(ModelAbility.reasoning);
   bool get imageOutput => output.contains(Modality.image);
+  bool get isGptModel => isGptModelName(modelId, displayName);
+
+  List<ReasoningLevel> get configurableReasoningOptions => [
+    ReasoningLevel.low,
+    ReasoningLevel.medium,
+    ReasoningLevel.high,
+    ReasoningLevel.xhigh,
+    ReasoningLevel.max,
+    if (isGptModel) ReasoningLevel.persistent,
+  ];
+
+  List<ReasoningLevel> get effectiveReasoningLevels {
+    final allowed = configurableReasoningOptions;
+    final filtered = [
+      for (final level in allowed)
+        if (reasoningLevels.contains(level)) level,
+    ];
+    return filtered.isEmpty
+        ? const [ReasoningLevel.low, ReasoningLevel.medium, ReasoningLevel.high, ReasoningLevel.xhigh]
+        : filtered;
+  }
+
+  List<ReasoningLevel> get selectableReasoningLevels => [ReasoningLevel.auto, ...effectiveReasoningLevels];
+
+  ReasoningLevel clampReasoningLevel(ReasoningLevel current) {
+    if (!reasoning) return current;
+    if (current == ReasoningLevel.off || current == ReasoningLevel.auto) return ReasoningLevel.auto;
+    final levels = effectiveReasoningLevels;
+    if (levels.contains(current)) return current;
+    ReasoningLevel? best;
+    for (final level in levels) {
+      if (level.index <= current.index) best = level;
+    }
+    return best ?? levels.last;
+  }
 
   ModelConfig copyWith({
     String? modelId,
@@ -152,6 +215,7 @@ class ModelConfig {
     List<KeyValue>? headers,
     List<CustomBody>? bodies,
     int? contextLength,
+    Set<ReasoningLevel>? reasoningLevels,
   }) => ModelConfig(
     id: id,
     modelId: modelId ?? this.modelId,
@@ -164,6 +228,7 @@ class ModelConfig {
     headers: headers ?? this.headers,
     bodies: bodies ?? this.bodies,
     contextLength: contextLength ?? this.contextLength,
+    reasoningLevels: reasoningLevels ?? this.reasoningLevels,
   );
 
   factory ModelConfig.fromJson(Map<String, dynamic> j) => ModelConfig(
@@ -178,6 +243,9 @@ class ModelConfig {
     headers: mapList(j['headers'], KeyValue.fromJson),
     bodies: mapList(j['bodies'], CustomBody.fromJson),
     contextLength: asInt(j['contextLength'], 128000),
+    reasoningLevels: j['reasoningLevels'] == null
+        ? kDefaultModelReasoningLevels
+        : enumSet(ReasoningLevel.values, j['reasoningLevels']),
   );
 
   Map<String, dynamic> toJson() => {
@@ -192,6 +260,7 @@ class ModelConfig {
     'headers': headers.map((e) => e.toJson()).toList(),
     'bodies': bodies.map((e) => e.toJson()).toList(),
     'contextLength': contextLength,
+    'reasoningLevels': effectiveReasoningLevels.map((e) => e.name).toList(),
   };
 }
 

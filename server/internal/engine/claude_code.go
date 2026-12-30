@@ -149,6 +149,7 @@ func (w *claudeCodeWorker) SetApprovalPolicy(policy string) {
 	norm := NormalizeApprovalPolicy(policy)
 	w.mu.Lock()
 	w.cfg.ApprovalPolicy = norm
+	ultraCode := isClaudeUltraCodeMode(w.cfg.ExecutionTier, w.cfg.ReasoningEffort)
 	turn := w.activeTurn
 	w.mu.Unlock()
 	if turn != nil {
@@ -156,7 +157,7 @@ func (w *claudeCodeWorker) SetApprovalPolicy(policy string) {
 	}
 	w.fileMu.Lock()
 	_ = writeClaudeSettingsJSON(w.configDir, norm)
-	_ = writeDefaultClaudeMD(w.configDir, norm)
+	_ = writeDefaultClaudeMD(w.configDir, norm, ultraCode)
 	w.fileMu.Unlock()
 }
 
@@ -255,17 +256,18 @@ func (a *claudePendingApproval) deliver(out claudeApprovalOutcome) bool {
 }
 
 type claudeToolMeta struct {
-	name       string
-	kind       string
-	isSubagent bool
-	isPlanTool bool
-	diffEntry  map[string]any
-	startedAt  time.Time
-	agentName  string
-	agentRole  string
-	prompt     string
-	summary    string
-	model      string
+	name          string
+	kind          string
+	isSubagent    bool
+	isPlanTool    bool
+	parentAgentID string
+	diffEntry     map[string]any
+	startedAt     time.Time
+	agentName     string
+	agentRole     string
+	prompt        string
+	summary       string
+	model         string
 }
 
 type claudeStreamState struct {
@@ -360,13 +362,56 @@ type claudeTurnOptions struct {
 	suppressCompactNotice bool
 }
 
+func isClaudeUltraCodeMode(executionTier, reasoningEffort string) bool {
+	return NormalizeExecutionTier(executionTier) == "ultra" || IsUltraEffort(reasoningEffort)
+}
+
+func mapClaudeEffortFlag(effort string) string {
+	switch NormalizeReasoningEffort(effort) {
+	case "":
+		return ""
+	case "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh":
+		return "xhigh"
+	case "max", "persistent", "ultra":
+		return "max"
+	default:
+		return ""
+	}
+}
+
+func ultraCodeAgentsJSON() string {
+	agents := map[string]map[string]string{
+		"architect": {
+			"description": "Analyzes codebase structure, constraints, and risks to design minimal implementation plans.",
+			"prompt":      "Inspect the relevant files and produce a concise, concrete implementation plan noting invariants, edge cases, and verification steps. Do not modify files.",
+		},
+		"implementer": {
+			"description": "Implements scoped code changes cleanly following existing repository conventions.",
+			"prompt":      "Apply minimal, idiomatic edits for the assigned subtask, preserving unrelated comments and behavior. Report exact files and symbols changed.",
+		},
+		"verifier": {
+			"description": "Independently verifies changes with tests, static checks, and careful diff review.",
+			"prompt":      "Inspect the changes for bugs, regressions, and missing edge cases, and run the relevant build, vet, and test commands. Report concise pass/fail findings.",
+		},
+	}
+	raw, _ := json.Marshal(agents)
+	return string(raw)
+}
+
 func (w *claudeCodeWorker) restoreEphemeralPolicyFiles() {
 	w.mu.Lock()
 	curPolicy := NormalizeApprovalPolicy(w.cfg.ApprovalPolicy)
+	ultraCode := isClaudeUltraCodeMode(w.cfg.ExecutionTier, w.cfg.ReasoningEffort)
 	w.mu.Unlock()
 	w.fileMu.Lock()
 	_ = writeClaudeSettingsJSON(w.configDir, curPolicy)
-	_ = writeDefaultClaudeMD(w.configDir, curPolicy)
+	_ = writeDefaultClaudeMD(w.configDir, curPolicy, ultraCode)
 	w.fileMu.Unlock()
 }
 
@@ -409,6 +454,8 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest,
 	}
 	w.mu.Lock()
 	curCfgPolicy := w.cfg.ApprovalPolicy
+	curCfgTier := w.cfg.ExecutionTier
+	curCfgEffort := w.cfg.ReasoningEffort
 	w.mu.Unlock()
 	effectivePolicy := NormalizeApprovalPolicy(firstNonEmpty(req.ApprovalPolicy, curCfgPolicy))
 	if !opts.ephemeralPolicy {
@@ -423,8 +470,10 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest,
 	}
 	effectiveEffort := strings.TrimSpace(req.ReasoningEffort)
 	if effectiveEffort == "" {
-		effectiveEffort = w.cfg.ReasoningEffort
+		effectiveEffort = curCfgEffort
 	}
+	effectiveTier := NormalizeExecutionTier(firstNonEmpty(req.ExecutionTier, curCfgTier))
+	ultraCodeMode := !opts.ephemeralPolicy && isClaudeUltraCodeMode(effectiveTier, effectiveEffort)
 
 	restoreIfEphemeral := func() {
 		if opts.ephemeralPolicy {
@@ -438,7 +487,7 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest,
 		restoreIfEphemeral()
 		return nil, err
 	}
-	if err := writeDefaultClaudeMD(w.configDir, effectivePolicy); err != nil {
+	if err := writeDefaultClaudeMD(w.configDir, effectivePolicy, ultraCodeMode); err != nil {
 		w.fileMu.Unlock()
 		restoreIfEphemeral()
 		return nil, err
@@ -456,11 +505,13 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest,
 	args := buildClaudeTurnArgs(claudeTurnArgOptions{
 		mcpPath:           w.mcpPath,
 		modelID:           effectiveModel,
+		effort:            effectiveEffort,
 		permMode:          cliPermMode,
 		resumeID:          resumeID,
 		forkFrom:          forkFrom,
 		useInteractiveAsk: useInteractiveAsk,
 		useStdinJSON:      useStdinJSON,
+		ultraCodeMode:     ultraCodeMode,
 		prompt:            req.Prompt,
 	})
 
@@ -532,18 +583,20 @@ func (w *claudeCodeWorker) startTurnInternal(_ context.Context, req TurnRequest,
 	}
 	w.emit(protocol.EventTurnStarted, turnID, "", startedPayload)
 
-	go w.runTurnLoop(runCtx, turn, req, opts, claudeBin, env, effectiveModel, cliPermMode, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
+	go w.runTurnLoop(runCtx, turn, req, opts, claudeBin, env, effectiveModel, effectiveEffort, ultraCodeMode, cliPermMode, resumeID, forkFrom, useInteractiveAsk, stdoutPipe, stderrPipe)
 	return turn, nil
 }
 
 type claudeTurnArgOptions struct {
 	mcpPath           string
 	modelID           string
+	effort            string
 	permMode          string
 	resumeID          string
 	forkFrom          string
 	useInteractiveAsk bool
 	useStdinJSON      bool
+	ultraCodeMode     bool
 	prompt            string
 }
 
@@ -559,6 +612,12 @@ func buildClaudeTurnArgs(opts claudeTurnArgOptions) []string {
 	}
 	if strings.TrimSpace(opts.modelID) != "" {
 		args = append(args, "--model", opts.modelID)
+	}
+	if mappedEffort := mapClaudeEffortFlag(opts.effort); mappedEffort != "" {
+		args = append(args, "--effort", mappedEffort)
+	}
+	if opts.ultraCodeMode {
+		args = append(args, "--forward-subagent-text", "--agents", ultraCodeAgentsJSON())
 	}
 	if strings.TrimSpace(opts.forkFrom) != "" {
 		args = append(args, "--resume", opts.forkFrom, "--fork-session")
@@ -684,6 +743,8 @@ func (w *claudeCodeWorker) runTurnLoop(
 	claudeBin string,
 	env []string,
 	effectiveModel string,
+	effectiveEffort string,
+	ultraCodeMode bool,
 	initialPermMode string,
 	resumeID string,
 	forkFrom string,
@@ -755,11 +816,13 @@ func (w *claudeCodeWorker) runTurnLoop(
 			fbArgs := buildClaudeTurnArgs(claudeTurnArgOptions{
 				mcpPath:           w.mcpPath,
 				modelID:           effectiveModel,
+				effort:            effectiveEffort,
 				permMode:          "acceptEdits",
 				resumeID:          resumeID,
 				forkFrom:          forkFrom,
 				useInteractiveAsk: true,
 				useStdinJSON:      true,
+				ultraCodeMode:     ultraCodeMode,
 				prompt:            req.Prompt,
 			})
 			fbCmd, fbStdin, fbStdout, fbStderr, fbErr := spawnClaudeCmd(runCtx, claudeBin, w.cfg.WorkspacePath, fbArgs, env, true)
@@ -822,11 +885,13 @@ func (w *claudeCodeWorker) runTurnLoop(
 			fbArgs := buildClaudeTurnArgs(claudeTurnArgOptions{
 				mcpPath:           w.mcpPath,
 				modelID:           effectiveModel,
+				effort:            effectiveEffort,
 				permMode:          "acceptEdits",
 				resumeID:          resumeID,
 				forkFrom:          forkFrom,
 				useInteractiveAsk: false,
 				useStdinJSON:      false,
+				ultraCodeMode:     ultraCodeMode,
 				prompt:            req.Prompt,
 			})
 			fbCmd, _, fbStdout, fbStderr, fbErr := spawnClaudeCmd(runCtx, claudeBin, w.cfg.WorkspacePath, fbArgs, env, false)
@@ -1048,6 +1113,10 @@ func (w *claudeCodeWorker) handleSystemEvent(turnID string, state *claudeStreamS
 }
 
 func (w *claudeCodeWorker) handleStreamEvent(turnID string, state *claudeStreamState, raw map[string]any) {
+	// Forwarded subagent stream deltas must not reset or duplicate the main assistant bubble.
+	if strings.TrimSpace(firstString(raw, "parent_tool_use_id")) != "" {
+		return
+	}
 	ev, ok := raw["event"].(map[string]any)
 	if !ok || ev == nil {
 		return
@@ -1131,6 +1200,47 @@ func (w *claudeCodeWorker) handleAssistantEvent(turnID string, state *claudeStre
 	if !ok {
 		return
 	}
+	if parentID := strings.TrimSpace(firstString(raw, "parent_tool_use_id")); parentID != "" {
+		now := time.Now().UnixMilli()
+		for _, rawBlock := range content {
+			block, ok := rawBlock.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch firstString(block, "type") {
+			case "text":
+				txt := strings.TrimSpace(firstString(block, "text"))
+				if txt == "" {
+					continue
+				}
+				preview, _ := truncateRunes(txt, claudeMaxToolOutRunes)
+				w.emit(protocol.EventAgentOutput, turnID, parentID, map[string]any{
+					"agent_id":       parentID,
+					"session_id":     w.cfg.SessionID,
+					"turn_id":        turnID,
+					"status":         "running",
+					"current_action": "responding",
+					"output_preview": preview,
+					"updated_at":     now,
+				})
+			case "thinking":
+				if strings.TrimSpace(firstString(block, "thinking", "text")) == "" {
+					continue
+				}
+				w.emit(protocol.EventAgentUpdated, turnID, parentID, map[string]any{
+					"agent_id":       parentID,
+					"session_id":     w.cfg.SessionID,
+					"turn_id":        turnID,
+					"status":         "running",
+					"current_action": "thinking",
+					"updated_at":     now,
+				})
+			case "tool_use":
+				w.handleToolUseBlockWithParent(turnID, state, block, parentID)
+			}
+		}
+		return
+	}
 	if state.msgSeq == 0 {
 		state.msgSeq = 1
 	}
@@ -1187,7 +1297,7 @@ func (w *claudeCodeWorker) handleAssistantEvent(turnID string, state *claudeStre
 			w.emit(protocol.EventReasoningCompleted, turnID, itemID, map[string]any{"text": txt})
 
 		case "tool_use":
-			w.handleToolUseBlock(turnID, state, block)
+			w.handleToolUseBlockWithParent(turnID, state, block, "")
 		}
 	}
 
@@ -1202,12 +1312,20 @@ func (w *claudeCodeWorker) handleAssistantEvent(turnID string, state *claudeStre
 }
 
 func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStreamState, block map[string]any) {
+	w.handleToolUseBlockWithParent(turnID, state, block, "")
+}
+
+func (w *claudeCodeWorker) handleToolUseBlockWithParent(turnID string, state *claudeStreamState, block map[string]any, parentToolUseID string) {
 	callID := firstString(block, "id")
 	if callID == "" {
 		callID = "tool_" + uuid.NewString()
 	}
 	toolName := firstString(block, "name")
 	input, _ := block["input"].(map[string]any)
+	parentAgentID := "agent_main"
+	if parentToolUseID != "" {
+		parentAgentID = parentToolUseID
+	}
 
 	if toolName == "Task" || toolName == "Agent" {
 		now := time.Now().UnixMilli()
@@ -1223,21 +1341,22 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 		summary := firstString(input, "description", "task", "prompt")
 		model := firstString(input, "model")
 		state.activeTools[callID] = claudeToolMeta{
-			name:       toolName,
-			kind:       "agent",
-			isSubagent: true,
-			startedAt:  time.Now(),
-			agentName:  name,
-			agentRole:  role,
-			prompt:     prompt,
-			summary:    summary,
-			model:      model,
+			name:          toolName,
+			kind:          "agent",
+			isSubagent:    true,
+			parentAgentID: parentAgentID,
+			startedAt:     time.Now(),
+			agentName:     name,
+			agentRole:     role,
+			prompt:        prompt,
+			summary:       summary,
+			model:         model,
 		}
 		payload := map[string]any{
 			"agent_id":        callID,
 			"session_id":      w.cfg.SessionID,
 			"turn_id":         turnID,
-			"parent_agent_id": "agent_main",
+			"parent_agent_id": parentAgentID,
 			"name":            name,
 			"role":            role,
 			"status":          "running",
@@ -1256,17 +1375,28 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 	}
 
 	if toolName == "TodoWrite" {
-		if rawTodos, hasTodos := input["todos"].([]any); hasTodos {
-			steps := normalizeClaudeTodoSteps(rawTodos)
-			state.activeTools[callID] = claudeToolMeta{
-				name:       toolName,
-				kind:       "plan",
-				isPlanTool: true,
-				startedAt:  time.Now(),
+		if parentToolUseID == "" {
+			if rawTodos, hasTodos := input["todos"].([]any); hasTodos {
+				steps := normalizeClaudeTodoSteps(rawTodos)
+				state.activeTools[callID] = claudeToolMeta{
+					name:       toolName,
+					kind:       "plan",
+					isPlanTool: true,
+					startedAt:  time.Now(),
+				}
+				w.emit(protocol.EventPlanUpdated, turnID, callID, map[string]any{
+					"steps": steps,
+				})
+				return
 			}
-			w.emit(protocol.EventPlanUpdated, turnID, callID, map[string]any{
-				"steps": steps,
-			})
+		} else {
+			state.activeTools[callID] = claudeToolMeta{
+				name:          toolName,
+				kind:          "plan",
+				isPlanTool:    true,
+				parentAgentID: parentToolUseID,
+				startedAt:     time.Now(),
+			}
 			return
 		}
 	}
@@ -1277,10 +1407,11 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 		diffEntry = buildClaudeDiffFileEntry(toolName, input, w.cfg.WorkspacePath)
 	}
 	state.activeTools[callID] = claudeToolMeta{
-		name:      toolName,
-		kind:      kind,
-		diffEntry: diffEntry,
-		startedAt: time.Now(),
+		name:          toolName,
+		kind:          kind,
+		parentAgentID: parentToolUseID,
+		diffEntry:     diffEntry,
+		startedAt:     time.Now(),
 	}
 
 	startedPayload := map[string]any{
@@ -1290,6 +1421,9 @@ func (w *claudeCodeWorker) handleToolUseBlock(turnID string, state *claudeStream
 		"title":        title,
 		"args_preview": argsPreview,
 		"risk_level":   riskLevel,
+	}
+	if parentToolUseID != "" {
+		startedPayload["parent_agent_id"] = parentToolUseID
 	}
 	if input != nil {
 		startedPayload["args"] = input
@@ -1371,6 +1505,7 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 	if !ok {
 		return
 	}
+	evParentID := strings.TrimSpace(firstString(raw, "parent_tool_use_id"))
 	for _, rawBlock := range content {
 		block, ok := rawBlock.(map[string]any)
 		if !ok || firstString(block, "type") != "tool_result" {
@@ -1383,6 +1518,10 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 		meta, hasMeta := state.activeTools[callID]
 		if hasMeta {
 			delete(state.activeTools, callID)
+		}
+		parentID := evParentID
+		if hasMeta && meta.parentAgentID != "" {
+			parentID = meta.parentAgentID
 		}
 		var durationMs int64
 		if hasMeta && !meta.startedAt.IsZero() {
@@ -1402,11 +1541,15 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 				status = "failed"
 				evType = protocol.EventAgentFailed
 			}
+			resolvedParent := parentID
+			if resolvedParent == "" {
+				resolvedParent = "agent_main"
+			}
 			payload := map[string]any{
 				"agent_id":        callID,
 				"session_id":      w.cfg.SessionID,
 				"turn_id":         turnID,
-				"parent_agent_id": "agent_main",
+				"parent_agent_id": resolvedParent,
 				"name":            meta.agentName,
 				"role":            meta.agentRole,
 				"status":          status,
@@ -1439,12 +1582,16 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 			status = "failed"
 		}
 		if output != "" {
-			w.emit(protocol.EventToolOutputDelta, turnID, callID, map[string]any{
+			deltaPayload := map[string]any{
 				"call_id":   callID,
 				"stream":    streamName,
 				"delta":     output,
 				"truncated": truncated,
-			})
+			}
+			if parentID != "" {
+				deltaPayload["parent_agent_id"] = parentID
+			}
+			w.emit(protocol.EventToolOutputDelta, turnID, callID, deltaPayload)
 		}
 		kind := "tool"
 		toolName := ""
@@ -1461,6 +1608,9 @@ func (w *claudeCodeWorker) handleUserEvent(turnID string, state *claudeStreamSta
 			"is_error":    isErr,
 			"duration_ms": durationMs,
 			"truncated":   truncated,
+		}
+		if parentID != "" {
+			completedPayload["parent_agent_id"] = parentID
 		}
 		if toolName != "" {
 			completedPayload["name"] = toolName
@@ -2381,7 +2531,7 @@ func writeClaudeRuntimeFiles(cfg LaunchConfig, configDir, effectivePolicy string
 	if err != nil {
 		return "", err
 	}
-	if err := writeDefaultClaudeMD(configDir, effectivePolicy); err != nil {
+	if err := writeDefaultClaudeMD(configDir, effectivePolicy, isClaudeUltraCodeMode(cfg.ExecutionTier, cfg.ReasoningEffort)); err != nil {
 		return "", err
 	}
 	if err := syncClaudeSkillCommands(cfg.SkillsDirs, configDir); err != nil {
@@ -2573,9 +2723,19 @@ func writeClaudeMCPJSON(cfg LaunchConfig, configDir string) (string, error) {
 	return path, nil
 }
 
-func writeDefaultClaudeMD(configDir, approvalPolicy string) error {
+const claudeUltraCodeSection = "\n## UltraCode Multi-Agent Coordination Mode\n\n" +
+	"- UltraCode is active for this session. Decompose non-trivial tasks into focused subtasks and delegate to specialized subagents via the `Agent`/`Task` tool:\n" +
+	"  - `architect`: analyze codebase structure, constraints, and risks to design minimal implementation plans.\n" +
+	"  - `implementer`: apply targeted, idiomatic code changes following repository conventions.\n" +
+	"  - `verifier`: review diffs, run builds/tests, and verify edge cases without making unrequested edits.\n" +
+	"- Synthesize specialist outputs clearly and verify the final result before responding.\n"
+
+func writeDefaultClaudeMD(configDir, approvalPolicy string, ultraCode bool) error {
 	path := filepath.Join(configDir, "CLAUDE.md")
 	desired := buildManagedPolicyDoc(mewhubClaudeMDHeader, approvalPolicy)
+	if ultraCode {
+		desired += claudeUltraCodeSection
+	}
 	existing, err := os.ReadFile(path)
 	if err == nil {
 		text := string(existing)

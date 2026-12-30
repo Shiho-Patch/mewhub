@@ -41,13 +41,14 @@ void applyChatReasoning(Map<String, dynamic> body, String host, GenerationParams
       body['reasoning'] = switch (level) {
         ReasoningLevel.off => {'effort': 'none'},
         ReasoningLevel.auto => {'enabled': true},
+        ReasoningLevel.persistent => {'effort': 'max'},
         // OpenRouter maps an effort to the nearest level the model supports.
         _ => {'effort': level.effort},
       };
     case 'api.deepseek.com':
       body['thinking'] = onOff;
       if (level.enabled && level != ReasoningLevel.auto) {
-        body['reasoning_effort'] = level == ReasoningLevel.max ? 'max' : 'high';
+        body['reasoning_effort'] = (level == ReasoningLevel.max || level == ReasoningLevel.persistent) ? 'max' : 'high';
       }
     case 'ark.cn-beijing.volces.com':
     case 'open.bigmodel.cn':
@@ -58,7 +59,9 @@ void applyChatReasoning(Map<String, dynamic> body, String host, GenerationParams
     case 'api.siliconflow.cn':
     case 'aiping.cn':
       if (level != ReasoningLevel.auto) body['enable_thinking'] = level.enabled;
-      if (level.enabled && level != ReasoningLevel.auto) body['thinking_budget'] = level.budget;
+      if (level.enabled && level != ReasoningLevel.auto) {
+        body['thinking_budget'] = level == ReasoningLevel.persistent ? ReasoningLevel.max.budget : level.budget;
+      }
     case 'generativelanguage.googleapis.com':
       if (level != ReasoningLevel.auto) {
         body['reasoning_effort'] = level.enabled

@@ -32,6 +32,7 @@ class Composer extends StatefulWidget {
     required this.onToggleSearch,
     required this.reasoning,
     required this.onReasoning,
+    this.availableReasoningLevels,
     required this.supportsReasoning,
     required this.supportsVision,
     required this.onCompress,
@@ -56,6 +57,9 @@ class Composer extends StatefulWidget {
   final VoidCallback onToggleSearch;
   final ReasoningLevel reasoning;
   final ValueChanged<ReasoningLevel> onReasoning;
+
+  /// Reasoning levels selectable for the active model. Defaults to [ReasoningLevel.selectable].
+  final List<ReasoningLevel>? availableReasoningLevels;
   final bool supportsReasoning;
   final bool supportsVision;
   final VoidCallback onCompress;
@@ -288,9 +292,14 @@ class ComposerState extends State<Composer> {
 
   void _reasoningSheet() {
     unfocus();
+    final levels = widget.availableReasoningLevels;
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => ReasoningSheet(initial: widget.reasoning, onChanged: widget.onReasoning),
+      builder: (ctx) => ReasoningSheet(
+        initial: widget.reasoning,
+        onChanged: widget.onReasoning,
+        levels: (levels == null || levels.isEmpty) ? ReasoningLevel.selectable : levels,
+      ),
     );
   }
 
@@ -820,16 +829,23 @@ class _ReasoningChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mc = MewThemeColors.of(context);
+    final dark = theme.brightness == Brightness.dark;
+    final isPersistent = level == ReasoningLevel.persistent;
+    final accent = isPersistent ? Color.lerp(scheme.primary, mc.warning, 0.32)! : scheme.primary;
+    final iconData = isPersistent ? Icons.all_inclusive_rounded : Icons.psychology_alt_rounded;
+
     final labelSwitcher = AnimatedSwitcher(
       duration: MewMotion.duration(context, MewMotion.fast),
       child: Text(
         reasoningLabel(level),
         key: ValueKey(level),
         maxLines: 1,
-        style: Theme.of(context).textTheme.labelMedium?.copyWith(
-          color: scheme.onSecondaryContainer,
-          fontWeight: FontWeight.w600,
+        style: theme.textTheme.labelMedium?.copyWith(
+          color: isPersistent ? accent : scheme.onSecondaryContainer,
+          fontWeight: isPersistent ? FontWeight.w700 : FontWeight.w600,
           fontSize: compact ? 11.5 : null,
         ),
       ),
@@ -839,18 +855,29 @@ class _ReasoningChip extends StatelessWidget {
       child: Pressable(
         onTap: onTap,
         scale: 0.95,
-        child: Container(
+        child: AnimatedContainer(
+          duration: MewMotion.duration(context, MewMotion.fast),
+          curve: MewMotion.decelerate,
           height: compact ? 32 : 34,
           padding: compact ? const EdgeInsets.fromLTRB(6, 0, 8, 0) : const EdgeInsets.fromLTRB(8, 0, 11, 0),
           decoration: BoxDecoration(
-            color: scheme.secondaryContainer,
+            color: isPersistent ? accent.withValues(alpha: dark ? 0.22 : 0.12) : scheme.secondaryContainer,
             borderRadius: MewRadius.rPill,
-            border: Border.all(color: scheme.primary.withValues(alpha: 0.2), width: 0.75),
+            border: Border.all(
+              color: isPersistent
+                  ? accent.withValues(alpha: dark ? 0.56 : 0.45)
+                  : scheme.primary.withValues(alpha: 0.2),
+              width: isPersistent ? 0.95 : 0.75,
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.psychology_alt_rounded, size: compact ? 14.5 : 16, color: scheme.primary),
+              AnimatedSwitcher(
+                duration: MewMotion.duration(context, MewMotion.fast),
+                transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
+                child: Icon(iconData, key: ValueKey(iconData), size: compact ? 14.5 : 16, color: accent),
+              ),
               SizedBox(width: compact ? 3 : 4),
               // The pill eases to the new label's width while the labels fade.
               if (MewMotion.reduceMotion(context))
@@ -873,6 +900,7 @@ String reasoningLabel(ReasoningLevel l) => switch (l) {
   ReasoningLevel.high => t('深度', 'High'),
   ReasoningLevel.xhigh => t('超深', 'XHigh'),
   ReasoningLevel.max => t('极限', 'Max'),
+  ReasoningLevel.persistent => 'Persistent',
 };
 
 String _reasoningHint(ReasoningLevel l) => switch (l) {
@@ -882,35 +910,78 @@ String _reasoningHint(ReasoningLevel l) => switch (l) {
   ReasoningLevel.high => t('复杂问题，认真推理', 'Careful reasoning for hard problems'),
   ReasoningLevel.xhigh => t('长任务、难题，耗时更久', 'Long, hard tasks; takes longer'),
   ReasoningLevel.max => t('不计成本的最强推理', 'Strongest reasoning, no token limit'),
+  ReasoningLevel.persistent => t('持久推理 — 超长时域自主深度思考（GPT 专属）', 'Persistent — Long-horizon autonomous reasoning (GPT)'),
 };
 
-/// Six-stop slider for the reasoning level. Applies on every change so the
-/// chip under the sheet updates live.
+/// Dynamic multi-stop slider for the reasoning level. Applies on every change
+/// so the chip under the sheet updates live.
 class ReasoningSheet extends StatefulWidget {
-  const ReasoningSheet({super.key, required this.initial, required this.onChanged});
+  const ReasoningSheet({
+    super.key,
+    required this.initial,
+    required this.onChanged,
+    this.levels = ReasoningLevel.selectable,
+  });
   final ReasoningLevel initial;
   final ValueChanged<ReasoningLevel> onChanged;
+  final List<ReasoningLevel> levels;
 
   @override
   State<ReasoningSheet> createState() => _ReasoningSheetState();
 }
 
 class _ReasoningSheetState extends State<ReasoningSheet> {
-  static const _levels = ReasoningLevel.selectable;
-  late int _i = _levels.indexOf(widget.initial).clamp(0, _levels.length - 1);
+  List<ReasoningLevel> get _levels => widget.levels.isEmpty ? ReasoningLevel.selectable : widget.levels;
+
+  int _resolveIndex(ReasoningLevel target, List<ReasoningLevel> levels) {
+    final exact = levels.indexOf(target);
+    if (exact >= 0) return exact;
+    var best = 0;
+    for (var i = 0; i < levels.length; i++) {
+      if (levels[i].index <= target.index) best = i;
+    }
+    return best;
+  }
+
+  late int _i = _resolveIndex(widget.initial, _levels);
+
+  @override
+  void didUpdateWidget(ReasoningSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final levels = _levels;
+    if (oldWidget.levels != widget.levels || _i >= levels.length) {
+      final oldLevels = oldWidget.levels.isEmpty ? ReasoningLevel.selectable : oldWidget.levels;
+      final currentLevel = oldLevels[_i.clamp(0, oldLevels.length - 1)];
+      _i = _resolveIndex(currentLevel, levels).clamp(0, levels.length - 1);
+    } else if (oldWidget.initial != widget.initial) {
+      _i = _resolveIndex(widget.initial, levels).clamp(0, levels.length - 1);
+    }
+  }
 
   void _set(int i) {
-    if (i == _i) return;
+    final levels = _levels;
+    final clamped = i.clamp(0, levels.length - 1);
+    if (clamped == _i) return;
     HapticFeedback.selectionClick();
-    setState(() => _i = i);
-    widget.onChanged(_levels[i]);
+    setState(() => _i = clamped);
+    widget.onChanged(levels[clamped]);
   }
 
   @override
   Widget build(BuildContext context) {
-    final scheme = Theme.of(context).colorScheme;
-    final tt = Theme.of(context).textTheme;
-    final level = _levels[_i];
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final mc = MewThemeColors.of(context);
+    final tt = theme.textTheme;
+    final dark = theme.brightness == Brightness.dark;
+    final levels = _levels;
+    final safeIndex = _i.clamp(0, levels.length - 1);
+    final level = levels[safeIndex];
+    final isPersistent = level == ReasoningLevel.persistent;
+    final persistentAccent = Color.lerp(scheme.primary, mc.warning, 0.32)!;
+    final activeAccent = isPersistent ? persistentAccent : scheme.primary;
+    final animDuration = MewMotion.duration(context, MewMotion.fast);
+
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
@@ -923,19 +994,54 @@ class _ReasoningSheetState extends State<ReasoningSheet> {
                 Text(t('思考强度', 'Reasoning effort'), style: tt.titleMedium),
                 const Spacer(),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 180),
+                  duration: animDuration,
                   transitionBuilder: (c, a) => ScaleTransition(scale: a, child: c),
-                  child: Text(
-                    reasoningLabel(level),
+                  child: Row(
                     key: ValueKey(level),
-                    style: tt.titleMedium?.copyWith(color: scheme.primary, fontWeight: FontWeight.w800),
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isPersistent) ...[
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: persistentAccent.withValues(alpha: dark ? 0.22 : 0.13),
+                            borderRadius: MewRadius.rPill,
+                            border: Border.all(
+                              color: persistentAccent.withValues(alpha: dark ? 0.48 : 0.36),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.all_inclusive_rounded, size: 13, color: persistentAccent),
+                              const SizedBox(width: 3),
+                              Text(
+                                'GPT',
+                                style: tt.labelSmall?.copyWith(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: persistentAccent,
+                                  height: 1.1,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                      ],
+                      Text(
+                        reasoningLabel(level),
+                        style: tt.titleMedium?.copyWith(color: activeAccent, fontWeight: FontWeight.w800),
+                      ),
+                    ],
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 4),
             AnimatedSwitcher(
-              duration: const Duration(milliseconds: 180),
+              duration: animDuration,
               layoutBuilder: (current, previous) =>
                   Stack(alignment: Alignment.centerLeft, children: [...previous, ?current]),
               child: Text(
@@ -946,54 +1052,105 @@ class _ReasoningSheetState extends State<ReasoningSheet> {
             ),
             const SizedBox(height: 10),
             // Track ends sit at the centre of the first and last label cell.
-            LayoutBuilder(
-              builder: (context, box) => SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  trackHeight: 6,
-                  showValueIndicator: ShowValueIndicator.never,
-                  activeTickMarkColor: scheme.onPrimary.withValues(alpha: 0.7),
-                  inactiveTickMarkColor: scheme.primary.withValues(alpha: 0.35),
-                ),
-                child: Slider(
-                  value: _i.toDouble(),
-                  min: 0,
-                  max: (_levels.length - 1).toDouble(),
-                  divisions: _levels.length - 1,
-                  padding: EdgeInsets.symmetric(horizontal: box.maxWidth / _levels.length / 2, vertical: 12),
-                  onChanged: (v) => _set(v.round()),
+            if (levels.length >= 2)
+              LayoutBuilder(
+                builder: (context, box) => SliderTheme(
+                  data: SliderTheme.of(context).copyWith(
+                    trackHeight: 6,
+                    activeTrackColor: activeAccent,
+                    thumbColor: activeAccent,
+                    showValueIndicator: ShowValueIndicator.never,
+                    activeTickMarkColor: scheme.onPrimary.withValues(alpha: 0.7),
+                    inactiveTickMarkColor: activeAccent.withValues(alpha: 0.35),
+                  ),
+                  child: Slider(
+                    value: safeIndex.toDouble(),
+                    min: 0,
+                    max: (levels.length - 1).toDouble(),
+                    divisions: levels.length - 1,
+                    padding: EdgeInsets.symmetric(horizontal: box.maxWidth / levels.length / 2, vertical: 12),
+                    onChanged: (v) => _set(v.round()),
+                  ),
                 ),
               ),
-            ),
             Row(
               children: [
-                for (var i = 0; i < _levels.length; i++)
+                for (var i = 0; i < levels.length; i++)
                   Expanded(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
+                    child: _ReasoningStopButton(
+                      level: levels[i],
+                      selected: i == safeIndex,
+                      accent: levels[i] == ReasoningLevel.persistent ? persistentAccent : scheme.primary,
                       onTap: () => _set(i),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                            _levels[i].displayName,
-                            style: tt.labelMedium?.copyWith(
-                              color: i == _i ? scheme.primary : scheme.onSurfaceVariant,
-                              fontWeight: i == _i ? FontWeight.w800 : FontWeight.w500,
-                            ),
-                          ),
-                        ),
-                      ),
                     ),
                   ),
               ],
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 8),
             Text(
               t('模型不支持的档位会自动降到它支持的最高档', 'Levels a model does not support fall back to its highest one'),
               style: tt.labelSmall?.copyWith(color: scheme.onSurfaceVariant),
             ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ReasoningStopButton extends StatelessWidget {
+  const _ReasoningStopButton({required this.level, required this.selected, required this.accent, required this.onTap});
+
+  final ReasoningLevel level;
+  final bool selected;
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    final dark = theme.brightness == Brightness.dark;
+    final isPersistent = level == ReasoningLevel.persistent;
+
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: MewMotion.duration(context, MewMotion.fast),
+        curve: MewMotion.decelerate,
+        margin: const EdgeInsets.symmetric(horizontal: 2),
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+        decoration: BoxDecoration(
+          color: selected ? accent.withValues(alpha: dark ? 0.20 : 0.11) : Colors.transparent,
+          borderRadius: MewRadius.rPill,
+          border: Border.all(
+            color: selected ? accent.withValues(alpha: dark ? 0.44 : 0.30) : Colors.transparent,
+            width: 0.85,
+          ),
+        ),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (isPersistent) ...[
+                Icon(
+                  Icons.all_inclusive_rounded,
+                  size: 12.5,
+                  color: selected ? accent : accent.withValues(alpha: 0.78),
+                ),
+                const SizedBox(width: 2.5),
+              ],
+              Text(
+                level.displayName,
+                style: theme.textTheme.labelMedium?.copyWith(
+                  color: selected ? accent : (isPersistent ? accent.withValues(alpha: 0.85) : scheme.onSurfaceVariant),
+                  fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
