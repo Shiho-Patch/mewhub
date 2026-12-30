@@ -119,6 +119,29 @@ type Callbacks struct {
 	OnEvent            func(ev Event)
 	OnApprovalRequest  func(req ApprovalNotice)
 	OnApprovalResolved func(approvalID, decision, resolvedBy string)
+	OnTitleUpdated     func(title string)
+}
+
+// IsGenericEngineTitle reports whether a title emitted by an underlying agent
+// runtime is empty, a default placeholder, or OpenCode's default timestamped title.
+func IsGenericEngineTitle(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	if lower == "scratch session" ||
+		strings.HasPrefix(lower, "work session in ") ||
+		lower == "untitled" ||
+		lower == "new chat" ||
+		lower == "new conversation" ||
+		lower == "new work task" ||
+		strings.HasPrefix(lower, "new session") ||
+		trimmed == "新对话" ||
+		trimmed == "新工作任务" {
+		return true
+	}
+	return false
 }
 
 // Worker represents one running (or lazily-sleeping) engine instance bound to a session/workspace.

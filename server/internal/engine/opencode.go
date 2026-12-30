@@ -1629,6 +1629,9 @@ func (w *openCodeWorker) handleACPNotification(client *openCodeACPClient, msg op
 			w.mu.Lock()
 			w.sessionTitle = title
 			w.mu.Unlock()
+			if !IsGenericEngineTitle(title) && w.cb.OnTitleUpdated != nil {
+				w.cb.OnTitleUpdated(title)
+			}
 		}
 		return
 	}
@@ -2559,6 +2562,15 @@ func (w *openCodeWorker) consumeRunJSONStream(turn *openCodeTurnState, opts open
 		}
 
 		evType := strings.ToLower(firstString(ev, "type"))
+		if title := extractOpenCodeCLISessionTitle(ev, evType); title != "" {
+			w.mu.Lock()
+			changed := w.sessionTitle != title
+			w.sessionTitle = title
+			w.mu.Unlock()
+			if changed && !IsGenericEngineTitle(title) && w.cb.OnTitleUpdated != nil {
+				w.cb.OnTitleUpdated(title)
+			}
+		}
 		part, _ := ev["part"].(map[string]any)
 		if part != nil {
 			if sid := firstString(part, "sessionID", "session_id"); strings.HasPrefix(sid, "ses_") {
@@ -3845,6 +3857,31 @@ func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if s := strings.TrimSpace(v); s != "" {
 			return s
+		}
+	}
+	return ""
+}
+
+func extractOpenCodeCLISessionTitle(ev map[string]any, evType string) string {
+	if title := strings.TrimSpace(firstString(ev, "sessionTitle", "session_title")); title != "" {
+		return title
+	}
+	switch evType {
+	case "session_info_update", "session_info", "session.updated", "session_updated":
+		if title := strings.TrimSpace(firstString(ev, "title")); title != "" {
+			return title
+		}
+	}
+	if sessObj, ok := ev["session"].(map[string]any); ok {
+		if title := strings.TrimSpace(firstString(sessObj, "title")); title != "" {
+			return title
+		}
+	}
+	if evType == "" || strings.HasPrefix(evType, "session") {
+		if infoObj, ok := ev["info"].(map[string]any); ok {
+			if title := strings.TrimSpace(firstString(infoObj, "title")); title != "" {
+				return title
+			}
 		}
 	}
 	return ""

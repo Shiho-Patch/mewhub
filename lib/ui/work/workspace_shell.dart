@@ -57,7 +57,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     if (isWork && work != null) {
       final node = work.activeNode;
       if (node != null) {
-        unawaited(work.createSession(nodeId: node.id));
+        unawaited(work.createOrReuseEmptySession(nodeId: node.id));
       } else {
         unawaited(Navigator.of(context).pushNamed('/work/pair'));
       }

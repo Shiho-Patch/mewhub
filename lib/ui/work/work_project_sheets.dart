@@ -228,7 +228,7 @@ class _CreateProjectSheetState extends State<_CreateProjectSheet> {
     widget.work.setWorkspaceFilter(targetId);
     if (_autoCreateSession) {
       try {
-        await widget.work.createSession(workspacePath: targetId);
+        await widget.work.createOrReuseEmptySession(workspacePath: targetId);
       } catch (e) {
         if (mounted) toast(context, '$e', error: true);
       }

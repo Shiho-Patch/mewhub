@@ -149,7 +149,10 @@ void main() {
         expect(current.kind, kind);
         expect(current.useResponsesApi, responses);
         expect(current.baseUrl, urls[kind]);
-        final field = tester.widget<TextField>(find.widgetWithText(TextField, 'Base URL'));
+        final baseUrlFinder = find.widgetWithText(TextField, 'Base URL');
+        final pageScrollable = find.byWidgetPredicate((w) => w is Scrollable && w.axisDirection == AxisDirection.down);
+        await tester.scrollUntilVisible(baseUrlFinder, -200, scrollable: pageScrollable.first);
+        final field = tester.widget<TextField>(baseUrlFinder);
         expect(field.controller!.text, current.baseUrl);
       }
       await tester.pumpWidget(const SizedBox.shrink());

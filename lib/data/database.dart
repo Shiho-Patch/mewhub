@@ -74,7 +74,7 @@ class AppDatabase {
   static Future<AppDatabase> open([String? path]) async {
     final db = await openDatabase(
       path ?? AppPaths.dbPath,
-      version: 5,
+      version: 6,
       onConfigure: (db) async {
         try {
           await db.execute('PRAGMA foreign_keys = ON');
@@ -162,6 +162,9 @@ class AppDatabase {
         if (oldVersion < 5) {
           await _migrateV5(db);
         }
+        if (oldVersion < 6) {
+          await _migrateV6(db);
+        }
       },
     );
     return AppDatabase._(db);
@@ -213,6 +216,8 @@ class AppDatabase {
       last_completed_at INTEGER NOT NULL DEFAULT 0,
       last_read_seq INTEGER NOT NULL DEFAULT 0,
       last_read_at INTEGER NOT NULL DEFAULT 0,
+      has_history INTEGER,
+      title_source TEXT NOT NULL DEFAULT '',
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL,
       snapshot_json TEXT)''');
@@ -265,6 +270,11 @@ class AppDatabase {
     await _safeAddColumn(db, 'work_sessions', 'last_completed_at INTEGER NOT NULL DEFAULT 0');
     await _safeAddColumn(db, 'work_sessions', 'last_read_seq INTEGER NOT NULL DEFAULT 0');
     await _safeAddColumn(db, 'work_sessions', 'last_read_at INTEGER NOT NULL DEFAULT 0');
+  }
+
+  static Future<void> _migrateV6(Database db) async {
+    await _safeAddColumn(db, 'work_sessions', 'has_history INTEGER');
+    await _safeAddColumn(db, 'work_sessions', "title_source TEXT NOT NULL DEFAULT ''");
   }
 
   static Future<void> _safeAddColumn(Database db, String table, String columnDef) async {
@@ -1124,6 +1134,8 @@ class AppDatabase {
     'last_completed_at': session.lastCompletedAtMs,
     'last_read_seq': session.lastReadSeq,
     'last_read_at': session.lastReadAtMs,
+    'has_history': session.hasHistory == null ? null : (session.hasHistory! ? 1 : 0),
+    'title_source': session.titleSource,
     'created_at': session.createdAt.millisecondsSinceEpoch,
     'updated_at': session.updatedAt.millisecondsSinceEpoch,
     'snapshot_json': session.snapshotJson,
@@ -1191,6 +1203,8 @@ class AppDatabase {
     lastCompletedAtMs: asInt(row['last_completed_at']),
     lastReadSeq: asInt(row['last_read_seq']),
     lastReadAtMs: asInt(row['last_read_at']),
+    hasHistory: row['has_history'] == null ? null : asInt(row['has_history']) == 1,
+    titleSource: asStr(row['title_source']),
     createdAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['created_at'])),
     updatedAt: DateTime.fromMillisecondsSinceEpoch(asInt(row['updated_at'])),
     snapshotJson: row['snapshot_json'] as String?,

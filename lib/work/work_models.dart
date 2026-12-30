@@ -998,6 +998,8 @@ class WorkSession {
     this.lastReadAtMs = 0,
     this.archived = false,
     this.queuedCount = 0,
+    this.hasHistory,
+    this.titleSource = '',
     DateTime? createdAt,
     DateTime? updatedAt,
     this.snapshotJson,
@@ -1035,9 +1037,24 @@ class WorkSession {
   final int lastReadAtMs;
   final bool archived;
   final int queuedCount;
+  final bool? hasHistory;
+  final String titleSource;
   final DateTime createdAt;
   final DateTime updatedAt;
   final String? snapshotJson;
+
+  static bool isPlaceholderTitle(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    return trimmed == 'Scratch session' ||
+        trimmed.startsWith('Work session in ') ||
+        trimmed == '新对话' ||
+        trimmed == 'New conversation' ||
+        trimmed == '新工作任务' ||
+        trimmed == 'New work task';
+  }
+
+  bool get isDefaultPlaceholderTitle => isPlaceholderTitle(title);
 
   bool get isNoProject {
     final w = workspacePath.trim();
@@ -1077,6 +1094,8 @@ class WorkSession {
     int? lastReadAtMs,
     bool? archived,
     int? queuedCount,
+    Object? hasHistory = _keep,
+    String? titleSource,
     DateTime? createdAt,
     DateTime? updatedAt,
     Object? snapshotJson = _keep,
@@ -1111,6 +1130,8 @@ class WorkSession {
     lastReadAtMs: lastReadAtMs ?? this.lastReadAtMs,
     archived: archived ?? this.archived,
     queuedCount: queuedCount ?? this.queuedCount,
+    hasHistory: identical(hasHistory, _keep) ? this.hasHistory : hasHistory as bool?,
+    titleSource: titleSource ?? this.titleSource,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
     snapshotJson: identical(snapshotJson, _keep) ? this.snapshotJson : snapshotJson as String?,
@@ -1155,6 +1176,11 @@ class WorkSession {
       lastReadAtMs: asInt(j['lastReadAtMs'] ?? j['last_read_at_ms'] ?? j['last_read_at']),
       archived: asBool(j['archived'], state == WorkSessionState.archived),
       queuedCount: asInt(j['queuedCount'] ?? j['queued_count']),
+      hasHistory:
+          (j.containsKey('has_history') || j.containsKey('hasHistory')) && (j['has_history'] ?? j['hasHistory']) != null
+          ? asBool(j['has_history'] ?? j['hasHistory'])
+          : null,
+      titleSource: asStr(j['title_source'] ?? j['titleSource']),
       createdAt: dateFromMs(j['createdAt'] ?? j['created_at']),
       updatedAt: dateFromMs(j['updatedAt'] ?? j['updated_at']),
       snapshotJson: asStrOrNull(j['snapshotJson'] ?? j['snapshot_json']),
@@ -1192,6 +1218,8 @@ class WorkSession {
     'lastReadAtMs': lastReadAtMs,
     'archived': archived,
     'queuedCount': queuedCount,
+    if (hasHistory != null) 'hasHistory': hasHistory,
+    if (titleSource.isNotEmpty) 'titleSource': titleSource,
     'createdAt': createdAt.millisecondsSinceEpoch,
     'updatedAt': updatedAt.millisecondsSinceEpoch,
     'snapshotJson': snapshotJson,

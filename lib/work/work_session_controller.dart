@@ -269,8 +269,16 @@ class WorkSessionController extends ChangeNotifier {
     final nextWorkspaceName = (remote.isNoProject || remote.workspacePath != _session.workspacePath)
         ? remote.workspaceName
         : (remote.workspaceName.isNotEmpty ? remote.workspaceName : _session.workspaceName);
+    final keepLocalTitle = remote.isDefaultPlaceholderTitle && !_session.isDefaultPlaceholderTitle;
+    final nextTitle = keepLocalTitle ? _session.title : remote.title;
+    final nextHasHistory = (remote.hasHistory == true || _session.hasHistory == true) ? true : remote.hasHistory;
+    final nextTitleSource = keepLocalTitle
+        ? (_session.titleSource.isNotEmpty ? _session.titleSource : remote.titleSource)
+        : (remote.titleSource.isNotEmpty ? remote.titleSource : _session.titleSource);
     final changed =
-        _session.title != remote.title ||
+        _session.title != nextTitle ||
+        _session.hasHistory != nextHasHistory ||
+        _session.titleSource != nextTitleSource ||
         _session.workspacePath != remote.workspacePath ||
         _session.workspaceName != nextWorkspaceName ||
         _session.gitBranch != remote.gitBranch ||
@@ -298,7 +306,9 @@ class WorkSessionController extends ChangeNotifier {
       workspaceName: nextWorkspaceName,
       gitBranch: remote.gitBranch,
       worktreePath: remote.worktreePath,
-      title: remote.title,
+      title: nextTitle,
+      hasHistory: nextHasHistory,
+      titleSource: nextTitleSource,
       modelRef: nextModelRef,
       approvalPolicy: nextApprovalPolicy,
       reasoningEffort: nextReasoningEffort,
@@ -557,6 +567,9 @@ class WorkSessionController extends ChangeNotifier {
       }
     }
 
+    final nextHasHistory = (_state.entries.isNotEmpty || prevSession.hasHistory == true)
+        ? true
+        : prevSession.hasHistory;
     _session = prevSession.copyWith(
       state: _state.sessionState,
       lastAckedSeq: maxSeq,
@@ -572,6 +585,7 @@ class WorkSessionController extends ChangeNotifier {
       lastCompletedSeq: nextCompletedSeq,
       lastCompletedAtMs: nextCompletedAtMs,
       queuedCount: _hasLoadedCloudQueue ? _cloudQueue.length : prevSession.queuedCount,
+      hasHistory: nextHasHistory,
       updatedAt: DateTime.fromMillisecondsSinceEpoch(maxTsMs),
     );
 
@@ -579,6 +593,7 @@ class WorkSessionController extends ChangeNotifier {
         queueChanged ||
         prevSession.state != _session.state ||
         prevSession.title != _session.title ||
+        prevSession.hasHistory != _session.hasHistory ||
         prevSession.modelRef != _session.modelRef ||
         prevSession.activeAgentCount != _session.activeAgentCount ||
         prevSession.filesChanged != _session.filesChanged ||
@@ -830,20 +845,36 @@ class WorkSessionController extends ChangeNotifier {
       .map((e) => WorkQueuedMessage.fromJson(Map<String, dynamic>.from(e)))
       .toList();
 
+  static String _deriveTitleFromPrompt(String raw) {
+    var cleaned = raw.replaceAll(RegExp(r'```[a-zA-Z0-9_-]*'), ' ');
+    final lines = cleaned
+        .split('\n')
+        .map((line) => line.trim().replaceFirst(RegExp(r'^#{1,6}\s*'), '').trim())
+        .where((line) => line.isNotEmpty);
+    cleaned = lines.join(' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.isEmpty) {
+      cleaned = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    }
+    return cleaned.length > 48 ? '${cleaned.substring(0, 48).trimRight()}…' : cleaned;
+  }
+
   Future<void> _maybeDeriveTitleAndBindModel(String effectivePrompt, String effectiveModel) async {
-    final shouldDeriveTitle = _session.title.trim().isEmpty;
+    final shouldDeriveTitle = _session.isDefaultPlaceholderTitle;
     final shouldBindModel = _session.modelRef.trim().isEmpty && effectiveModel.isNotEmpty;
-    if (shouldDeriveTitle || shouldBindModel) {
-      final derived = effectivePrompt.replaceAll(RegExp(r'\s+'), ' ');
+    final shouldMarkHistory = _session.hasHistory != true;
+    if (shouldDeriveTitle || shouldBindModel || shouldMarkHistory) {
       _session = _session.copyWith(
-        title: shouldDeriveTitle
-            ? (derived.length > 48 ? '${derived.substring(0, 48).trimRight()}…' : derived)
-            : _session.title,
+        title: shouldDeriveTitle ? _deriveTitleFromPrompt(effectivePrompt) : _session.title,
         modelRef: shouldBindModel ? effectiveModel : _session.modelRef,
+        hasHistory: true,
+        titleSource: shouldDeriveTitle && _session.titleSource.isEmpty ? 'prompt' : _session.titleSource,
         updatedAt: DateTime.now(),
       );
       await _persistSessionNow();
       _onSessionChanged?.call(_session);
+      if (shouldDeriveTitle && !_disposed) {
+        _notifyImmediate();
+      }
     }
   }
 
@@ -1153,7 +1184,7 @@ class WorkSessionController extends ChangeNotifier {
   /// Renames this session locally and persists it.
   Future<void> rename(String title) async {
     final trimmed = title.trim();
-    _session = _session.copyWith(title: trimmed, updatedAt: DateTime.now());
+    _session = _session.copyWith(title: trimmed, titleSource: 'user', updatedAt: DateTime.now());
     await _persistSessionNow();
     _onSessionChanged?.call(_session);
     notifyListeners();
@@ -1333,12 +1364,25 @@ class WorkSessionController extends ChangeNotifier {
 
   /// Runs a shell command directly in the session's workspace.
   Future<Map<String, dynamic>> runShellCommand(String command, {int timeoutMs = 60000}) async {
-    if (command.trim().isEmpty) return const <String, dynamic>{};
+    final trimmed = command.trim();
+    if (trimmed.isEmpty) return const <String, dynamic>{};
     final transport = _transportProvider();
     if (transport == null || !transport.isConnected) {
       throw StateError('Not connected to remote Work node');
     }
     _lastError = null;
+    if (_session.isDefaultPlaceholderTitle || _session.hasHistory != true) {
+      final shouldDeriveTitle = _session.isDefaultPlaceholderTitle;
+      _session = _session.copyWith(
+        title: shouldDeriveTitle ? _deriveTitleFromPrompt('!$trimmed') : _session.title,
+        hasHistory: true,
+        titleSource: shouldDeriveTitle && _session.titleSource.isEmpty ? 'prompt' : _session.titleSource,
+        updatedAt: DateTime.now(),
+      );
+      await _persistSessionNow();
+      _onSessionChanged?.call(_session);
+      if (!_disposed) _notifyImmediate();
+    }
     try {
       return await transport.runSessionShell(_session.id, command, timeoutMs: timeoutMs);
     } catch (e) {

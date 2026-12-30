@@ -108,6 +108,12 @@ type Server struct {
 	lastTurnCheckpoint  map[string]string          // sessionID -> most recent shadow checkpoint ID created for turn
 	approvalMap         map[string]string          // approvalID -> sessionID
 	bridgeTurnUsage     map[string]bool            // sessionID -> bridge recorded usage in current turn
+	lastTurnPrompt      map[string]string          // sessionID -> latest user prompt text
+	titleInFlight       map[string]bool            // sessionID -> background title request active
+	backfillInFlight    bool
+	titleCtx            context.Context
+	titleCancel         context.CancelFunc
+	titleWg             sync.WaitGroup
 	shuttingDown        bool
 	dispatchWg          sync.WaitGroup
 
@@ -168,7 +174,7 @@ func NewServer(opts Options) *Server {
 		opts.Engines.Register(&engine.MockAdapter{})
 	}
 	if opts.PackVersion == "" {
-		opts.PackVersion = "2.9.0"
+		opts.PackVersion = "2.9.1"
 	}
 
 	collector := metrics.NewCollector(metrics.Options{
@@ -176,6 +182,7 @@ func NewServer(opts Options) *Server {
 		PackVersion:  opts.PackVersion,
 		CodexVersion: effectiveCodexVersion,
 	})
+	titleCtx, titleCancel := context.WithCancel(context.Background())
 
 	s := &Server{
 		cfg:                 opts.Config,
@@ -209,6 +216,10 @@ func NewServer(opts Options) *Server {
 		lastTurnCheckpoint:  make(map[string]string),
 		approvalMap:         make(map[string]string),
 		bridgeTurnUsage:     make(map[string]bool),
+		lastTurnPrompt:      make(map[string]string),
+		titleInFlight:       make(map[string]bool),
+		titleCtx:            titleCtx,
+		titleCancel:         titleCancel,
 		agents:              make(map[string]map[string]*protocol.AgentRecord),
 		agentCancels:        make(map[string]context.CancelFunc),
 		mux:                 http.NewServeMux(),
@@ -269,7 +280,9 @@ func NewServer(opts Options) *Server {
 	s.registerRoutes()
 	s.normalizeLegacySessionWorkspaces()
 	s.recoverOrphanedSessionStates()
+	s.pruneStaleEmptySessions(titleGenStaleEmpty)
 	s.materializeVaultSkills()
+	s.maybeBackfillMissingTitles()
 	return s
 }
 
@@ -324,12 +337,17 @@ func (s *Server) Shutdown(ctx context.Context) {
 	s.draining.Store(true)
 	s.workMu.Lock()
 	s.shuttingDown = true
+	cancelTitle := s.titleCancel
 	s.workMu.Unlock()
+	if cancelTitle != nil {
+		cancelTitle()
+	}
 	if s.metrics != nil {
 		s.metrics.Close()
 	}
 	_ = s.hardKillAll(ctx)
 	s.dispatchWg.Wait()
+	s.titleWg.Wait()
 	s.hub.Close()
 }
 
@@ -368,7 +386,7 @@ func (s *Server) Drain(ctx context.Context) error {
 
 // PublishUsageEvent forwards bridge.UsageEvent into the owning session's event stream and persists totals.
 func (s *Server) PublishUsageEvent(ev bridge.UsageEvent) {
-	if ev.SessionID == "" {
+	if ev.SessionID == "" || strings.HasPrefix(ev.SessionID, "_title_") {
 		return
 	}
 	if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.EstimatedUSD > 0 {
@@ -1302,6 +1320,7 @@ func (s *Server) createSession(workspaceID, title, engineID, modelRef, approvalP
 }
 
 func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, approvalPolicy, reasoningEffort, executionTier string, pinned bool) (*protocol.Session, error) {
+	s.pruneStaleEmptySessions(titleGenStaleEmpty)
 	ws, err := s.resolveWorkspace(workspaceID)
 	if err != nil {
 		return nil, err
@@ -1359,6 +1378,12 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 		sessWorkspaceName = ""
 		sessWorkspacePath = ""
 	}
+	metaJSON := "{}"
+	if strings.TrimSpace(title) != "" && !protocol.IsPlaceholderSessionTitle(title) {
+		if encoded, mErr := json.Marshal(sessionMeta{TitleSource: "user"}); mErr == nil {
+			metaJSON = string(encoded)
+		}
+	}
 	if title == "" {
 		if isScratch {
 			title = "Scratch session"
@@ -1387,6 +1412,7 @@ func (s *Server) createSessionWithOpts(workspaceID, title, engineID, modelRef, a
 		ReasoningEffort: reasoningEffort,
 		ExecutionTier:   executionTier,
 		Pinned:          pinned,
+		MetaJSON:        metaJSON,
 	})
 	if err != nil {
 		return nil, err
@@ -1412,12 +1438,15 @@ func (s *Server) updateSession(sessionID string, title, modelRef, approvalPolicy
 var ErrSessionNotRebindable = errors.New("workspace can only be changed on an empty idle session")
 
 func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpdate) (*protocol.Session, error) {
+	var loadedSess *protocol.Session
+	externalTitleUpdate := opts.Title != nil && !protocol.IsPlaceholderSessionTitle(*opts.Title)
 	if opts.WorkspaceID != nil {
 		sess, err := s.store.GetSession(sessionID)
 		if err != nil {
 			return nil, err
 		}
-		if sess.LastSeq != 0 || sess.State != protocol.SessionStateIdle {
+		loadedSess = sess
+		if sess.HasHistory || sess.State != protocol.SessionStateIdle {
 			return nil, ErrSessionNotRebindable
 		}
 		ws, err := s.resolveWorkspace(*opts.WorkspaceID)
@@ -1443,12 +1472,31 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 		if opts.GitBranch == nil {
 			opts.GitBranch = &branch
 		}
-		if opts.Title == nil && (sess.Title == "" || sess.Title == "Scratch session" || strings.HasPrefix(sess.Title, "Work session in ")) {
+		if opts.Title == nil && protocol.IsPlaceholderSessionTitle(sess.Title) {
 			nextTitle := "Work session in " + ws.Name
 			if isScratch {
 				nextTitle = "Scratch session"
 			}
 			opts.Title = &nextTitle
+		}
+	}
+	if externalTitleUpdate {
+		if loadedSess == nil {
+			if sess, sErr := s.store.GetSession(sessionID); sErr == nil {
+				loadedSess = sess
+			}
+		}
+		baseMeta := ""
+		if opts.MetaJSON != nil {
+			baseMeta = *opts.MetaJSON
+		} else if loadedSess != nil {
+			baseMeta = loadedSess.MetaJSON
+		}
+		meta := parseSessionMeta(baseMeta)
+		meta.TitleSource = "user"
+		if encoded, mErr := json.Marshal(meta); mErr == nil {
+			str := string(encoded)
+			opts.MetaJSON = &str
 		}
 	}
 	if opts.ModelRef != nil && strings.TrimSpace(*opts.ModelRef) != "" {
@@ -1473,7 +1521,9 @@ func (s *Server) updateSessionFields(sessionID string, opts protocol.SessionUpda
 	if opts.ReasoningEffort != nil {
 		e := normalizeSessionEffort(*opts.ReasoningEffort)
 		orthogonal := false
-		if sess, sErr := s.store.GetSession(sessionID); sErr == nil && sess != nil {
+		if loadedSess != nil {
+			orthogonal = isOrthogonalTierEngine(loadedSess.EngineID)
+		} else if sess, sErr := s.store.GetSession(sessionID); sErr == nil && sess != nil {
 			orthogonal = isOrthogonalTierEngine(sess.EngineID)
 		}
 		if orthogonal {
@@ -1756,6 +1806,9 @@ func (s *Server) ensureWorker(ctx context.Context, sess *protocol.Session, model
 			delete(s.approvalMap, approvalID)
 			s.workMu.Unlock()
 		},
+		OnTitleUpdated: func(title string) {
+			s.applyEngineTitleUpdate(sess.SessionID, title)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -1822,11 +1875,26 @@ func (s *Server) normalizeQueueModelRef(ref string) string {
 }
 
 func (s *Server) enqueueSessionMessage(sessionID, prompt string, images []string, modelRef, reasoningEffort, executionTier, approvalPolicy, clientMsgID string) (*protocol.QueuedMessage, []protocol.QueuedMessage, error) {
-	if _, err := s.store.GetSession(sessionID); err != nil {
+	sess, err := s.store.GetSession(sessionID)
+	if err != nil {
 		return nil, nil, err
 	}
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
 		return nil, nil, errors.New("prompt or images is required")
+	}
+	if sess.State == protocol.SessionStateIdle {
+		s.workMu.Lock()
+		idleNoTurn := s.activeTurns[sessionID] == ""
+		if idleNoTurn {
+			if s.lastTurnPrompt == nil {
+				s.lastTurnPrompt = make(map[string]string)
+			}
+			s.lastTurnPrompt[sessionID] = prompt
+		}
+		s.workMu.Unlock()
+		if idleNoTurn {
+			s.maybeApplyFallbackPromptTitle(sess, prompt)
+		}
 	}
 	normModel := s.normalizeQueueModelRef(modelRef)
 	normEffort := ""
@@ -2135,11 +2203,24 @@ func (s *Server) startTurnReserved(ctx context.Context, turnID, sessionID, promp
 		}
 	}
 
+	s.workMu.Lock()
+	if s.lastTurnPrompt == nil {
+		s.lastTurnPrompt = make(map[string]string)
+	}
+	s.lastTurnPrompt[sessionID] = prompt
+	s.workMu.Unlock()
+
 	var upd protocol.SessionUpdate
 	metaChanged := false
-	if sess.Title == "" || sess.Title == "Scratch session" || strings.HasPrefix(sess.Title, "Work session in ") {
+	meta := parseSessionMeta(sess.MetaJSON)
+	if shouldSetFallbackPromptTitle(sess.Title, meta.TitleSource, prompt) {
 		if autoTitle := autoTitleFromPrompt(prompt); autoTitle != "" && autoTitle != sess.Title {
 			upd.Title = &autoTitle
+			meta.TitleSource = "prompt"
+			if encoded, mErr := json.Marshal(meta); mErr == nil {
+				str := string(encoded)
+				upd.MetaJSON = &str
+			}
 			metaChanged = true
 		}
 	}
@@ -3333,6 +3414,12 @@ func (s *Server) handleEngineEvent(sessionID string, ev engine.Event) {
 				Body:  "Your remote work session has finished.",
 			})
 		}
+		if ev.Type == protocol.EventTurnCompleted {
+			s.workMu.Lock()
+			promptHint := s.lastTurnPrompt[sessionID]
+			s.workMu.Unlock()
+			s.maybeScheduleAutoTitle(sessionID, promptHint, "")
+		}
 		if ev.Type == protocol.EventTurnCompleted && !s.draining.Load() && !suppressDrain {
 			s.tryDispatchNextQueuedTurn(sessionID)
 		}
@@ -3490,18 +3577,6 @@ func isUUIDLike(s string) bool {
 	return err == nil
 }
 
-func autoTitleFromPrompt(prompt string) string {
-	collapsed := strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
-	if collapsed == "" {
-		return ""
-	}
-	runes := []rune(collapsed)
-	if len(runes) > 48 {
-		return string(runes[:48]) + "…"
-	}
-	return collapsed
-}
-
 func splitModelRef(ref string) (providerID, modelID string) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -3563,6 +3638,8 @@ type sessionMeta struct {
 	SessionBaseTreeOID    string            `json:"session_base_tree_oid,omitempty"`
 	SessionBaseCheckpoint string            `json:"session_base_checkpoint,omitempty"`
 	ApprovalRules         []string          `json:"approval_rules,omitempty"`
+	TitleSource           string            `json:"title_source,omitempty"`
+	TitleTurnCount        int               `json:"title_turn_count,omitempty"`
 }
 
 func parseSessionMeta(raw string) sessionMeta {

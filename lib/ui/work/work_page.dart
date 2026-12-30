@@ -924,7 +924,7 @@ class _WorkPageState extends State<WorkPage> {
           return;
         }
         try {
-          await work.createSession(nodeId: node.id);
+          await work.createOrReuseEmptySession(nodeId: node.id);
           if (mounted) {
             toast(context, t('已开启新 ${engine.shortName} 会话', 'Started new ${engine.shortName} session'));
           }
@@ -2248,8 +2248,16 @@ class _WorkPageState extends State<WorkPage> {
         }
         final sidebarBadgeCount = otherActivityIds.length;
 
+        final headerTitle = session == null
+            ? ''
+            : (session.isDefaultPlaceholderTitle
+                  ? (session.isNoProject
+                        ? t('新对话', 'New conversation')
+                        : (workspaceLabel.trim().isNotEmpty ? workspaceLabel.trim() : t('新工作任务', 'New work task')))
+                  : session.title);
+
         final header = WorkHeader(
-          title: session?.title ?? '',
+          title: headerTitle,
           nodeName: activeNode?.name ?? '',
           engineLabel: activeEngine.shortName,
           workspaceLabel: workspaceLabel,
@@ -2283,7 +2291,7 @@ class _WorkPageState extends State<WorkPage> {
                   final next = await promptText(
                     context,
                     t('重命名工作任务', 'Rename work task'),
-                    initial: controller.session.title,
+                    initial: controller.session.isDefaultPlaceholderTitle ? '' : controller.session.title,
                   );
                   final trimmed = next?.trim() ?? '';
                   if (trimmed.isNotEmpty && mounted) {
@@ -2306,7 +2314,7 @@ class _WorkPageState extends State<WorkPage> {
           onNewSession: () async {
             _dismissFocus();
             try {
-              await work.createSession(nodeId: activeNode?.id);
+              await work.createOrReuseEmptySession(nodeId: activeNode?.id);
             } catch (e) {
               if (context.mounted) toast(context, '$e', error: true);
             }

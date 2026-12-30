@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
+import '../ai/message.dart';
+import '../chat/helpers.dart';
 import '../core/accent_colors.dart';
 import '../core/net.dart';
 import '../core/util.dart';
@@ -88,8 +90,9 @@ class WorkAppState extends ChangeNotifier {
   final Map<String, Map<String, bool>> _workspacePinOverrides = {};
   final Map<String, bool> _sessionPinOverrides = {};
   final Map<String, int> _pendingRemoteReadSeqs = <String, int>{};
+  final Set<String> _clientTitlingSessions = <String>{};
 
-  String _clientAppVersion = '2.9.0';
+  String _clientAppVersion = '2.9.1';
   String? _pendingHandoffContext;
   String? _pendingHandoffTitle;
   Timer? _syncDebounceTimer;
@@ -136,6 +139,46 @@ class WorkAppState extends ChangeNotifier {
 
   List<WorkSession> get sessions => List<WorkSession>.unmodifiable(_sessions);
   List<WorkSession> sessionsForNode(String nodeId) => _sessions.where((s) => s.nodeId == nodeId).toList();
+
+  /// Returns whether [session] has no conversation history, pending work, or
+  /// user/AI customization yet and can be hidden from history and reused.
+  bool isUntouchedEmptySession(WorkSession session) {
+    final ctrl = _controllers[session.id];
+    if (ctrl != null &&
+        (ctrl.entries.isNotEmpty ||
+            ctrl.isRunning ||
+            ctrl.pendingOutbox.isNotEmpty ||
+            ctrl.cloudQueue.isNotEmpty ||
+            ctrl.pendingApprovals.isNotEmpty)) {
+      return false;
+    }
+    if (!session.isDefaultPlaceholderTitle ||
+        session.titleSource == 'user' ||
+        session.titleSource == 'ai' ||
+        session.pinned ||
+        session.state.isActive ||
+        session.activeAgentCount > 0 ||
+        session.queuedCount > 0 ||
+        session.unreadApprovals > 0) {
+      return false;
+    }
+    if (session.hasHistory == true) return false;
+    if (session.hasHistory == false) return true;
+    return session.lastPreview.trim().isEmpty &&
+        session.lastCompletedSeq == 0 &&
+        session.totalInputTokens == 0 &&
+        session.totalOutputTokens == 0 &&
+        session.filesChanged == 0 &&
+        session.additions == 0 &&
+        session.deletions == 0;
+  }
+
+  String? _preferredSessionId(String nodeId) {
+    final nodeSessions = sessionsForNode(nodeId);
+    if (nodeSessions.isEmpty) return null;
+    final preferred = nodeSessions.where((s) => !isUntouchedEmptySession(s)).firstOrNull ?? nodeSessions.first;
+    return preferred.id;
+  }
 
   List<WorkSession> runningSessionsForNode(String nodeId) => _sessions.where((s) {
     if (s.nodeId != nodeId || s.archived) return false;
@@ -324,8 +367,7 @@ class WorkAppState extends ChangeNotifier {
       _activeNodeId = null;
     }
     if (_activeNodeId != null) {
-      final nodeSessions = sessionsForNode(_activeNodeId!);
-      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+      _activeSessionId = _preferredSessionId(_activeNodeId!);
     } else {
       _activeSessionId = null;
     }
@@ -371,8 +413,7 @@ class WorkAppState extends ChangeNotifier {
       _activeSessionId = null;
     } else if (_activeSessionId == null ||
         !_sessions.any((s) => s.id == _activeSessionId && s.nodeId == _activeNodeId)) {
-      final nodeSessions = sessionsForNode(_activeNodeId!);
-      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+      _activeSessionId = _preferredSessionId(_activeNodeId!);
     }
     if (!_disposed) {
       notifyListeners();
@@ -654,8 +695,7 @@ class WorkAppState extends ChangeNotifier {
         _selectedWorkspaceFilter = null;
         _activeWorkspaces = const [];
         _activeSkills = const [];
-        final nodeSessions = sessionsForNode(node.id);
-        _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+        _activeSessionId = _preferredSessionId(node.id);
       }
       if (store.value.work.activeNodeId != node.id) {
         store.update((s) => s.copyWith(work: s.work.copyWith(activeNodeId: node.id)));
@@ -784,8 +824,7 @@ class WorkAppState extends ChangeNotifier {
       _selectedWorkspaceFilter = null;
     }
     if (_activeSessionId != null && removedSessionIds.contains(_activeSessionId)) {
-      final nextNodeSessions = _activeNodeId == null ? const <WorkSession>[] : sessionsForNode(_activeNodeId!);
-      _activeSessionId = nextNodeSessions.isEmpty ? null : nextNodeSessions.first.id;
+      _activeSessionId = _activeNodeId == null ? null : _preferredSessionId(_activeNodeId!);
     }
 
     // Clean per-node sync allowlist entries and update persisted activeNodeId.
@@ -819,8 +858,7 @@ class WorkAppState extends ChangeNotifier {
       _selectedWorkspaceFilter = null;
       _activeWorkspaces = const [];
       _activeSkills = const [];
-      final nodeSessions = sessionsForNode(nodeId);
-      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+      _activeSessionId = _preferredSessionId(nodeId);
     }
     if (store.value.work.activeNodeId != nodeId) {
       store.update((s) => s.copyWith(work: s.work.copyWith(activeNodeId: nodeId)));
@@ -851,8 +889,7 @@ class WorkAppState extends ChangeNotifier {
       await Future.wait([refreshActiveWorkspaces(), refreshActiveSkills(), refreshNodeSessions(nodeId)]);
     }
     if (_disposed || _activeNodeId != nodeId) return;
-    final nodeSessions = sessionsForNode(nodeId);
-    final nextSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+    final nextSessionId = _preferredSessionId(nodeId);
     if (_activeSessionId != nextSessionId) {
       _activeSessionId = nextSessionId;
       notifyListeners();
@@ -1120,18 +1157,7 @@ class WorkAppState extends ChangeNotifier {
 
     final session = activeSession;
     final controller = activeSessionController;
-    final isEmptySession =
-        session != null &&
-        session.nodeId == targetNodeId &&
-        session.queuedCount == 0 &&
-        (controller == null ||
-            (controller.entries.isEmpty &&
-                !controller.isRunning &&
-                controller.lastSeq == 0 &&
-                controller.pendingOutbox.isEmpty &&
-                controller.cloudQueue.isEmpty)) &&
-        session.lastAckedSeq == 0 &&
-        !session.state.isActive;
+    final isEmptySession = session != null && session.nodeId == targetNodeId && isUntouchedEmptySession(session);
 
     if (!isEmptySession) {
       return createSession(nodeId: targetNodeId, workspacePath: normalizedTarget);
@@ -1178,6 +1204,8 @@ class WorkAppState extends ChangeNotifier {
         workspaceName: isNoProjectTarget ? '' : (remote.workspaceName.isNotEmpty ? remote.workspaceName : expectedName),
         gitBranch: isNoProjectTarget ? '' : (remote.gitBranch.isNotEmpty ? remote.gitBranch : expectedBranch),
         title: remote.title.isNotEmpty ? remote.title : session.title,
+        hasHistory: remote.hasHistory ?? session.hasHistory,
+        titleSource: remote.titleSource.isNotEmpty ? remote.titleSource : session.titleSource,
         approvalPolicy: remote.approvalPolicy,
         updatedAt: remote.updatedAt,
       );
@@ -1191,8 +1219,7 @@ class WorkAppState extends ChangeNotifier {
       return ensured;
     }
 
-    final isDefaultServerTitle = session.title == 'Scratch session' || session.title.startsWith('Work session in ');
-    final offlineTitle = isDefaultServerTitle
+    final offlineTitle = session.isDefaultPlaceholderTitle
         ? (isNoProjectTarget ? 'Scratch session' : (expectedName.isNotEmpty ? 'Work session in $expectedName' : ''))
         : session.title;
     final updated = session.copyWith(
@@ -1832,6 +1859,79 @@ class WorkAppState extends ChangeNotifier {
     return transport.downloadScratchFile(relPath, onProgress: onProgress);
   }
 
+  String _resolveEffectiveWorkspaceForNode(WorkNode targetNode, {String? workspacePath}) {
+    if (workspacePath != null && workspacePath.trim().isNotEmpty) {
+      return workspacePath.trim();
+    }
+    final defaultWs = targetNode.defaultWorkspace.trim();
+    if (_activeNodeId == targetNode.id &&
+        _activeWorkspaces.isNotEmpty &&
+        defaultWs.isNotEmpty &&
+        defaultWs != '_none') {
+      final normalizedDefault = _normalizeWorkspacePath(defaultWs);
+      final matches = _activeWorkspaces.any(
+        (ws) =>
+            ws.id == defaultWs || (ws.path.trim().isNotEmpty && _normalizeWorkspacePath(ws.path) == normalizedDefault),
+      );
+      if (matches) {
+        return defaultWs;
+      }
+      final first = _activeWorkspaces.first;
+      return first.id.isNotEmpty ? first.id : first.path;
+    }
+    return defaultWs;
+  }
+
+  bool _sessionMatchesWorkspaceTarget(WorkSession session, String targetNodeId, String normalizedTarget) {
+    if (normalizedTarget == '_none') return session.isNoProject;
+    if (session.isNoProject) return false;
+    if (session.workspacePath == normalizedTarget) return true;
+    final normSession = _normalizeWorkspacePath(session.workspacePath);
+    final normTarget = _normalizeWorkspacePath(normalizedTarget);
+    if (normTarget.isNotEmpty && normSession == normTarget) return true;
+    if (targetNodeId == _activeNodeId) {
+      final targetWs = _findActiveWorkspaceByKey(normalizedTarget);
+      if (targetWs != null) {
+        if (session.workspacePath == targetWs.id) return true;
+        final normWsPath = _normalizeWorkspacePath(targetWs.path);
+        if (normWsPath.isNotEmpty && normSession == normWsPath) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Reuses and rebinds an existing untouched empty session on [nodeId] when
+  /// available, falling back to [createSession] otherwise.
+  Future<WorkSessionController> createOrReuseEmptySession({String? nodeId, String? workspacePath}) async {
+    final targetNode = (nodeId != null ? _findNode(nodeId) : null) ?? activeNode;
+    if (targetNode == null) {
+      throw StateError('No remote Work node configured');
+    }
+    final effectiveWorkspace = _resolveEffectiveWorkspaceForNode(targetNode, workspacePath: workspacePath);
+    final normalizedTarget = effectiveWorkspace.isEmpty ? '_none' : effectiveWorkspace;
+
+    final currentActive = activeSession;
+    if (currentActive != null && currentActive.nodeId == targetNode.id && isUntouchedEmptySession(currentActive)) {
+      if (_sessionMatchesWorkspaceTarget(currentActive, targetNode.id, normalizedTarget)) {
+        final ctrl = activeSessionController ?? await _ensureController(currentActive);
+        if (!_disposed) notifyListeners();
+        return ctrl;
+      }
+      return switchActiveSessionWorkspace(normalizedTarget, nodeId: targetNode.id);
+    }
+
+    final reusable = sessionsForNode(targetNode.id).where(isUntouchedEmptySession).firstOrNull;
+    if (reusable != null) {
+      final ctrl = await openSession(reusable.id);
+      if (_disposed || _sessionMatchesWorkspaceTarget(ctrl.session, targetNode.id, normalizedTarget)) {
+        return ctrl;
+      }
+      return switchActiveSessionWorkspace(normalizedTarget, nodeId: targetNode.id);
+    }
+
+    return createSession(nodeId: targetNode.id, workspacePath: workspacePath);
+  }
+
   /// Creates a new remote (or offline-ready local) work session on [nodeId].
   Future<WorkSessionController> createSession({
     String? nodeId,
@@ -1848,31 +1948,7 @@ class WorkAppState extends ChangeNotifier {
       throw StateError('No remote Work node configured');
     }
 
-    final String effectiveWorkspace;
-    if (workspacePath != null && workspacePath.trim().isNotEmpty) {
-      effectiveWorkspace = workspacePath.trim();
-    } else {
-      final defaultWs = targetNode.defaultWorkspace.trim();
-      if (_activeNodeId == targetNode.id &&
-          _activeWorkspaces.isNotEmpty &&
-          defaultWs.isNotEmpty &&
-          defaultWs != '_none') {
-        final normalizedDefault = _normalizeWorkspacePath(defaultWs);
-        final matches = _activeWorkspaces.any(
-          (ws) =>
-              ws.id == defaultWs ||
-              (ws.path.trim().isNotEmpty && _normalizeWorkspacePath(ws.path) == normalizedDefault),
-        );
-        if (matches) {
-          effectiveWorkspace = defaultWs;
-        } else {
-          final first = _activeWorkspaces.first;
-          effectiveWorkspace = first.id.isNotEmpty ? first.id : first.path;
-        }
-      } else {
-        effectiveWorkspace = defaultWs;
-      }
-    }
+    final effectiveWorkspace = _resolveEffectiveWorkspaceForNode(targetNode, workspacePath: workspacePath);
     WorkApprovalPolicy effectivePolicy = approvalPolicy ?? targetNode.defaultApprovalPolicy;
     if (approvalPolicy == null &&
         _activeNodeId == targetNode.id &&
@@ -2325,8 +2401,7 @@ class WorkAppState extends ChangeNotifier {
       }
     }
     if (_activeSessionId != null && !remainingIds.contains(_activeSessionId)) {
-      final activeNodeSessions = _activeNodeId == null ? const <WorkSession>[] : sessionsForNode(_activeNodeId!);
-      _activeSessionId = activeNodeSessions.isEmpty ? null : activeNodeSessions.first.id;
+      _activeSessionId = _activeNodeId == null ? null : _preferredSessionId(_activeNodeId!);
     }
     if (!_disposed) notifyListeners();
     return result;
@@ -3458,8 +3533,7 @@ class WorkAppState extends ChangeNotifier {
       await db.deleteWorkSession(local.id);
       _sessions = _sessions.where((s) => s.id != local.id).toList();
       if (_activeSessionId == local.id) {
-        final nodeRemaining = sessionsForNode(nodeId);
-        _activeSessionId = nodeRemaining.isEmpty ? null : nodeRemaining.first.id;
+        _activeSessionId = _preferredSessionId(nodeId);
         switchedActiveSessionId = _activeSessionId;
       }
     }
@@ -3537,6 +3611,12 @@ class WorkAppState extends ChangeNotifier {
     if (pinOverride != null && remote.pinned == pinOverride) {
       _sessionPinOverrides.remove(remote.id);
     }
+    final keepLocalTitle = remote.isDefaultPlaceholderTitle && local != null && !local.isDefaultPlaceholderTitle;
+    final resolvedTitle = keepLocalTitle ? local.title : remote.title;
+    final resolvedHasHistory = (remote.hasHistory == true || local?.hasHistory == true) ? true : remote.hasHistory;
+    final resolvedTitleSource = keepLocalTitle
+        ? (local.titleSource.isNotEmpty ? local.titleSource : remote.titleSource)
+        : (remote.titleSource.isNotEmpty ? remote.titleSource : (local?.titleSource ?? ''));
     return WorkSession(
       id: remote.id,
       nodeId: nodeId,
@@ -3544,7 +3624,7 @@ class WorkAppState extends ChangeNotifier {
       workspaceName: effectiveWorkspaceName,
       gitBranch: remote.gitBranch,
       worktreePath: remote.worktreePath,
-      title: remote.title,
+      title: resolvedTitle,
       state: remote.state,
       approvalPolicy: remote.approvalPolicy,
       reasoningEffort: remote.reasoningEffort,
@@ -3571,6 +3651,8 @@ class WorkAppState extends ChangeNotifier {
       lastReadAtMs: mergedReadAtMs,
       queuedCount: remote.queuedCount,
       archived: remote.archived,
+      hasHistory: resolvedHasHistory,
+      titleSource: resolvedTitleSource,
       createdAt: local?.createdAt ?? remote.createdAt,
       updatedAt: remote.updatedAt,
       snapshotJson: local?.snapshotJson ?? remote.snapshotJson,
@@ -3712,7 +3794,52 @@ class WorkAppState extends ChangeNotifier {
       } else {
         _maybeNotifyCompletion(controller.session);
       }
+      if (ev.type == 'turn.completed') {
+        _maybeGenerateClientTitle(nodeId, controller);
+      }
     }
+  }
+
+  void _maybeGenerateClientTitle(String nodeId, WorkSessionController controller) {
+    if (_disposed) return;
+    if ((_syncStatusByNode[nodeId]?.providerCount ?? -1) != 0) return;
+    final settings = store.value;
+    if (!settings.autoTitle) return;
+    final hasLocalModel =
+        settings.findModel(settings.titleModelId) != null || settings.findModel(settings.chatModelId) != null;
+    if (!hasLocalModel) return;
+    final session = controller.session;
+    if (session.titleSource == 'ai' || session.titleSource == 'user') return;
+    if (!_clientTitlingSessions.add(session.id)) return;
+
+    final msgs = <ChatMessage>[];
+    for (final entry in controller.entries) {
+      if (entry is UserPromptEntry && entry.text.trim().isNotEmpty) {
+        msgs.add(ChatMessage.text(Role.user, entry.text.trim()));
+      } else if (entry is AssistantMessageEntry && entry.text.trim().isNotEmpty) {
+        msgs.add(ChatMessage.text(Role.assistant, entry.text.trim()));
+      }
+    }
+    if (msgs.isEmpty) {
+      _clientTitlingSessions.remove(session.id);
+      return;
+    }
+
+    unawaited(() async {
+      try {
+        final generated = await AiHelpers.title(settings, msgs, db: db);
+        final clean = generated?.trim() ?? '';
+        if (_disposed || clean.isEmpty) return;
+        final current = _controllers[session.id];
+        if (current == null) return;
+        if (current.session.titleSource == 'ai' || current.session.titleSource == 'user') return;
+        await current.rename(clean);
+      } catch (_) {
+        // Best-effort client-side title fallback when remote vault has zero providers.
+      } finally {
+        _clientTitlingSessions.remove(session.id);
+      }
+    }());
   }
 
   Future<void> _handleNodeBroadcastEvent(String nodeId, WorkEvent ev) async {
@@ -3895,8 +4022,7 @@ class WorkAppState extends ChangeNotifier {
     await db.deleteWorkSession(sessionId);
     _sessions = _sessions.where((s) => s.id != sessionId).toList();
     if (_activeSessionId == sessionId) {
-      final nodeSessions = _activeNodeId == null ? const <WorkSession>[] : sessionsForNode(_activeNodeId!);
-      _activeSessionId = nodeSessions.isEmpty ? null : nodeSessions.first.id;
+      _activeSessionId = _activeNodeId == null ? null : _preferredSessionId(_activeNodeId!);
     }
     if (!_disposed) notifyListeners();
   }

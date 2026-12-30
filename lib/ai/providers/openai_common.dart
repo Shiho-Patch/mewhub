@@ -80,12 +80,20 @@ void applyChatReasoning(Map<String, dynamic> body, String host, GenerationParams
   }
 }
 
+/// Builds the `/models` endpoint URI for an OpenAI-compatible provider,
+/// stripping an accidental `/chat/completions` or `/responses` suffix.
+Uri buildOpenAiModelsUri(String baseUrl) {
+  final trimmed = baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+  final stripped = trimmed.replaceFirst(RegExp(r'/(?:chat/completions|responses)$', caseSensitive: false), '');
+  return Uri.parse('$stripped/models');
+}
+
 mixin OpenAiCommon on AiProvider {
   @override
   Future<List<RemoteModel>> listModels() async {
     final j = await Net.json(
       'GET',
-      Uri.parse('${config.trimmedBaseUrl}/models'),
+      buildOpenAiModelsUri(config.trimmedBaseUrl),
       headers: mergeHeaders({'Authorization': 'Bearer ${nextKey()}'}, null),
       timeout: const Duration(seconds: 30),
       providerId: config.id,

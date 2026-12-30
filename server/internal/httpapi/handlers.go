@@ -803,6 +803,7 @@ func (s *Server) handleSyncSnapshot(w http.ResponseWriter, r *http.Request, dev 
 			return
 		}
 		s.materializeVaultSkills()
+		s.maybeBackfillMissingTitles()
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"revision":  rev,
@@ -817,6 +818,7 @@ func (s *Server) handleSyncSnapshot(w http.ResponseWriter, r *http.Request, dev 
 		return
 	}
 	s.materializeVaultSkills()
+	s.maybeBackfillMissingTitles()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
 		"revision":     rev,
@@ -847,6 +849,7 @@ func (s *Server) handleSyncDelta(w http.ResponseWriter, r *http.Request, dev *au
 		return
 	}
 	s.materializeVaultSkills()
+	s.maybeBackfillMissingTitles()
 	if conflicts == nil {
 		conflicts = []vault.SyncConflict{}
 	}

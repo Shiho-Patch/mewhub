@@ -246,7 +246,7 @@ type SessionUpdate struct {
 	MetaJSON        *string
 }
 
-const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, (SELECT COUNT(*) FROM session_queue q WHERE q.session_id = sessions.session_id), meta_json`
+const sessionSelectColumns = `session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, (SELECT COUNT(*) FROM session_queue q WHERE q.session_id = sessions.session_id), EXISTS (SELECT 1 FROM events e WHERE e.session_id = sessions.session_id AND (e.turn_id != '' OR e.type IN ('turn.started','message.delta','message.completed','turn.completed','turn.failed','turn.interrupted','tool.started','tool.completed','terminal.output','terminal.chunk'))), meta_json`
 
 func computeHasUnreadCompletion(sess *Session) bool {
 	return sess.LastCompletedSeq > 0 &&
@@ -256,9 +256,66 @@ func computeHasUnreadCompletion(sess *Session) bool {
 		sess.State != SessionStateDraining
 }
 
+func computeHasHistory(sess *Session, hasTurnEvent bool) bool {
+	return hasTurnEvent ||
+		strings.TrimSpace(sess.LastPreview) != "" ||
+		sess.LastCompletedSeq > 0 ||
+		sess.TotalInputTokens > 0 ||
+		sess.TotalOutputTokens > 0 ||
+		sess.FilesChanged > 0 ||
+		sess.Additions > 0 ||
+		sess.Deletions > 0 ||
+		sess.QueuedCount > 0 ||
+		sess.ActiveAgentCount > 0 ||
+		sess.State == SessionStateRunning ||
+		sess.State == SessionStateWaitingApproval
+}
+
+func extractTitleSource(metaJSON string) string {
+	metaJSON = strings.TrimSpace(metaJSON)
+	if metaJSON == "" || metaJSON == "{}" {
+		return ""
+	}
+	var meta struct {
+		TitleSource string `json:"title_source"`
+	}
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.TitleSource)
+}
+
+func extractForkFromThreadID(metaJSON string) string {
+	metaJSON = strings.TrimSpace(metaJSON)
+	if metaJSON == "" || metaJSON == "{}" {
+		return ""
+	}
+	var meta struct {
+		ForkFromThreadID string `json:"fork_from_thread_id"`
+	}
+	if err := json.Unmarshal([]byte(metaJSON), &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.ForkFromThreadID)
+}
+
+// IsPlaceholderSessionTitle reports whether title is empty or a default placeholder title.
+func IsPlaceholderSessionTitle(title string) bool {
+	trimmed := strings.TrimSpace(title)
+	if trimmed == "" || trimmed == "Scratch session" || strings.HasPrefix(trimmed, "Work session in ") {
+		return true
+	}
+	switch trimmed {
+	case "新对话", "New conversation", "新工作任务", "New work task":
+		return true
+	default:
+		return false
+	}
+}
+
 func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
 	var sess Session
-	var pinned, archived int
+	var pinned, archived, hasTurnEvent int
 	err := scanner.Scan(
 		&sess.SessionID, &sess.WorkspaceID, &sess.WorkspaceName, &sess.WorkspacePath, &sess.GitBranch,
 		&sess.Title, &sess.EngineID, &sess.ThreadID, &sess.State, &sess.ModelRef, &sess.ApprovalPolicy,
@@ -267,11 +324,13 @@ func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) 
 		&sess.ActiveAgentCount, &sess.FilesChanged, &sess.Additions, &sess.Deletions,
 		&sess.CreatedAt, &sess.UpdatedAt, &archived,
 		&sess.LastCompletedSeq, &sess.LastCompletedAt, &sess.LastReadSeq, &sess.LastReadAt,
-		&sess.QueuedCount, &sess.MetaJSON,
+		&sess.QueuedCount, &hasTurnEvent, &sess.MetaJSON,
 	)
 	sess.Pinned = pinned != 0
 	sess.Archived = archived != 0
 	sess.HasUnreadCompletion = computeHasUnreadCompletion(&sess)
+	sess.HasHistory = computeHasHistory(&sess, hasTurnEvent != 0)
+	sess.TitleSource = extractTitleSource(sess.MetaJSON)
 	return sess, err
 }
 
@@ -317,6 +376,8 @@ func (s *Store) CreateSession(sess Session) (*Session, error) {
 	}
 	sess.UpdatedAt = now
 	sess.HasUnreadCompletion = computeHasUnreadCompletion(&sess)
+	sess.HasHistory = computeHasHistory(&sess, false)
+	sess.TitleSource = extractTitleSource(sess.MetaJSON)
 
 	_, err := s.db.Exec(`
 		INSERT INTO sessions (session_id, workspace_id, workspace_name, workspace_path, git_branch, title, engine_id, thread_id, state, model_ref, approval_policy, reasoning_effort, execution_tier, pinned, worktree_path, last_seq, total_input_tokens, total_output_tokens, estimated_usd, last_preview, active_agent_count, files_changed, additions, deletions, created_at, updated_at, archived, last_completed_seq, last_completed_at, last_read_seq, last_read_at, meta_json)
@@ -1661,6 +1722,68 @@ func (s *Store) PurgeArchivedSessions() (purged int, freedEvents int64, err erro
 	return s.hardDeleteSessionsLocked(ids)
 }
 
+// PruneStaleEmptySessions hard-deletes abandoned empty, unpinned, idle, non-archived
+// placeholder sessions older than olderThan that are not forked or excluded.
+func (s *Store) PruneStaleEmptySessions(olderThan time.Duration, excludeSessionIDs map[string]bool) ([]string, error) {
+	cutoffMs := time.Now().Add(-olderThan).UnixMilli()
+	s.seqMu.Lock()
+	defer s.seqMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.Query(
+		`SELECT `+sessionSelectColumns+` FROM sessions WHERE archived = 0 AND pinned = 0 AND state = ? AND updated_at <= ?`,
+		SessionStateIdle, cutoffMs,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var toDelete []string
+	for rows.Next() {
+		sess, scanErr := scanSession(rows)
+		if scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		if excludeSessionIDs[sess.SessionID] {
+			continue
+		}
+		if sess.HasHistory {
+			continue
+		}
+		if !IsPlaceholderSessionTitle(sess.Title) {
+			continue
+		}
+		if sess.TitleSource == "user" {
+			continue
+		}
+		if extractForkFromThreadID(sess.MetaJSON) != "" {
+			continue
+		}
+		toDelete = append(toDelete, sess.SessionID)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	if len(toDelete) == 0 {
+		return nil, nil
+	}
+	if _, _, err := s.hardDeleteSessionsInTx(tx, toDelete); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return toDelete, nil
+}
+
 func (s *Store) hardDeleteSessionsLocked(ids []string) (deleted int, freedEvents int64, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1668,6 +1791,17 @@ func (s *Store) hardDeleteSessionsLocked(ids []string) (deleted int, freedEvents
 	}
 	defer func() { _ = tx.Rollback() }()
 
+	deleted, freedEvents, err = s.hardDeleteSessionsInTx(tx, ids)
+	if err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return deleted, freedEvents, nil
+}
+
+func (s *Store) hardDeleteSessionsInTx(tx *sql.Tx, ids []string) (deleted int, freedEvents int64, err error) {
 	const chunkSize = 400
 	for start := 0; start < len(ids); start += chunkSize {
 		end := start + chunkSize
@@ -1705,10 +1839,6 @@ func (s *Store) hardDeleteSessionsLocked(ids []string) (deleted int, freedEvents
 		if n, rErr := res.RowsAffected(); rErr == nil {
 			deleted += int(n)
 		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
 	}
 	return deleted, freedEvents, nil
 }

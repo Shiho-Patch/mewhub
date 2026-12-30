@@ -125,6 +125,8 @@ type Session struct {
 	LastReadSeq         int64   `json:"last_read_seq"`
 	LastReadAt          int64   `json:"last_read_at"`
 	HasUnreadCompletion bool    `json:"has_unread_completion"`
+	HasHistory          bool    `json:"has_history"`
+	TitleSource         string  `json:"title_source,omitempty"`
 	QueuedCount         int     `json:"queued_count,omitempty"`
 	MetaJSON            string  `json:"meta_json,omitempty"`
 }

@@ -252,14 +252,25 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
 
   Future<void> _fetchModels() async {
     _saveFields();
+    if (_p.trimmedBaseUrl.isEmpty) {
+      toast(context, t('请先填写 Base URL', 'Enter Base URL first'), error: true);
+      return;
+    }
     setState(() => _fetching = true);
     try {
       final remote = await providerFor(_p).listModels();
       if (!mounted) return;
+      if (remote.isEmpty) {
+        toast(context, t('接口未返回可用模型', 'No models returned by API'));
+        return;
+      }
+      final mew = MewThemeColors.of(context);
       final picked = await showModalBottomSheet<List<RemoteModel>>(
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
+        showDragHandle: true,
+        backgroundColor: mew.elevatedSurface,
         builder: (ctx) => _RemoteModelSheet(remote: remote, existing: _p.models.map((m) => m.modelId).toSet()),
       );
       if (picked == null || picked.isEmpty) return;
@@ -268,6 +279,7 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
         for (final r in picked)
           if (!existing.contains(r.id)) ModelRegistry.guess(r.id, displayName: r.name),
       ];
+      if (add.isEmpty) return;
       _save(_p.copyWith(models: [..._p.models, ...add]));
       if (mounted) toast(context, t('已添加 ${add.length} 个模型', 'Added ${add.length} models'));
     } catch (e) {
@@ -829,16 +841,18 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
 
   Widget _modelsSection(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
+    final mew = MewThemeColors.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final models = _p.models;
     return EntranceFx(
       index: 2,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(8, 8, 0, 4),
+              padding: const EdgeInsets.fromLTRB(6, 4, 6, 8),
               child: Row(
                 children: [
                   Text(
@@ -878,41 +892,57 @@ class _ProviderDetailPageState extends State<ProviderDetailPage> {
                 ],
               ),
             ),
-            Card(
-              clipBehavior: Clip.antiAlias,
-              shape: RoundedRectangleBorder(
-                borderRadius: MewRadius.rLg,
-                side: BorderSide(color: MewThemeColors.of(context).cardBorder, width: 0.85),
-              ),
-              child: models.isEmpty
-                  ? Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-                      child: Column(
+            DecoratedBox(
+              decoration: BoxDecoration(borderRadius: MewRadius.rLg, boxShadow: dark ? null : MewShadows.soft(context)),
+              child: Card(
+                margin: EdgeInsets.zero,
+                color: mew.cardSurface,
+                clipBehavior: Clip.antiAlias,
+                shape: RoundedRectangleBorder(
+                  borderRadius: MewRadius.rLg,
+                  side: BorderSide(color: mew.cardBorder.withValues(alpha: dark ? 0.88 : 0.92), width: 0.85),
+                ),
+                child: models.isEmpty
+                    ? SizedBox(
+                        width: double.infinity,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const IconBadge(Icons.auto_awesome_outlined, size: 42, iconSize: 21),
+                              const SizedBox(height: 10),
+                              Text(
+                                t('点「获取」从接口拉取模型列表', 'Tap "Fetch" to load models from the API'),
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: scheme.onSurfaceVariant),
+                              ),
+                              const SizedBox(height: 14),
+                              FilledButton.tonalIcon(
+                                key: const ValueKey('provider-fetch-models-empty-btn'),
+                                onPressed: _fetching ? null : _fetchModels,
+                                icon: _fetching
+                                    ? const SizedBox(
+                                        width: 16,
+                                        height: 16,
+                                        child: CircularProgressIndicator(strokeWidth: 2),
+                                      )
+                                    : const Icon(Icons.cloud_download_outlined, size: 18),
+                                label: Text(_fetching ? t('正在获取…', 'Fetching…') : t('获取模型列表', 'Fetch models')),
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : Column(
                         children: [
-                          Icon(Icons.auto_awesome_outlined, size: 28, color: scheme.primary.withValues(alpha: 0.7)),
-                          const SizedBox(height: 8),
-                          Text(
-                            t('点「获取」从接口拉取模型列表', 'Tap "Fetch" to load models from the API'),
-                            textAlign: TextAlign.center,
-                            style: TextStyle(color: scheme.onSurfaceVariant),
-                          ),
-                          const SizedBox(height: 12),
-                          FilledButton.tonalIcon(
-                            onPressed: _fetching ? null : _fetchModels,
-                            icon: const Icon(Icons.cloud_download_outlined, size: 18),
-                            label: Text(t('获取模型列表', 'Fetch models')),
-                          ),
+                          for (var i = 0; i < models.length; i++) ...[
+                            if (i > 0) const Divider(indent: 64, height: 1),
+                            _modelTile(context, models[i]),
+                          ],
                         ],
                       ),
-                    )
-                  : Column(
-                      children: [
-                        for (var i = 0; i < models.length; i++) ...[
-                          if (i > 0) const Divider(indent: 64, height: 1),
-                          _modelTile(context, models[i]),
-                        ],
-                      ],
-                    ),
+              ),
             ),
           ],
         ),
@@ -1029,84 +1059,122 @@ class _RemoteModelSheetState extends State<_RemoteModelSheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final list = widget.remote.where((r) => _q.isEmpty || r.id.toLowerCase().contains(_q.toLowerCase())).toList();
-    return SizedBox(
-      height: MediaQuery.sizeOf(context).height * 0.8,
-      child: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-            child: Row(
-              children: [
-                Text(
-                  t('选择模型', 'Select models'),
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2.5),
-                  decoration: BoxDecoration(color: scheme.secondaryContainer, borderRadius: MewRadius.rPill),
-                  child: Text(
-                    '${list.length}',
-                    style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSecondaryContainer),
+    final q = _q.trim().toLowerCase();
+    final list = widget.remote
+        .where((r) => q.isEmpty || r.id.toLowerCase().contains(q) || (r.name?.toLowerCase().contains(q) ?? false))
+        .toList();
+    final selectableIds = list.map((e) => e.id).where((id) => !widget.existing.contains(id)).toList();
+    final allSelected = selectableIds.isNotEmpty && selectableIds.every(_sel.contains);
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.8,
+        child: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: Row(
+                children: [
+                  Text(
+                    t('选择模型', 'Select models'),
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
                   ),
-                ),
-                const Spacer(),
-                TextButton(
-                  onPressed: () => setState(() {
-                    final ids = list.map((e) => e.id).where((e) => !widget.existing.contains(e));
-                    if (ids.every(_sel.contains)) {
-                      _sel.removeAll(ids);
-                    } else {
-                      _sel.addAll(ids);
-                    }
-                  }),
-                  child: Text(t('全选', 'All')),
-                ),
-              ],
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 2.5),
+                    decoration: BoxDecoration(color: scheme.secondaryContainer, borderRadius: MewRadius.rPill),
+                    child: Text(
+                      '${list.length}',
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(color: scheme.onSecondaryContainer),
+                    ),
+                  ),
+                  const Spacer(),
+                  TextButton(
+                    onPressed: selectableIds.isEmpty
+                        ? null
+                        : () => setState(() {
+                            if (allSelected) {
+                              _sel.removeAll(selectableIds);
+                            } else {
+                              _sel.addAll(selectableIds);
+                            }
+                          }),
+                    child: Text(allSelected ? t('取消全选', 'Clear') : t('全选', 'Select all')),
+                  ),
+                ],
+              ),
             ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: TextField(
-              decoration: InputDecoration(prefixIcon: const Icon(Icons.search_rounded), hintText: t('筛选', 'Filter')),
-              onChanged: (v) => setState(() => _q = v),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+              child: TextField(
+                decoration: InputDecoration(prefixIcon: const Icon(Icons.search_rounded), hintText: t('筛选', 'Filter')),
+                onChanged: (v) => setState(() => _q = v),
+              ),
             ),
-          ),
-          Expanded(
-            child: ListView.builder(
-              itemCount: list.length,
-              itemBuilder: (context, i) {
-                final r = list[i];
-                final have = widget.existing.contains(r.id);
-                return CheckboxListTile(
-                  value: have || _sel.contains(r.id),
-                  onChanged: have ? null : (v) => setState(() => v == true ? _sel.add(r.id) : _sel.remove(r.id)),
-                  title: Text(r.name ?? r.id, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: r.name != null && r.name != r.id
-                      ? Text(r.id, maxLines: 1, overflow: TextOverflow.ellipsis)
-                      : null,
-                  secondary: AvatarView(value: '', fallback: r.id, size: 32),
-                );
-              },
+            Expanded(
+              child: list.isEmpty
+                  ? Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.search_off_rounded,
+                              size: 32,
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.6),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(t('没有匹配的模型', 'No matching models'), style: TextStyle(color: scheme.onSurfaceVariant)),
+                          ],
+                        ),
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: list.length,
+                      itemBuilder: (context, i) {
+                        final r = list[i];
+                        final have = widget.existing.contains(r.id);
+                        final displayName = r.name != null && r.name!.isNotEmpty ? r.name! : r.id;
+                        return CheckboxListTile(
+                          value: have || _sel.contains(r.id),
+                          onChanged: have
+                              ? null
+                              : (v) => setState(() => v == true ? _sel.add(r.id) : _sel.remove(r.id)),
+                          title: Row(
+                            children: [
+                              Expanded(child: Text(displayName, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                              if (have) ...[
+                                const SizedBox(width: 8),
+                                MewPillBadge(label: t('已添加', 'Added'), compact: true),
+                              ],
+                            ],
+                          ),
+                          subtitle: displayName != r.id
+                              ? Text(r.id, maxLines: 1, overflow: TextOverflow.ellipsis)
+                              : null,
+                          secondary: AvatarView(value: '', fallback: r.id, size: 32),
+                        );
+                      },
+                    ),
             ),
-          ),
-          SafeArea(
-            top: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-              child: SizedBox(
-                width: double.infinity,
-                child: FilledButton(
-                  onPressed: _sel.isEmpty
-                      ? null
-                      : () => Navigator.pop(context, widget.remote.where((r) => _sel.contains(r.id)).toList()),
-                  child: Text(t('添加 ${_sel.length} 个', 'Add ${_sel.length}')),
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: _sel.isEmpty
+                        ? null
+                        : () => Navigator.pop(context, widget.remote.where((r) => _sel.contains(r.id)).toList()),
+                    child: Text(t('添加 ${_sel.length} 个', 'Add ${_sel.length}')),
+                  ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

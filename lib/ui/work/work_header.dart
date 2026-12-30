@@ -219,7 +219,23 @@ class WorkHeader extends StatelessWidget implements PreferredSizeWidget {
                                 child: Padding(
                                   padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
                                   child: Text(
-                                    title.isEmpty ? t('工作区', 'Work Mode') : title,
+                                    () {
+                                      final trimmedTitle = title.trim();
+                                      if (trimmedTitle.isNotEmpty && !WorkSession.isPlaceholderTitle(trimmedTitle)) {
+                                        return trimmedTitle;
+                                      }
+                                      if (hasSession) {
+                                        final isLocalizedNoProject =
+                                            displayWorkspace == t('无项目', 'No Project') ||
+                                            displayWorkspace == '无项目' ||
+                                            displayWorkspace == 'No Project';
+                                        if (displayWorkspace.trim().isNotEmpty && !isLocalizedNoProject) {
+                                          return displayWorkspace;
+                                        }
+                                        return t('新对话', 'New conversation');
+                                      }
+                                      return t('工作区', 'Work Mode');
+                                    }(),
                                     key: const ValueKey('work-title'),
                                     style: theme.textTheme.titleSmall?.copyWith(
                                       fontSize: 15.5,

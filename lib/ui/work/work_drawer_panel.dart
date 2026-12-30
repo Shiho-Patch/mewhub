@@ -192,7 +192,7 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final filter = workspacePath ?? work.selectedWorkspaceFilter;
     final effectiveWorkspace = (filter != null && filter.trim().isNotEmpty) ? filter.trim() : null;
     try {
-      await work.createSession(nodeId: activeNode.id, workspacePath: effectiveWorkspace);
+      await work.createOrReuseEmptySession(nodeId: activeNode.id, workspacePath: effectiveWorkspace);
       work.setMode(AppWorkspaceMode.work);
       if (!widget.embedded) widget.onClose();
     } catch (e) {
@@ -921,10 +921,11 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
     final previewLimit = isDesktop ? 5 : 3;
 
     final nodeSessions = activeNode == null ? const <WorkSession>[] : work.sessionsForNode(activeNode.id);
+    final historySessions = nodeSessions.where((s) => !work.isUntouchedEmptySession(s)).toList();
     final activeNodeId = activeNode?.id ?? '';
     final grouped = activeNode == null
         ? (projects: const <_FolderGroup>[], scratchSessions: const <WorkSession>[])
-        : _buildFolderGroups(activeNodeId, work, workspaces, nodeSessions);
+        : _buildFolderGroups(activeNodeId, work, workspaces, historySessions);
     final allProjects = grouped.projects;
     final allScratch = grouped.scratchSessions;
 
@@ -1987,10 +1988,32 @@ class _WorkDrawerPanelState extends State<WorkDrawerPanel> {
         : session.deletions;
     final highlighted = _menuOpenId == session.id;
     final hovered = _hoveredSessionId == session.id;
-    final title = session.title.trim().isEmpty
-        ? (fallbackLabel.isEmpty ? t('新工作任务', 'New work task') : fallbackLabel)
-        : session.title.trim();
     final preview = session.lastPreview.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final String title;
+    if (!session.isDefaultPlaceholderTitle) {
+      title = session.title.trim();
+    } else {
+      final firstUserText =
+          controller?.entries
+              .whereType<UserPromptEntry>()
+              .map((e) => e.text.trim())
+              .firstWhere((text) => text.isNotEmpty, orElse: () => '') ??
+          '';
+      final candidate = firstUserText.isNotEmpty
+          ? firstUserText
+                .replaceAll(RegExp(r'```[a-zA-Z0-9_-]*'), ' ')
+                .replaceAll(RegExp(r'^#{1,6}\s*', multiLine: true), '')
+                .replaceAll(RegExp(r'\s+'), ' ')
+                .trim()
+          : preview;
+      if (candidate.isNotEmpty) {
+        title = candidate.length > 48 ? '${candidate.substring(0, 48).trimRight()}…' : candidate;
+      } else if (isRunning) {
+        title = t('正在生成标题…', 'Generating title…');
+      } else {
+        title = fallbackLabel.isEmpty ? t('新工作任务', 'New work task') : fallbackLabel;
+      }
+    }
     final hasSubMeta = session.gitBranch.isNotEmpty || additions > 0 || deletions > 0;
 
     final tileColor = highlighted

@@ -338,7 +338,7 @@ func (w *codexAppServerWorker) ensureStarted(ctx context.Context) error {
 	initParams := map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mewhub-daemon",
-			"version": "2.9.0",
+			"version": "2.9.1",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": true,
@@ -2321,6 +2321,17 @@ func (w *codexAppServerWorker) handleNotification(method string, rawParams json.
 		w.emit(protocol.EventToolOutputDelta, turnID, itemID, map[string]any{
 			"delta": firstString(p, "delta", "message", "chunk", "output"),
 		})
+
+	case "thread/name/updated", "thread/updated":
+		name := strings.TrimSpace(firstString(p, "threadName", "name", "thread_name"))
+		if name == "" {
+			if thObj, ok := p["thread"].(map[string]any); ok {
+				name = strings.TrimSpace(firstString(thObj, "name", "threadName", "thread_name"))
+			}
+		}
+		if name != "" && !IsGenericEngineTitle(name) && w.cb.OnTitleUpdated != nil {
+			w.cb.OnTitleUpdated(name)
+		}
 
 	case "thread/compacted":
 		w.emit(protocol.EventSystemNotice, turnID, itemID, map[string]any{
