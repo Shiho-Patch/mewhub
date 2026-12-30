@@ -12,7 +12,7 @@ See AGENTS.md for full documentation rules.
 
 <p align="center">
   <a href="https://zakoapi.ai/">
-    <img width="100%" alt="ZaKoAPI · 1キーで500+モデル · GPT · Claude · Gemini · Grok" src="https://capsule-render.vercel.app/api?type=rounded&amp;color=0:42185E,50:B41F6C,100:F86551&amp;height=210&amp;text=ZaKoAPI&amp;fontSize=88&amp;fontColor=ffffff&amp;fontAlignY=41&amp;desc=1%E3%82%AD%E3%83%BC%E3%81%A7500%2B%E3%83%A2%E3%83%87%E3%83%AB%20%C2%B7%20GPT%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Grok&amp;descSize=21&amp;descAlignY=75" />
+    <img width="100%" alt="ZaKoAPI · 1つのAPIキーで、500+の最先端AIモデルへ · GPT · Claude · Gemini · Grok" src="docs/assets/zakoapi-banner-ja.png" />
   </a>
 </p>
 
@@ -28,11 +28,11 @@ See AGENTS.md for full documentation rules.
 </p>
 
 <p align="center">
-  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/%E5%85%AC%E5%BC%8F%E3%82%B5%E3%82%A4%E3%83%88_zakoapi.ai-B41F6C?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="公式サイト zakoapi.ai" /></a>
+  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/%E5%85%AC%E5%BC%8F%E3%82%B5%E3%82%A4%E3%83%88_zakoapi.ai-3F3420?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="公式サイト zakoapi.ai" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/%E3%83%A2%E3%83%87%E3%83%AB%E4%B8%80%E8%A6%A7_%C2%B7_500%2B_%E3%83%A2%E3%83%87%E3%83%AB-42185E?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="モデル一覧・料金" /></a>
+  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/%E3%83%A2%E3%83%87%E3%83%AB%E4%B8%80%E8%A6%A7_%C2%B7_500%2B_%E3%83%A2%E3%83%87%E3%83%AB-7E5600?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="モデル一覧・料金" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/API%E3%82%AD%E3%83%BC%E3%82%92%E7%99%BA%E8%A1%8C-F86551?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="APIキーを発行" /></a>
+  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/API%E3%82%AD%E3%83%BC%E3%82%92%E7%99%BA%E8%A1%8C-B8860B?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="APIキーを発行" /></a>
 </p>
 
 <table>

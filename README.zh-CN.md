@@ -12,7 +12,7 @@ See AGENTS.md for full documentation rules.
 
 <p align="center">
   <a href="https://zakoapi.ai/">
-    <img width="100%" alt="ZaKoAPI 杂鱼 API · 一把密钥 · 500+ 旗舰模型 · GPT · Claude · Gemini · Grok" src="https://capsule-render.vercel.app/api?type=rounded&amp;color=0:42185E,50:B41F6C,100:F86551&amp;height=210&amp;text=ZaKoAPI&amp;fontSize=88&amp;fontColor=ffffff&amp;fontAlignY=41&amp;desc=%E4%B8%80%E6%8A%8A%E5%AF%86%E9%92%A5%20%C2%B7%20500%2B%20%E6%97%97%E8%88%B0%E6%A8%A1%E5%9E%8B%20%C2%B7%20GPT%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Grok&amp;descSize=21&amp;descAlignY=75" />
+    <img width="100%" alt="ZaKoAPI 杂鱼 API · 一把 API Key，畅连 500+ 旗舰大模型 · GPT · Claude · Gemini · Grok" src="docs/assets/zakoapi-banner-zh.png" />
   </a>
 </p>
 
@@ -28,11 +28,11 @@ See AGENTS.md for full documentation rules.
 </p>
 
 <p align="center">
-  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/%E8%BF%9B%E5%85%A5%E5%AE%98%E7%BD%91_zakoapi.ai-B41F6C?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="进入官网 zakoapi.ai" /></a>
+  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/%E8%BF%9B%E5%85%A5%E5%AE%98%E7%BD%91_zakoapi.ai-3F3420?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="进入官网 zakoapi.ai" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B%E5%B9%BF%E5%9C%BA_%C2%B7_500%2B_%E6%A8%A1%E5%9E%8B-42185E?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="模型广场与价格" /></a>
+  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/%E6%A8%A1%E5%9E%8B%E5%B9%BF%E5%9C%BA_%C2%B7_500%2B_%E6%A8%A1%E5%9E%8B-7E5600?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="模型广场与价格" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/%E8%8E%B7%E5%8F%96_API_Key-F86551?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="获取 API Key" /></a>
+  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/%E8%8E%B7%E5%8F%96_API_Key-B8860B?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="获取 API Key" /></a>
 </p>
 
 <table>

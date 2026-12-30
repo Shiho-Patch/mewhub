@@ -12,7 +12,7 @@ See AGENTS.md for full documentation rules.
 
 <p align="center">
   <a href="https://zakoapi.ai/">
-    <img width="100%" alt="ZaKoAPI · One Key · 500+ AI Models · GPT · Claude · Gemini · Grok" src="https://capsule-render.vercel.app/api?type=rounded&amp;color=0:42185E,50:B41F6C,100:F86551&amp;height=210&amp;text=ZaKoAPI&amp;fontSize=88&amp;fontColor=ffffff&amp;fontAlignY=41&amp;desc=One%20Key%20%C2%B7%20500%2B%20AI%20Models%20%C2%B7%20GPT%20%C2%B7%20Claude%20%C2%B7%20Gemini%20%C2%B7%20Grok&amp;descSize=21&amp;descAlignY=75" />
+    <img width="100%" alt="ZaKoAPI · One Key, 500+ Frontier AI Models · GPT · Claude · Gemini · Grok" src="docs/assets/zakoapi-banner-en.png" />
   </a>
 </p>
 
@@ -28,11 +28,11 @@ See AGENTS.md for full documentation rules.
 </p>
 
 <p align="center">
-  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/Visit_zakoapi.ai-B41F6C?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Visit zakoapi.ai" /></a>
+  <a href="https://zakoapi.ai/"><img src="https://img.shields.io/badge/Visit_zakoapi.ai-3F3420?style=for-the-badge&amp;logo=rocket&amp;logoColor=white" alt="Visit zakoapi.ai" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/Model_Plaza_%C2%B7_500%2B_Models-42185E?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="Model Plaza" /></a>
+  <a href="https://zakoapi.ai/model-plaza"><img src="https://img.shields.io/badge/Model_Plaza_%C2%B7_500%2B_Models-7E5600?style=for-the-badge&amp;logo=googlegemini&amp;logoColor=white" alt="Model Plaza" /></a>
   &nbsp;
-  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/Get_API_Key-F86551?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="Get API Key" /></a>
+  <a href="https://zakoapi.ai/keys"><img src="https://img.shields.io/badge/Get_API_Key-B8860B?style=for-the-badge&amp;logo=keycdn&amp;logoColor=white" alt="Get API Key" /></a>
 </p>
 
 <table>
